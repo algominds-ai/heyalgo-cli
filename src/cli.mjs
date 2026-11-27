@@ -1,0 +1,294 @@
+import { spawn } from "node:child_process";
+import { clearConfig, readConfig, resolveOrigin, writeConfig } from "./config.mjs";
+import { mcpCallTool, mcpListTools, pollAgentToken, registerAgent } from "./client.mjs";
+import { autoConfigureMcpClients } from "./mcp-install.mjs";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function openBrowser(url) {
+  const cmd =
+    process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+  const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+  try {
+    const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseFlags(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith("--")) {
+      const key = arg.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        flags[key] = true;
+      } else {
+        flags[key] = next;
+        i++;
+      }
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { positional, flags };
+}
+
+function printHelp(out = process.stdout) {
+  out.write(`heyalgo — Official HeyAlgo CLI & MCP installer
+
+Usage:
+  npx heyalgo login                  Connect your HeyAlgo account & auto-install MCP
+  npx heyalgo status [--json]        Check workspace credits, plan, and canLaunch status
+  npx heyalgo upgrade [--tier id]    Open Stripe Checkout and wait until sending unlocks
+  npx heyalgo tools [--json]         List all 68+ hosted HeyAlgo MCP tools
+  npx heyalgo call <tool> [json]     Invoke any HeyAlgo MCP tool directly
+  npx heyalgo logout                 Remove stored local credentials
+
+Options:
+  --json                 Machine-readable JSON output (ideal for AI agents)
+  --client <name>        Agent name shown during login (default: "HeyAlgo CLI")
+  --tier <planId>        Plan ID for upgrade (default: team-20000 for $50/mo)
+  --workspace <id>       Target workspace ID
+  --no-open              Do not auto-open the browser
+  --no-mcp               Skip auto-configuring Claude Code / Cursor MCP
+  --no-wait              Return checkout URL immediately without polling
+`);
+}
+
+async function cmdLogin(flags, io) {
+  const origin = resolveOrigin(io.env);
+  const clientName = typeof flags.client === "string" ? flags.client : "HeyAlgo CLI";
+  const asJson = Boolean(flags.json);
+
+  const reg = await registerAgent(origin, clientName);
+
+  if (asJson) {
+    io.stdout.write(
+      `${JSON.stringify({
+        step: "claim_required",
+        verification_uri: reg.verification_uri,
+        user_code: reg.user_code,
+        expires_in: reg.expires_in,
+      })}\n`,
+    );
+  } else {
+    io.stdout.write(`\nConnect HeyAlgo (${clientName})\n`);
+    io.stdout.write(`1. Open: ${reg.verification_uri}\n`);
+    io.stdout.write(`2. Sign in, then enter agent code: ${reg.user_code}\n\n`);
+    if (!flags["no-open"]) {
+      openBrowser(reg.verification_uri);
+    }
+    io.stdout.write("Waiting for approval...\n");
+  }
+
+  const deadline = Date.now() + (Number(reg.expires_in) || 900) * 1000;
+  let intervalMs = (Number(reg.interval) || 5) * 1000;
+
+  while (Date.now() < deadline) {
+    await sleep(io.pollDelayMs ?? intervalMs);
+    const poll = await pollAgentToken(origin, reg.claim_token);
+
+    if (poll.status === "pending") {
+      intervalMs = poll.interval * 1000;
+      continue;
+    }
+
+    if (poll.status === "expired") {
+      throw new Error(poll.message || "Claim link expired. Run `npx heyalgo login` again.");
+    }
+
+    const savedPath = writeConfig(
+      {
+        accessToken: poll.data.access_token,
+        mcpEndpoint: poll.data.mcp_endpoint,
+        workspaceId: poll.data.workspace_id,
+        keyPrefix: poll.data.key_prefix,
+        origin,
+      },
+      io.env,
+    );
+
+    const mcpResults = flags["no-mcp"]
+      ? []
+      : autoConfigureMcpClients(poll.data.mcp_endpoint, poll.data.access_token);
+
+    if (asJson) {
+      io.stdout.write(
+        `${JSON.stringify({
+          step: "connected",
+          mcp_endpoint: poll.data.mcp_endpoint,
+          workspace_id: poll.data.workspace_id,
+          key_prefix: poll.data.key_prefix,
+          config_path: savedPath,
+          mcp_clients: mcpResults,
+        })}\n`,
+      );
+    } else {
+      io.stdout.write(`\nConnected! Key ${poll.data.key_prefix} saved to ${savedPath}\n`);
+      for (const item of mcpResults) {
+        if (item.status === "configured") {
+          io.stdout.write(`  ✓ Auto-configured MCP for ${item.client}\n`);
+        }
+      }
+      io.stdout.write(`\nNext: run \`npx heyalgo status\` or open Claude Code and start finding buyers.\n`);
+    }
+
+    return 0;
+  }
+
+  throw new Error("Timed out waiting for approval. Run `npx heyalgo login` again.");
+}
+
+function requireAuth(env) {
+  const cfg = readConfig(env);
+  if (!cfg.accessToken) {
+    throw new Error("Not signed in. Run `npx heyalgo login` first.");
+  }
+  return cfg;
+}
+
+async function cmdStatus(flags, io) {
+  const cfg = requireAuth(io.env);
+  const args = typeof flags.workspace === "string" ? { workspaceId: flags.workspace } : {};
+  const res = await mcpCallTool(cfg.mcpEndpoint, cfg.accessToken, "get_billing_status", args);
+
+  if (res.isError) throw new Error(res.text);
+
+  if (flags.json) {
+    io.stdout.write(`${JSON.stringify(res.data ?? res.text, null, 2)}\n`);
+    return 0;
+  }
+
+  const d = res.data || {};
+  io.stdout.write(`Workspace:  ${d.workspaceId}\n`);
+  io.stdout.write(`Can launch: ${d.canLaunch ? "yes" : "no (run `npx heyalgo upgrade`)"}\n`);
+  io.stdout.write(`Plan:       ${d.subscription?.currentTier?.id ?? "free"}\n`);
+  io.stdout.write(`Credits:    ${d.credits?.available ?? "unknown"}\n`);
+  return 0;
+}
+
+async function cmdUpgrade(flags, io) {
+  const cfg = requireAuth(io.env);
+  const tierId = typeof flags.tier === "string" ? flags.tier : "team-20000";
+  const args = {
+    tierId,
+    ...(typeof flags.workspace === "string" ? { workspaceId: flags.workspace } : {}),
+  };
+
+  const res = await mcpCallTool(
+    cfg.mcpEndpoint,
+    cfg.accessToken,
+    "create_subscription_checkout_link",
+    args,
+  );
+
+  if (res.isError) throw new Error(res.text);
+
+  const link = res.data || {};
+  if (flags.json) {
+    io.stdout.write(`${JSON.stringify(link)}\n`);
+  } else {
+    io.stdout.write(`\nCheckout URL (${link.status}):\n${link.url}\n\n`);
+    if (!flags["no-open"] && link.url) openBrowser(link.url);
+  }
+
+  if (flags["no-wait"] || link.status === "already_subscribed") return 0;
+
+  if (!flags.json) io.stdout.write("Waiting for checkout to complete...\n");
+  const deadline = Date.now() + 15 * 60 * 1000;
+  const statusArgs = typeof flags.workspace === "string" ? { workspaceId: flags.workspace } : {};
+
+  while (Date.now() < deadline) {
+    await sleep(io.pollDelayMs ?? 5000);
+    const check = await mcpCallTool(cfg.mcpEndpoint, cfg.accessToken, "get_billing_status", statusArgs);
+    if (!check.isError && check.data?.canLaunch) {
+      if (flags.json) {
+        io.stdout.write(`${JSON.stringify({ canLaunch: true, workspaceId: check.data.workspaceId })}\n`);
+      } else {
+        io.stdout.write("\nSubscription active — sending is unlocked!\n");
+      }
+      return 0;
+    }
+  }
+
+  throw new Error("Timed out waiting for subscription activation.");
+}
+
+async function cmdTools(flags, io) {
+  const cfg = requireAuth(io.env);
+  const tools = await mcpListTools(cfg.mcpEndpoint, cfg.accessToken);
+
+  if (flags.json) {
+    io.stdout.write(`${JSON.stringify(tools, null, 2)}\n`);
+    return 0;
+  }
+
+  for (const tool of tools) {
+    io.stdout.write(`${tool.name.padEnd(36)} ${tool.description || ""}\n`);
+  }
+  return 0;
+}
+
+async function cmdCall(positional, flags, io) {
+  const cfg = requireAuth(io.env);
+  const [toolName, rawJson] = positional;
+  if (!toolName) {
+    throw new Error("Usage: npx heyalgo call <toolName> ['{\"key\":\"value\"}']");
+  }
+
+  let args = {};
+  if (rawJson) {
+    try {
+      args = JSON.parse(rawJson);
+    } catch {
+      throw new Error("Second argument must be valid JSON.");
+    }
+  }
+  if (typeof flags.workspace === "string" && !args.workspaceId) {
+    args.workspaceId = flags.workspace;
+  }
+
+  const res = await mcpCallTool(cfg.mcpEndpoint, cfg.accessToken, toolName, args);
+  io.stdout.write(`${res.data ? JSON.stringify(res.data, null, 2) : res.text}\n`);
+
+  if (res.data?.error === "billing_required") return 2;
+  return res.isError ? 1 : 0;
+}
+
+export async function runCli(
+  argv,
+  io = { stdout: process.stdout, stderr: process.stderr, env: process.env },
+) {
+  const { positional, flags } = parseFlags(argv);
+  const [command, ...rest] = positional;
+
+  if (!command || command === "help" || flags.help || flags.h) {
+    printHelp(io.stdout);
+    return 0;
+  }
+
+  try {
+    if (command === "login") return await cmdLogin(flags, io);
+    if (command === "status") return await cmdStatus(flags, io);
+    if (command === "upgrade") return await cmdUpgrade(flags, io);
+    if (command === "tools") return await cmdTools(flags, io);
+    if (command === "call") return await cmdCall(rest, flags, io);
+    if (command === "logout") {
+      clearConfig(io.env);
+      io.stdout.write("Logged out.\n");
+      return 0;
+    }
+    io.stderr.write(`Unknown command: ${command}\n\n`);
+    printHelp(io.stderr);
+    return 1;
+  } catch (error) {
+    io.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}

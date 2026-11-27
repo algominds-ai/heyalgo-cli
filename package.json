@@ -1,0 +1,37 @@
+{
+  "name": "heyalgo",
+  "version": "0.1.0",
+  "description": "Official HeyAlgo CLI — zero-copy-paste MCP login, in-terminal billing, and 68+ GTM tools for Claude Code, Codex, and Cursor.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://heyalgo.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/algominds-ai/heyalgo-cli.git"
+  },
+  "bin": {
+    "heyalgo": "./bin/heyalgo.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "heyalgo",
+    "mcp",
+    "claude-code",
+    "codex",
+    "cursor",
+    "outbound",
+    "gtm",
+    "cli"
+  ]
+}

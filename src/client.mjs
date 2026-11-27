@@ -1,0 +1,102 @@
+export async function registerAgent(origin, clientName = "HeyAlgo CLI") {
+  const res = await fetch(`${origin}/api/mcp/agent/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ clientName }),
+  });
+
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.message || body.error || `Registration failed (${res.status})`);
+  }
+
+  return body;
+}
+
+export async function pollAgentToken(origin, claimToken) {
+  const res = await fetch(`${origin}/api/mcp/agent/token`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ claim_token: claimToken }),
+  });
+
+  const body = await res.json().catch(() => ({}));
+
+  if (res.ok && body.access_token) {
+    return { status: "approved", data: body };
+  }
+
+  if (body.error === "authorization_pending") {
+    return { status: "pending", interval: Number(body.interval) || 5 };
+  }
+
+  return {
+    status: "expired",
+    message: body.message || body.error || `Claim failed (${res.status})`,
+  };
+}
+
+export async function mcpRpc(endpoint, token, method, params = {}) {
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: Date.now(),
+      method,
+      params,
+    }),
+  });
+
+  const text = await res.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new Error(`Unexpected response from HeyAlgo MCP (${res.status}): ${text.slice(0, 200)}`);
+  }
+
+  if (res.status === 401) {
+    throw new Error("Not authenticated. Run `npx heyalgo login` first.");
+  }
+
+  if (!res.ok) {
+    throw new Error(body.message || body.error || `MCP request failed (${res.status})`);
+  }
+
+  if (body.error) {
+    throw new Error(body.error.message || JSON.stringify(body.error));
+  }
+
+  return body.result;
+}
+
+export async function mcpListTools(endpoint, token) {
+  const result = await mcpRpc(endpoint, token, "tools/list", {});
+  return result?.tools ?? [];
+}
+
+export async function mcpCallTool(endpoint, token, name, args = {}) {
+  const result = await mcpRpc(endpoint, token, "tools/call", {
+    name,
+    arguments: args,
+  });
+
+  const rawText = result?.content?.[0]?.text ?? "";
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parsed = null;
+  }
+
+  return {
+    isError: Boolean(result?.isError),
+    text: rawText,
+    data: parsed,
+  };
+}
