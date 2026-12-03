@@ -28,6 +28,8 @@ Prefer direct remote MCP without installing a CLI? Connect your MCP client to `h
 | Command | Description |
 |---|---|
 | `npx heyalgo login` | Human-in-the-loop claim ceremony + auto-configure MCP |
+| `npx heyalgo check <domain> [--json]` | Free live MX/SPF/DMARC/DKIM outbound deliverability audit (no login) |
+| `npx heyalgo play [slug] [--segment saas]` | Browse or inspect curated & community signal playbooks (no login) |
 | `npx heyalgo status [--json]` | Inspect workspace credits, plan, and `canLaunch` status |
 | `npx heyalgo upgrade [--tier team-20000]` | Open Stripe Checkout and poll until sending unlocks |
 | `npx heyalgo tools [--json]` | List all hosted HeyAlgo MCP tools |
