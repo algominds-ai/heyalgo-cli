@@ -19,7 +19,7 @@ npx heyalgo login
 
 1. Opens `app.heyalgo.ai/mcp/claim` in your browser.
 2. Sign in (Google or email) and enter the 6-digit code shown in your terminal.
-3. Automatically saves your personal `hey_mcp_...` key (`0600`) and configures **Claude Code** and **Cursor** MCP.
+3. Automatically saves your personal `hey_mcp_...` key (`0600`) and configures **Claude Code**, **OpenAI Codex**, and **Cursor** MCP.
 
 Prefer direct remote MCP without installing a CLI? Connect your MCP client to `https://app.heyalgo.ai/api/mcp` with OAuth 2.1, or follow the [HeyAlgo MCP install guide](https://heyalgo.ai/install).
 

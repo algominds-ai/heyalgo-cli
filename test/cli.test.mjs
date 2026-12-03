@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { runCli } from "../src/cli.mjs";
-import { configureCursorMcp } from "../src/mcp-install.mjs";
+import { parseFlags, runCli } from "../src/cli.mjs";
+import { mcpRpc } from "../src/client.mjs";
+import { readConfig, writeConfig } from "../src/config.mjs";
+import {
+  configureClaudeCodeMcp,
+  configureCodexMcp,
+  configureCursorMcp,
+} from "../src/mcp-install.mjs";
 
 function captureIo(env) {
   let out = "";
@@ -195,5 +201,92 @@ describe("heyalgo CLI", () => {
     assert.equal(written.mcpServers.existing.url, "https://example.com");
     assert.equal(written.mcpServers.heyalgo.url, "https://app.heyalgo.ai/api/mcp");
     assert.equal(written.mcpServers.heyalgo.headers.Authorization, "Bearer hey_mcp_abc");
+    if (process.platform !== "win32") {
+      assert.equal(statSync(join(cursorDir, "mcp.json")).mode & 0o777, 0o600);
+    }
+  });
+
+  test("parseFlags keeps boolean flags from swallowing subcommands and supports --key=value", () => {
+    assert.deepEqual(parseFlags(["--json", "status"]), {
+      positional: ["status"],
+      flags: { json: true },
+    });
+    assert.deepEqual(parseFlags(["upgrade", "--tier=team-80000", "--no-open", "--no-wait"]), {
+      positional: ["upgrade"],
+      flags: { tier: "team-80000", "no-open": true, "no-wait": true },
+    });
+    assert.deepEqual(parseFlags(["--no-mcp", "login", "--client", "Codex"]), {
+      positional: ["login"],
+      flags: { "no-mcp": true, client: "Codex" },
+    });
+  });
+
+  test("readConfig honors explicit HEYALGO_ORIGIN override over stored mcpEndpoint", () => {
+    const cfgPath = join(tmp, "override-config.json");
+    writeConfig(
+      {
+        accessToken: "hey_mcp_stored",
+        origin: "https://app.heyalgo.ai",
+        mcpEndpoint: "https://app.heyalgo.ai/api/mcp",
+      },
+      { HEYALGO_CONFIG_PATH: cfgPath },
+    );
+
+    const overridden = readConfig({
+      HEYALGO_CONFIG_PATH: cfgPath,
+      HEYALGO_ORIGIN: "https://staging.heyalgo.ai/",
+    });
+    assert.equal(overridden.origin, "https://staging.heyalgo.ai");
+    assert.equal(overridden.mcpEndpoint, "https://staging.heyalgo.ai/api/mcp");
+    assert.equal(overridden.accessToken, "hey_mcp_stored");
+
+    const defaultCfg = readConfig({ HEYALGO_CONFIG_PATH: cfgPath });
+    assert.equal(defaultCfg.mcpEndpoint, "https://app.heyalgo.ai/api/mcp");
+  });
+
+  test("configureClaudeCodeMcp and configureCodexMcp remove stale entries before adding", () => {
+    const calls = [];
+    const fakeExec = (bin, args) => {
+      calls.push([bin, ...args]);
+    };
+
+    const claudeRes = configureClaudeCodeMcp("https://app.heyalgo.ai/api/mcp", "hey_mcp_tok", fakeExec);
+    assert.equal(claudeRes.status, "configured");
+    assert.deepEqual(calls[0], ["claude", "mcp", "remove", "-s", "user", "heyalgo"]);
+    assert.deepEqual(calls[1], ["claude", "mcp", "remove", "heyalgo"]);
+    assert.deepEqual(calls[2], [
+      "claude",
+      "mcp",
+      "add",
+      "--transport",
+      "http",
+      "--scope",
+      "user",
+      "heyalgo",
+      "https://app.heyalgo.ai/api/mcp",
+      "--header",
+      "Authorization: Bearer hey_mcp_tok",
+    ]);
+
+    calls.length = 0;
+    const codexRes = configureCodexMcp("https://app.heyalgo.ai/api/mcp", fakeExec);
+    assert.equal(codexRes.status, "configured");
+    assert.deepEqual(calls[0], ["codex", "mcp", "remove", "heyalgo"]);
+    assert.deepEqual(calls[1], ["codex", "mcp", "add", "heyalgo", "--url", "https://app.heyalgo.ai/api/mcp"]);
+  });
+
+  test("mcpRpc parses Streamable HTTP text/event-stream responses cleanly", async () => {
+    const sseServer = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end('event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"list_workspaces"}]}}\n\n');
+    });
+    await new Promise((resolve) => sseServer.listen(0, "127.0.0.1", resolve));
+    const { port } = sseServer.address();
+    try {
+      const result = await mcpRpc(`http://127.0.0.1:${port}/api/mcp`, "hey_mcp_tok", "tools/list", {});
+      assert.equal(result.tools[0].name, "list_workspaces");
+    } finally {
+      sseServer.close();
+    }
   });
 });

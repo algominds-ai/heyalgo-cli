@@ -36,6 +36,32 @@ export async function pollAgentToken(origin, claimToken) {
   };
 }
 
+function parseRpcPayload(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Streamable HTTP MCP servers may return Server-Sent Events frames (`data: {...}`).
+    const dataLines = trimmed
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim())
+      .filter(Boolean);
+
+    for (let i = dataLines.length - 1; i >= 0; i--) {
+      try {
+        return JSON.parse(dataLines[i]);
+      } catch {
+        // Ignore non-JSON SSE keepalive/comment frames.
+      }
+    }
+
+    return null;
+  }
+}
+
 export async function mcpRpc(endpoint, token, method, params = {}) {
   const res = await fetch(endpoint, {
     method: "POST",
@@ -52,16 +78,14 @@ export async function mcpRpc(endpoint, token, method, params = {}) {
     }),
   });
 
-  const text = await res.text();
-  let body;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    throw new Error(`Unexpected response from HeyAlgo MCP (${res.status}): ${text.slice(0, 200)}`);
-  }
-
   if (res.status === 401) {
     throw new Error("Not authenticated. Run `npx heyalgo login` first.");
+  }
+
+  const text = await res.text();
+  const body = parseRpcPayload(text);
+  if (!body) {
+    throw new Error(`Unexpected response from HeyAlgo MCP (${res.status}): ${text.slice(0, 200)}`);
   }
 
   if (!res.ok) {
