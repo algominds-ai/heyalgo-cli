@@ -16,7 +16,7 @@ export function resolveOrigin(env = process.env) {
 
 export function readConfig(env = process.env) {
   const envKey = env.HEYALGO_API_KEY?.trim() || env.HEYALGO_MCP_KEY?.trim();
-  const origin = resolveOrigin(env);
+  const explicitOrigin = env.HEYALGO_ORIGIN?.trim().replace(/\/+$/, "") || null;
   const file = configPath(env);
 
   let stored = {};
@@ -28,12 +28,17 @@ export function readConfig(env = process.env) {
     }
   }
 
+  const origin = explicitOrigin || stored.origin || DEFAULT_ORIGIN;
+  const mcpEndpoint = explicitOrigin
+    ? `${explicitOrigin}/api/mcp`
+    : stored.mcpEndpoint || `${origin}/api/mcp`;
+
   return {
     accessToken: envKey || stored.accessToken || null,
-    mcpEndpoint: stored.mcpEndpoint || `${origin}/api/mcp`,
+    mcpEndpoint,
     workspaceId: stored.workspaceId || null,
     keyPrefix: stored.keyPrefix || null,
-    origin: stored.origin || origin,
+    origin,
   };
 }
 

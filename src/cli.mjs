@@ -1,7 +1,10 @@
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { clearConfig, readConfig, resolveOrigin, writeConfig } from "./config.mjs";
 import { mcpCallTool, mcpListTools, pollAgentToken, registerAgent } from "./client.mjs";
 import { autoConfigureMcpClients } from "./mcp-install.mjs";
+
+const PKG_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -18,18 +21,47 @@ function openBrowser(url) {
   }
 }
 
-function parseFlags(argv) {
+const BOOLEAN_FLAGS = new Set(["json", "no-open", "no-mcp", "no-wait", "help", "h", "version", "v"]);
+
+export function parseFlags(argv) {
   const positional = [];
   const flags = {};
+  let afterSeparator = false;
+
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (afterSeparator) {
+      positional.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      afterSeparator = true;
+      continue;
+    }
+    if (arg === "-h") {
+      flags.help = true;
+      continue;
+    }
+    if (arg === "-v") {
+      flags.version = true;
+      continue;
+    }
     if (arg.startsWith("--")) {
-      const key = arg.slice(2);
+      const raw = arg.slice(2);
+      const eq = raw.indexOf("=");
+      if (eq !== -1) {
+        flags[raw.slice(0, eq)] = raw.slice(eq + 1);
+        continue;
+      }
+      if (BOOLEAN_FLAGS.has(raw)) {
+        flags[raw] = true;
+        continue;
+      }
       const next = argv[i + 1];
       if (!next || next.startsWith("--")) {
-        flags[key] = true;
+        flags[raw] = true;
       } else {
-        flags[key] = next;
+        flags[raw] = next;
         i++;
       }
     } else {
@@ -56,8 +88,9 @@ Options:
   --tier <planId>        Plan ID for upgrade (default: team-20000 for $50/mo)
   --workspace <id>       Target workspace ID
   --no-open              Do not auto-open the browser
-  --no-mcp               Skip auto-configuring Claude Code / Cursor MCP
+  --no-mcp               Skip auto-configuring Claude Code / Codex / Cursor MCP
   --no-wait              Return checkout URL immediately without polling
+  -h, --help             Show this help message
 `);
 }
 
@@ -133,7 +166,8 @@ async function cmdLogin(flags, io) {
       io.stdout.write(`\nConnected! Key ${poll.data.key_prefix} saved to ${savedPath}\n`);
       for (const item of mcpResults) {
         if (item.status === "configured") {
-          io.stdout.write(`  ✓ Auto-configured MCP for ${item.client}\n`);
+          const suffix = item.note ? ` (${item.note})` : "";
+          io.stdout.write(`  ✓ Auto-configured MCP for ${item.client}${suffix}\n`);
         }
       }
       io.stdout.write(`\nNext: run \`npx heyalgo status\` or open Claude Code and start finding buyers.\n`);
@@ -267,6 +301,11 @@ export async function runCli(
 ) {
   const { positional, flags } = parseFlags(argv);
   const [command, ...rest] = positional;
+
+  if (flags.version || flags.v) {
+    io.stdout.write(`${PKG_VERSION}\n`);
+    return 0;
+  }
 
   if (!command || command === "help" || flags.help || flags.h) {
     printHelp(io.stdout);
