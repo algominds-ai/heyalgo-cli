@@ -132,6 +132,74 @@ describe("heyalgo CLI", () => {
         }
       }
 
+      if (req.url?.startsWith("/api/tools/domain-check")) {
+        const domain = new URL(req.url, origin).searchParams.get("domain");
+        if (domain === "localhost") {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Enter a valid public domain such as acme.com." }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            domain,
+            score: 88,
+            grade: "A",
+            mailProvider: "Google Workspace",
+            dmarcPolicy: "quarantine",
+            checks: [
+              { id: "mx", label: "MX routing", status: "pass", summary: "Active mail routing via Google Workspace." },
+              { id: "spf", label: "SPF sender policy", status: "pass", summary: "Valid SPF record." },
+            ],
+            topFixes: ["DKIM signing key: Verify custom DKIM selector."],
+          }),
+        );
+        return;
+      }
+
+      if (req.url?.startsWith("/api/playbooks/")) {
+        const slug = decodeURIComponent(req.url.slice("/api/playbooks/".length));
+        if (slug === "missing-slug") {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Playbook not found." }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            playbook: {
+              kind: "curated",
+              slug,
+              title: "Pricing Page Buyers",
+              tagline: "Turn live pricing visits into warm drafts.",
+              segment: "saas",
+              signalSummary: "Visited /pricing twice in 7 days",
+              targetRoles: ["VP of Sales"],
+              channels: ["Email", "LinkedIn"],
+              shareUrl: `${origin}/play/${slug}`,
+              claudePrompt: "Use HeyAlgo to run the Pricing Page Buyers playbook.",
+            },
+          }),
+        );
+        return;
+      }
+
+      if (req.url?.startsWith("/api/playbooks")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            curated: [
+              { kind: "curated", slug: "claude-unlimited-buyers", segment: "saas", title: "Fresh Funding Buyers" },
+            ],
+            community: [
+              { kind: "community", slug: "pricing-page-buyers", segment: "saas", title: "Pricing Page Buyers" },
+            ],
+            total: 2,
+          }),
+        );
+        return;
+      }
+
       res.writeHead(404).end();
     });
 
@@ -288,5 +356,37 @@ describe("heyalgo CLI", () => {
     } finally {
       sseServer.close();
     }
+  });
+
+  test("check and play work with zero authentication in both text and json modes", async () => {
+    const emptyConfig = join(tmp, "unauthenticated.json");
+    const env = { HEYALGO_ORIGIN: origin, HEYALGO_CONFIG_PATH: emptyConfig };
+
+    const checkIo = captureIo(env);
+    assert.equal(await runCli(["check", "acme.io"], checkIo), 0);
+    assert.match(checkIo.readOut(), /88\/100 \(Grade A\)/);
+    assert.match(checkIo.readOut(), /Google Workspace/);
+
+    const checkJsonIo = captureIo(env);
+    assert.equal(await runCli(["check", "acme.io", "--json"], checkJsonIo), 0);
+    assert.equal(JSON.parse(checkJsonIo.readOut()).grade, "A");
+
+    const badDomainIo = captureIo(env);
+    assert.equal(await runCli(["check", "localhost"], badDomainIo), 1);
+    assert.match(badDomainIo.readErr(), /valid public domain/i);
+
+    const listIo = captureIo(env);
+    assert.equal(await runCli(["play", "--segment", "saas"], listIo), 0);
+    assert.match(listIo.readOut(), /claude-unlimited-buyers/);
+    assert.match(listIo.readOut(), /pricing-page-buyers/);
+
+    const detailIo = captureIo(env);
+    assert.equal(await runCli(["play", "pricing-page-buyers"], detailIo), 0);
+    assert.match(detailIo.readOut(), /Pricing Page Buyers/);
+    assert.match(detailIo.readOut(), /npx heyalgo login/);
+
+    const missingIo = captureIo(env);
+    assert.equal(await runCli(["play", "missing-slug"], missingIo), 1);
+    assert.match(missingIo.readErr(), /Playbook not found/);
   });
 });

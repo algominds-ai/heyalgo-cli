@@ -124,3 +124,45 @@ export async function mcpCallTool(endpoint, token, name, args = {}) {
     data: parsed,
   };
 }
+
+export async function checkDomainDeliverability(origin, domain) {
+  const url = `${origin}/api/tools/domain-check?domain=${encodeURIComponent(domain)}`;
+  const res = await fetch(url, { headers: { accept: "application/json" } });
+  const body = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    throw new Error(body.error || body.message || `Domain check failed (${res.status})`);
+  }
+
+  return body;
+}
+
+export async function listPublicPlaybooks(origin, { segment, limit } = {}) {
+  const query = new URLSearchParams();
+  if (segment) query.set("segment", segment);
+  if (limit) query.set("limit", String(limit));
+  const suffix = query.size ? `?${query}` : "";
+  const res = await fetch(`${origin}/api/playbooks${suffix}`, {
+    headers: { accept: "application/json" },
+  });
+  const body = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    throw new Error(body.error || body.message || `Could not list playbooks (${res.status})`);
+  }
+
+  return body;
+}
+
+export async function getPublicPlaybook(origin, slug) {
+  const res = await fetch(`${origin}/api/playbooks/${encodeURIComponent(slug)}`, {
+    headers: { accept: "application/json" },
+  });
+  const body = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    throw new Error(body.error || body.message || `Could not load playbook (${res.status})`);
+  }
+
+  return body.playbook ?? body;
+}

@@ -1,7 +1,15 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { clearConfig, readConfig, resolveOrigin, writeConfig } from "./config.mjs";
-import { mcpCallTool, mcpListTools, pollAgentToken, registerAgent } from "./client.mjs";
+import {
+  checkDomainDeliverability,
+  getPublicPlaybook,
+  listPublicPlaybooks,
+  mcpCallTool,
+  mcpListTools,
+  pollAgentToken,
+  registerAgent,
+} from "./client.mjs";
 import { autoConfigureMcpClients } from "./mcp-install.mjs";
 
 const PKG_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -76,6 +84,8 @@ function printHelp(out = process.stdout) {
 
 Usage:
   npx heyalgo login                  Connect your HeyAlgo account & auto-install MCP
+  npx heyalgo check <domain>         Audit any domain's MX/SPF/DMARC/DKIM free (no login)
+  npx heyalgo play [slug]            Browse or inspect signal outbound playbooks (no login)
   npx heyalgo status [--json]        Check workspace credits, plan, and canLaunch status
   npx heyalgo upgrade [--tier id]    Open Stripe Checkout and wait until sending unlocks
   npx heyalgo tools [--json]         List all 68+ hosted HeyAlgo MCP tools
@@ -84,6 +94,7 @@ Usage:
 
 Options:
   --json                 Machine-readable JSON output (ideal for AI agents)
+  --segment <name>       Filter playbooks by segment (saas, agency, recruiting)
   --client <name>        Agent name shown during login (default: "HeyAlgo CLI")
   --tier <planId>        Plan ID for upgrade (default: team-20000 for $50/mo)
   --workspace <id>       Target workspace ID
@@ -295,6 +306,88 @@ async function cmdCall(positional, flags, io) {
   return res.isError ? 1 : 0;
 }
 
+async function cmdCheck(positional, flags, io) {
+  const [domain] = positional;
+  if (!domain) {
+    throw new Error("Usage: npx heyalgo check <domain> [--json]");
+  }
+
+  const origin = resolveOrigin(io.env);
+  const report = await checkDomainDeliverability(origin, domain);
+
+  if (flags.json) {
+    io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return 0;
+  }
+
+  io.stdout.write(`\nOutbound Deliverability Audit: ${report.domain}\n`);
+  io.stdout.write(`Score:    ${report.score}/100 (Grade ${report.grade})\n`);
+  io.stdout.write(`Host:     ${report.mailProvider}\n`);
+  io.stdout.write(`DMARC:    ${report.dmarcPolicy ? `p=${report.dmarcPolicy}` : "missing"}\n\n`);
+
+  for (const check of report.checks ?? []) {
+    const badge = check.status === "pass" ? "PASS" : check.status === "warn" ? "WARN" : "FAIL";
+    io.stdout.write(`  [${badge}] ${check.label.padEnd(20)} ${check.summary}\n`);
+  }
+
+  if (report.topFixes?.length) {
+    io.stdout.write(`\nTop fix:\n  - ${report.topFixes[0]}\n`);
+  }
+
+  io.stdout.write(
+    `\nFull shareable report: ${origin}/check?domain=${encodeURIComponent(report.domain)}\n`,
+  );
+  io.stdout.write(
+    "Next: run `npx heyalgo login` to spin up pre-warmed sending domains or find 10 buyers free.\n",
+  );
+  return 0;
+}
+
+async function cmdPlay(positional, flags, io) {
+  const [slug] = positional;
+  const origin = resolveOrigin(io.env);
+
+  if (slug) {
+    const playbook = await getPublicPlaybook(origin, slug);
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify(playbook, null, 2)}\n`);
+      return 0;
+    }
+
+    io.stdout.write(`\n${playbook.title} [${playbook.segment}] (${playbook.kind})\n`);
+    io.stdout.write(`${playbook.tagline}\n\n`);
+    io.stdout.write(`Signal:   ${playbook.signalSummary}\n`);
+    io.stdout.write(`Roles:    ${(playbook.targetRoles ?? []).join(", ")}\n`);
+    io.stdout.write(`Channels: ${(playbook.channels ?? []).join(", ")}\n`);
+    io.stdout.write(`Share:    ${playbook.shareUrl}\n\n`);
+    io.stdout.write(`Agent prompt:\n${playbook.claudePrompt}\n\n`);
+    io.stdout.write("Run `npx heyalgo login` to execute this playbook inside Claude Code, Cursor, or Codex.\n");
+    return 0;
+  }
+
+  const segment = typeof flags.segment === "string" ? flags.segment : undefined;
+  const listing = await listPublicPlaybooks(origin, { segment });
+
+  if (flags.json) {
+    io.stdout.write(`${JSON.stringify(listing, null, 2)}\n`);
+    return 0;
+  }
+
+  const all = [...(listing.curated ?? []), ...(listing.community ?? [])];
+  if (!all.length) {
+    io.stdout.write("No playbooks found.\n");
+    return 0;
+  }
+
+  io.stdout.write(`\nHeyAlgo Signal Playbooks (${all.length})\n\n`);
+  for (const item of all) {
+    const tag = item.kind === "community" ? "community" : "curated";
+    io.stdout.write(`  ${item.slug.padEnd(32)} [${item.segment}/${tag}] ${item.title}\n`);
+  }
+  io.stdout.write("\nInspect any playbook: npx heyalgo play <slug>\n");
+  return 0;
+}
+
 export async function runCli(
   argv,
   io = { stdout: process.stdout, stderr: process.stderr, env: process.env },
@@ -314,6 +407,8 @@ export async function runCli(
 
   try {
     if (command === "login") return await cmdLogin(flags, io);
+    if (command === "check") return await cmdCheck(rest, flags, io);
+    if (command === "play") return await cmdPlay(rest, flags, io);
     if (command === "status") return await cmdStatus(flags, io);
     if (command === "upgrade") return await cmdUpgrade(flags, io);
     if (command === "tools") return await cmdTools(flags, io);
