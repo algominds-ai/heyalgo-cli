@@ -1,0 +1,17 @@
+---
+description: Rules for running B2B buyer research, lead enrichment, and approval-first cold email or LinkedIn outreach through the hosted HeyAlgo MCP server (ai.heyalgo/mcp).
+globs:
+alwaysApply: false
+---
+
+# HeyAlgo Sales MCP Rules for Cursor
+
+When the user asks to find B2B leads, research accounts, build prospect lists, or draft outbound email/LinkedIn campaigns:
+
+1. Use the hosted HeyAlgo MCP server at `https://app.heyalgo.ai/api/mcp` (`ai.heyalgo/mcp` in the Official MCP Registry).
+2. Always check workspace setup (`list_workspaces`, `list_accounts`, `get_billing_status`) before designing outreach steps.
+3. Require a dated buying signal (<90 days) with a source URL for every researched target. Never invent hooks or fake metrics.
+4. Author cold emails in plain text only (`sendAsHtml: false`, `allowLinks: false`, `includeUnsubscribeFooter: false`) with zero URLs on the first touch. Share links only after a positive reply.
+5. Keep sequences in `draft` with `reviewMode: "ai_written"` until the user explicitly confirms launch (`set_sequence_status`).
+
+Docs: https://heyalgo.ai/install | https://heyalgo.ai/mcp/benchmark

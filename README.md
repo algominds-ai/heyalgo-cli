@@ -6,7 +6,9 @@ Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all
 
 - **Website:** [https://heyalgo.ai](https://heyalgo.ai)
 - **Hosted MCP Endpoint (OAuth 2.1 Streamable HTTP):** `https://app.heyalgo.ai/api/mcp`
+- **Official MCP Registry ID:** `ai.heyalgo/mcp` ([Glama Verified Connector](https://glama.ai/mcp/connectors/ai.heyalgo/mcp))
 - **1-Click Client Setup:** [https://heyalgo.ai/install](https://heyalgo.ai/install)
+- **2026 B2B Sales MCP Benchmark:** [https://heyalgo.ai/mcp/benchmark](https://heyalgo.ai/mcp/benchmark)
 - **MCP Tool Reference (68+ Tools):** [https://heyalgo.ai/mcp](https://heyalgo.ai/mcp)
 - **Agent Docs:** [skill.md](https://heyalgo.ai/skill.md) | [auth.md](https://heyalgo.ai/auth.md) | [llms.txt](https://heyalgo.ai/llms.txt)
 - **Pricing:** [https://heyalgo.ai/pricing](https://heyalgo.ai/pricing)
@@ -36,8 +38,19 @@ Prefer direct remote MCP without installing a CLI? Connect your MCP client to `h
 | `npx heyalgo call <tool> [json]` | Invoke any MCP tool directly (exits `2` on `billing_required`) |
 | `npx heyalgo logout` | Clear stored local credentials |
 
+## Copy-Paste Agent Templates
+
+Drop-in configs and skills for connecting your AI coding agent directly to `ai.heyalgo/mcp`:
+
+- **Universal MCP JSON (Claude Desktop, Cursor, VS Code):** [`templates/mcp.json`](./templates/mcp.json)
+- **Claude Code Sales Skill:** [`templates/claude-code/b2b-sales-mcp-skill.md`](./templates/claude-code/b2b-sales-mcp-skill.md)
+- **Cursor Rule (`.cursor/rules/`):** [`templates/cursor/heyalgo-sales-mcp.mdc`](./templates/cursor/heyalgo-sales-mcp.mdc)
+- **OpenAI Codex Config (`~/.codex/config.toml`):** [`templates/codex/config.toml`](./templates/codex/config.toml)
+
 ## Resources
 
+- [2026 B2B Sales MCP Server Benchmark & Stack Calculator](https://heyalgo.ai/mcp/benchmark)
+- [Top 25 AI GTM & B2B Outbound Agencies (2026 Directory)](https://heyalgo.ai/directory/top-ai-gtm-agencies-2026)
 - [Best MCP Servers for B2B Sales & Lead Generation (2026)](https://heyalgo.ai/guides/best-mcp-servers-for-b2b-sales-and-lead-generation-2026)
 - [How to Connect Claude or Cursor to a Sales MCP Server](https://heyalgo.ai/guides/how-to-connect-claude-cursor-to-sales-mcp)
 - [HeyAlgo Alternatives & Comparisons](https://heyalgo.ai/alternatives)

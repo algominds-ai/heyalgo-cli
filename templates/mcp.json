@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "heyalgo": {
+      "type": "http",
+      "url": "https://app.heyalgo.ai/api/mcp"
+    }
+  }
+}
