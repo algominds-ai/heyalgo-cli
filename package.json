@@ -1,7 +1,7 @@
 {
   "name": "heyalgo",
-  "version": "0.1.0",
-  "description": "Official HeyAlgo CLI — zero-copy-paste MCP login, in-terminal billing, and 68+ GTM tools for Claude Code, Codex, and Cursor.",
+  "version": "0.1.1",
+  "description": "Official HeyAlgo CLI and MCP templates: zero-copy-paste OAuth 2.1 MCP login, 68+ B2B sales tools for Claude Code, Codex, and Cursor.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://heyalgo.ai",
@@ -15,6 +15,7 @@
   "files": [
     "bin",
     "src",
+    "templates",
     "README.md",
     "LICENSE"
   ],

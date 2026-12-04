@@ -1,0 +1,6 @@
+# Add to ~/.codex/config.toml to connect OpenAI Codex to HeyAlgo's hosted OAuth 2.1 MCP server
+# Official MCP Registry ID: ai.heyalgo/mcp
+# Docs: https://heyalgo.ai/install
+
+[mcp_servers.heyalgo]
+url = "https://app.heyalgo.ai/api/mcp"
