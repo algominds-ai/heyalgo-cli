@@ -1,15 +1,18 @@
 # HeyAlgo CLI (`heyalgo`)
 
-Official CLI for [HeyAlgo](https://heyalgo.ai) -- an AI outbound sales agent and hosted 68-tool Model Context Protocol (MCP) server for B2B lead generation, dated buying signals, cold email, LinkedIn outreach, and approval-first reply workflows.
+[![HeyAlgo MCP server](https://glama.ai/mcp/connectors/ai.heyalgo/mcp/badges/score.svg)](https://glama.ai/mcp/connectors/ai.heyalgo/mcp)
 
-Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all 68+ hosted HeyAlgo GTM tools for **Claude Code**, **OpenAI Codex**, **Cursor**, and bash agents.
+Official CLI for [HeyAlgo](https://heyalgo.ai), an AI outbound sales agent and hosted 130+ tool Model Context Protocol (MCP) server for B2B lead generation, dated last-90-day buying signals, cold email, LinkedIn outreach, and approval-first reply workflows.
+
+Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all 130+ hosted HeyAlgo GTM tools for **Claude Code**, **OpenAI Codex**, **Cursor**, **ChatGPT**, and bash agents.
 
 - **Website:** [https://heyalgo.ai](https://heyalgo.ai)
 - **Hosted MCP Endpoint (OAuth 2.1 Streamable HTTP):** `https://app.heyalgo.ai/api/mcp`
 - **Official MCP Registry ID:** `ai.heyalgo/mcp` ([Glama Verified Connector](https://glama.ai/mcp/connectors/ai.heyalgo/mcp))
 - **1-Click Client Setup:** [https://heyalgo.ai/install](https://heyalgo.ai/install)
 - **2026 B2B Sales MCP Benchmark:** [https://heyalgo.ai/mcp/benchmark](https://heyalgo.ai/mcp/benchmark)
-- **MCP Tool Reference (68+ Tools):** [https://heyalgo.ai/mcp](https://heyalgo.ai/mcp)
+- **MCP Tool Reference (130+ Tools):** [https://heyalgo.ai/mcp](https://heyalgo.ai/mcp)
+- **Publisher Studio (B2B Blogs & Directories):** [https://heyalgo.ai/publishers](https://heyalgo.ai/publishers)
 - **Agent Docs:** [skill.md](https://heyalgo.ai/skill.md) | [auth.md](https://heyalgo.ai/auth.md) | [llms.txt](https://heyalgo.ai/llms.txt)
 - **Pricing:** [https://heyalgo.ai/pricing](https://heyalgo.ai/pricing)
 
@@ -52,7 +55,8 @@ Drop-in configs and skills for connecting your AI coding agent directly to `ai.h
 - [2026 B2B Sales MCP Server Benchmark & Stack Calculator](https://heyalgo.ai/mcp/benchmark)
 - [Top 25 AI GTM & B2B Outbound Agencies (2026 Directory)](https://heyalgo.ai/directory/top-ai-gtm-agencies-2026)
 - [Best MCP Servers for B2B Sales & Lead Generation (2026)](https://heyalgo.ai/guides/best-mcp-servers-for-b2b-sales-and-lead-generation-2026)
-- [How to Connect Claude or Cursor to a Sales MCP Server](https://heyalgo.ai/guides/how-to-connect-claude-cursor-to-sales-mcp)
+- [How to Get Your First B2B Customers Using Claude Code, Cursor, and MCP](https://heyalgo.ai/guides/cursor-and-claude-code-mcp-for-b2b-lead-generation)
+- [Publisher Studio (AEO Partner Program for Blogs & Directories)](https://heyalgo.ai/publishers)
 - [HeyAlgo Alternatives & Comparisons](https://heyalgo.ai/alternatives)
 
 ## License
