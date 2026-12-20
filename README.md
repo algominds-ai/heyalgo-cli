@@ -1,19 +1,20 @@
 # HeyAlgo CLI (`heyalgo`)
 
 [![HeyAlgo MCP server](https://glama.ai/mcp/connectors/ai.heyalgo/mcp/badges/score.svg)](https://glama.ai/mcp/connectors/ai.heyalgo/mcp)
+[![HeyAlgo on MCP.so](https://mcp.so/api/badge/server/heyalgo.svg)](https://mcp.so/servers/heyalgo)
 
-Official CLI for [HeyAlgo](https://heyalgo.ai), an AI outbound sales agent and hosted 130+ tool Model Context Protocol (MCP) server for B2B lead generation, dated last-90-day buying signals, cold email, LinkedIn outreach, and approval-first reply workflows.
+Official CLI for [HeyAlgo](https://heyalgo.ai), an AI outbound sales agent and hosted 150+ tool Model Context Protocol (MCP) server for B2B lead generation, dated last-90-day buying signals, cold email, LinkedIn outreach, and approval-first reply workflows.
 
-Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all 130+ hosted HeyAlgo GTM tools for **Claude Code**, **OpenAI Codex**, **Cursor**, **ChatGPT**, and bash agents.
+Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all 150+ hosted HeyAlgo GTM tools for **Claude Code**, **Claude**, **OpenAI Codex**, **ChatGPT**, **Cursor**, **VS Code**, **Google Antigravity**, **Gemini CLI**, **AWS Kiro**, and bash agents.
 
 - **Website:** [https://heyalgo.ai](https://heyalgo.ai)
-- **Hosted MCP Endpoint (OAuth 2.1 Streamable HTTP):** `https://app.heyalgo.ai/api/mcp`
+- **Hosted MCP Endpoint (OAuth 2.1 Streamable HTTP):** `https://app.heyalgo.ai/api/mcp` (`?profile=core` for lightweight 50-tool IDE schema)
 - **Official Anthropic Claude Directory (1-Click Install):** [https://claude.ai/directory/heyalgo-ai](https://claude.ai/directory/heyalgo-ai)
-- **Official MCP Registry ID:** `ai.heyalgo/mcp` ([Glama](https://glama.ai/mcp/connectors/ai.heyalgo/mcp) | [MCPServers.org](https://mcpservers.org/servers/heyalgo-ai-mcp) | [HOL Registry](https://hol.org/registry/plugins/heyalgo%2Fheyalgo) | [Vercel skills.sh](https://www.skills.sh/algominds-ai/heyalgo-plugin) | [Grok Build](https://grok-build.directory/plugins/heyalgo))
-- **Official Multi-Client Plugin Repo:** [algominds-ai/heyalgo-plugin](https://github.com/algominds-ai/heyalgo-plugin)
+- **Official MCP Registry ID:** `ai.heyalgo/mcp` ([MCP.so Verified](https://mcp.so/servers/heyalgo) | [MCP Market Official](https://mcpmarket.com/server/heyalgo) | [Glama](https://glama.ai/mcp/connectors/ai.heyalgo/mcp) | [MCPServers.org](https://mcpservers.org/servers/heyalgo-ai-mcp) | [HOL Registry](https://hol.org/registry/plugins/heyalgo%2Fheyalgo) | [Vercel skills.sh](https://www.skills.sh/algominds-ai/heyalgo-plugin) | [Grok Build](https://grok-build.directory/plugins/heyalgo))
+- **Official Multi-Client Plugin Repo (Claude, Cursor, Codex, Antigravity, VS Code, Gemini CLI):** [algominds-ai/heyalgo-plugin](https://github.com/algominds-ai/heyalgo-plugin)
 - **1-Click Client Setup:** [https://heyalgo.ai/install](https://heyalgo.ai/install)
 - **29-Server 2026 B2B Sales MCP Benchmark:** [https://heyalgo.ai/mcp/benchmark](https://heyalgo.ai/mcp/benchmark)
-- **MCP Tool Reference (130+ Tools):** [https://heyalgo.ai/mcp](https://heyalgo.ai/mcp)
+- **MCP Tool Reference (150+ Tools):** [https://heyalgo.ai/mcp](https://heyalgo.ai/mcp)
 - **Publisher Studio (B2B Blogs & Directories):** [https://heyalgo.ai/publishers](https://heyalgo.ai/publishers)
 - **Agent Docs:** [skill.md](https://heyalgo.ai/skill.md) | [auth.md](https://heyalgo.ai/auth.md) | [llms.txt](https://heyalgo.ai/llms.txt)
 - **Pricing:** [https://heyalgo.ai/pricing](https://heyalgo.ai/pricing)
