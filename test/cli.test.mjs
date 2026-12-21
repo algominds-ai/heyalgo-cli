@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { parseFlags, runCli } from "../src/cli.mjs";
+import { openBrowser, parseFlags, runCli } from "../src/cli.mjs";
 import { mcpRpc } from "../src/client.mjs";
 import { readConfig, writeConfig } from "../src/config.mjs";
 import {
@@ -356,6 +357,13 @@ describe("heyalgo CLI", () => {
     } finally {
       sseServer.close();
     }
+  });
+
+  test("openBrowser survives a machine with no browser opener", () => {
+    const child = Object.assign(new EventEmitter(), { unref() {} });
+    assert.equal(openBrowser("https://app.heyalgo.ai/mcp/claim", () => child), true);
+    // Without a listener, emitting "error" throws, which is how login used to crash.
+    assert.doesNotThrow(() => child.emit("error", new Error("spawn xdg-open ENOENT")));
   });
 
   test("check and play work with zero authentication in both text and json modes", async () => {
