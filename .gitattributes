@@ -1,0 +1,3 @@
+# Always check out with LF: npm publishes the files as they are on disk, and a CRLF
+# shebang in bin/heyalgo.mjs breaks the command on macOS and Linux.
+* text=auto eol=lf

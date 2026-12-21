@@ -1,16 +1,16 @@
 {
   "name": "heyalgo",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Official HeyAlgo CLI and MCP templates: zero-copy-paste OAuth 2.1 MCP login, 150+ hosted B2B GTM tools for Claude Code, Codex, Cursor, VS Code, Antigravity, and Gemini CLI.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://heyalgo.ai",
   "repository": {
     "type": "git",
-    "url": "https://github.com/algominds-ai/heyalgo-cli.git"
+    "url": "git+https://github.com/algominds-ai/heyalgo-cli.git"
   },
   "bin": {
-    "heyalgo": "./bin/heyalgo.mjs"
+    "heyalgo": "bin/heyalgo.mjs"
   },
   "files": [
     "bin",

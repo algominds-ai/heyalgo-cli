@@ -16,12 +16,15 @@ const PKG_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.me
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function openBrowser(url) {
+export function openBrowser(url, spawnImpl = spawn) {
   const cmd =
     process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
   const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
   try {
-    const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+    const child = spawnImpl(cmd, args, { stdio: "ignore", detached: true });
+    // A missing opener (servers, containers, WSL) is reported as an async "error" event, which
+    // would crash login if unhandled. The URL is already printed for the user to open by hand.
+    child.on("error", () => {});
     child.unref();
     return true;
   } catch {
@@ -88,7 +91,7 @@ Usage:
   npx heyalgo play [slug]            Browse or inspect signal outbound playbooks (no login)
   npx heyalgo status [--json]        Check workspace credits, plan, and canLaunch status
   npx heyalgo upgrade [--tier id]    Open Stripe Checkout and wait until sending unlocks
-  npx heyalgo tools [--json]         List all 68+ hosted HeyAlgo MCP tools
+  npx heyalgo tools [--json]         List all 150+ hosted HeyAlgo MCP tools
   npx heyalgo call <tool> [json]     Invoke any HeyAlgo MCP tool directly
   npx heyalgo logout                 Remove stored local credentials
 
