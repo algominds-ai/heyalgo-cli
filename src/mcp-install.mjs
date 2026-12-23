@@ -82,27 +82,33 @@ function configureCursorServer(serverName, entry, home = homedir()) {
   }
 }
 
+function isAlreadyExistsError(err) {
+  const text = `${err?.message || ""} ${err?.stderr?.toString?.() || ""}`;
+  return /already exists|duplicate/i.test(text);
+}
+
 function configureClaudeCodeServer(
   serverName,
   endpoint,
   { header = null, secret = null, removeUnscoped = false, strictErrors = false } = {},
   exec = execFileSync,
 ) {
-  const removeAttempts = removeUnscoped
-    ? [
-        ["mcp", "remove", "-s", "user", serverName],
-        ["mcp", "remove", serverName],
-      ]
-    : [["mcp", "remove", "-s", "user", serverName]];
+  // For non-strict HeyAlgo login refreshes, preserve prior remove-then-add behavior.
+  // For strict Exa installs, never destructively delete an existing entry before confirming add succeeds.
+  if (!strictErrors) {
+    const removeAttempts = removeUnscoped
+      ? [
+          ["mcp", "remove", "-s", "user", serverName],
+          ["mcp", "remove", serverName],
+        ]
+      : [["mcp", "remove", "-s", "user", serverName]];
 
-  for (const removeArgs of removeAttempts) {
-    try {
-      exec("claude", removeArgs, { stdio: "ignore", timeout: 10_000 });
-    } catch (err) {
-      if (strictErrors && isMissingBinaryError(err)) {
-        return { client: "claude-code", status: "skipped" };
+    for (const removeArgs of removeAttempts) {
+      try {
+        exec("claude", removeArgs, { stdio: "ignore", timeout: 10_000 });
+      } catch {
+        // Entry may not exist yet or `claude` may not be installed.
       }
-      // Entry may not exist yet or `claude` may not be installed.
     }
   }
 
@@ -116,6 +122,13 @@ function configureClaudeCodeServer(
     if (!strictErrors || isMissingBinaryError(err)) {
       return { client: "claude-code", status: "skipped" };
     }
+    if (isAlreadyExistsError(err)) {
+      return {
+        client: "claude-code",
+        status: "skipped",
+        note: `MCP server "${serverName}" is already configured; remove it manually to replace.`,
+      };
+    }
     return { client: "claude-code", status: "error", reason: sanitizeExecError(err, secret) };
   }
 }
@@ -126,13 +139,12 @@ function configureCodexServer(
   { note = null, strictErrors = false } = {},
   exec = execFileSync,
 ) {
-  try {
-    exec("codex", ["mcp", "remove", serverName], { stdio: "ignore", timeout: 10_000 });
-  } catch (err) {
-    if (strictErrors && isMissingBinaryError(err)) {
-      return { client: "codex", status: "skipped" };
+  if (!strictErrors) {
+    try {
+      exec("codex", ["mcp", "remove", serverName], { stdio: "ignore", timeout: 10_000 });
+    } catch {
+      // Entry may not exist yet or `codex` may not be installed.
     }
-    // Entry may not exist yet or `codex` may not be installed.
   }
 
   try {
@@ -141,6 +153,13 @@ function configureCodexServer(
   } catch (err) {
     if (!strictErrors || isMissingBinaryError(err)) {
       return { client: "codex", status: "skipped" };
+    }
+    if (isAlreadyExistsError(err)) {
+      return {
+        client: "codex",
+        status: "skipped",
+        note: `MCP server "${serverName}" is already configured; remove it manually to replace.`,
+      };
     }
     return { client: "codex", status: "error", reason: sanitizeExecError(err) };
   }

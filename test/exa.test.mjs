@@ -93,9 +93,6 @@ describe("heyalgo exa integration", () => {
           for (const key of Object.keys(body.decisions.questions || {})) {
             answers[key] = baseAnswers[key] ?? { type: "noul", noul: 0.5 };
           }
-          if (body.decisions.questions?.operating_status && !("missing_info" in answers)) {
-            answers.missing_info = baseAnswers.missing_info;
-          }
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -288,7 +285,13 @@ describe("heyalgo exa integration", () => {
     assert.match(presetIo.readOut(), /operating_status\s+\[choice\] operating/);
     assert.match(presetIo.readOut(), /is_b2b\s+\[noul\]\s+97\.0% yes/);
     assert.match(presetIo.readOut(), /technical_buyer_fit\s+\[score\]\s+2\.91/);
-    assert.match(presetIo.readOut(), /missing_info\s+\[refusal\]/);
+
+    const refusalIo = captureIo(env);
+    assert.equal(
+      await runCli(["exa", "decide", "Stripe", "-q", "missing_info:Does Stripe disclose secret revenue?"], refusalIo),
+      0,
+    );
+    assert.match(refusalIo.readOut(), /missing_info\s+\[refusal\]/);
 
     const customIo = captureIo(env);
     assert.equal(
@@ -407,11 +410,19 @@ describe("heyalgo exa integration", () => {
 
     configureClaudeCodeExaMcp(url, null, fakeExec);
     configureCodexExaMcp(url, fakeExec);
-    // User-scope removal only: must never run unscoped `claude mcp remove exa` (protects project-local configs).
-    assert.deepEqual(calls[0], ["claude", "mcp", "remove", "-s", "user", "exa"]);
-    assert.deepEqual(calls[1], ["claude", "mcp", "add", "--transport", "http", "--scope", "user", "exa", url]);
-    assert.deepEqual(calls[2], ["codex", "mcp", "remove", "exa"]);
-    assert.deepEqual(calls[3], ["codex", "mcp", "add", "exa", "--url", url]);
+    // Non-destructive Exa install: never deletes an existing entry before add succeeds.
+    assert.deepEqual(calls[0], ["claude", "mcp", "add", "--transport", "http", "--scope", "user", "exa", url]);
+    assert.deepEqual(calls[1], ["codex", "mcp", "add", "exa", "--url", url]);
+
+    // Existing entry reported as "already exists" is preserved (skipped, exit 0) rather than destroyed.
+    const existsExec = () => {
+      throw new Error("MCP server exa already exists");
+    };
+    const existsIo = captureIo({}, { home: join(tmp, "missing-home"), exec: existsExec });
+    assert.equal(await runCli(["exa", "mcp-install", "--json"], existsIo), 0);
+    const existsRes = JSON.parse(existsIo.readOut());
+    assert.equal(existsRes.clients[0].status, "skipped");
+    assert.match(existsRes.clients[0].note, /already configured/);
 
     const cliIo = captureIo({}, { home: fakeHome, exec: fakeExec });
     assert.equal(await runCli(["exa", "mcp-install", "--json"], cliIo), 0);
@@ -800,6 +811,58 @@ describe("heyalgo exa integration", () => {
       assert.equal(await runCli(["exa", "eval", p], badEvalIo), 1);
       assert.equal(callsMade, 0);
     }
+
+    // Reserved __proto__ key rejected with zero outbound requests (alone and alongside valid key).
+    for (const argv of [
+      ["exa", "decide", "Stripe", "-q", "__proto__:Is it B2B?"],
+      ["exa", "decide", "Stripe", "-q", "b2b:Is it B2B?", "-q", "__proto__:Hidden?"],
+    ]) {
+      let protoCalls = 0;
+      const protoQIo = captureIo(env, {
+        fetchImpl: async () => { protoCalls++; throw new Error("should not call API"); },
+      });
+      assert.equal(await runCli(argv, protoQIo), 1);
+      assert.match(protoQIo.readErr(), /reserved/i);
+      assert.equal(protoCalls, 0);
+    }
+
+    // Conflicting question key between --decisions-file and --preset qualify fails upfront with zero calls.
+    const conflictRubric = join(tmp, "conflict-rubric.json");
+    writeFileSync(
+      conflictRubric,
+      JSON.stringify({ questions: { is_b2b: { type: "noul", instructions: "Conflicts with preset" } } }),
+    );
+    let conflictCalls = 0;
+    const conflictIo = captureIo(env, {
+      fetchImpl: async () => { conflictCalls++; throw new Error("should not call API"); },
+    });
+    assert.equal(
+      await runCli(["exa", "decide", "Stripe", "--preset", "qualify", "--decisions-file", conflictRubric], conflictIo),
+      1,
+    );
+    assert.match(conflictIo.readErr(), /Duplicate question key "is_b2b"/);
+    assert.equal(conflictCalls, 0);
+
+    // Upstream error echoing EXA_API_KEY is redacted before printing.
+    const redactIo = captureIo(
+      { EXA_API_KEY: "exa_super_secret_token", EXA_BASE_URL: baseUrl },
+      {
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: "Rejected key exa_super_secret_token" }), { status: 401 }),
+      },
+    );
+    assert.equal(await runCli(["exa", "search", "Exa"], redactIo), 1);
+    assert.equal(redactIo.readErr().includes("exa_super_secret_token"), false);
+    assert.match(redactIo.readErr(), /\[REDACTED\]/);
+
+    // Short flag boundary: `-q -h` fails with missing value and zero outbound requests.
+    let shortBoundaryCalls = 0;
+    const shortBoundaryIo = captureIo(env, {
+      fetchImpl: async () => { shortBoundaryCalls++; throw new Error("should not call API"); },
+    });
+    assert.equal(await runCli(["exa", "decide", "Stripe", "-q", "-h"], shortBoundaryIo), 1);
+    assert.match(shortBoundaryIo.readErr(), /Missing value for -q/);
+    assert.equal(shortBoundaryCalls, 0);
 
     // --decisions-file respects --prompt and --preset qualify.
     const customRubric = join(tmp, "custom-rubric.json");

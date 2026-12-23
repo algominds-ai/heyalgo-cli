@@ -7,6 +7,7 @@ const VALID_SNAPSHOT_SEARCH_TYPES = new Set(["auto", "lite"]);
 const VALID_EVAL_MODES = new Set(["search", "decide", "contents"]);
 const VALID_DECISION_TYPES = new Set(["noul", "choice", "score"]);
 const VALID_DECISION_ASSERT_KEYS = new Set(["choice", "minNoul", "maxNoul", "minScore", "maxScore"]);
+const RESERVED_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const EVAL_ALLOWED_KEYS = {
   search: new Set([
@@ -101,6 +102,9 @@ export function validateDecisionsRubric(decisions, label = "decisions") {
     throw new Error(`${label} supports at most 100 questions per request.`);
   }
   for (const [key, q] of entries) {
+    if (RESERVED_OBJECT_KEYS.has(key)) {
+      throw new Error(`Question key "${key}" in ${label} is reserved. Choose a different key.`);
+    }
     if (!isPlainObject(q) || !VALID_DECISION_TYPES.has(q.type)) {
       throw new Error(`Question "${key}" in ${label} must be an object with type "noul", "choice", or "score".`);
     }
@@ -237,13 +241,19 @@ function assertSnapshotCompatible(baseUrl, opts = {}) {
   }
 }
 
-function formatExaError(path, status, body, rawText) {
+function redactSecret(text, secret) {
+  if (!secret || !text) return text;
+  return String(text).split(secret).join("[REDACTED]");
+}
+
+function formatExaError(path, status, body, rawText, secret = null) {
   const tag = body?.tag || body?.error?.tag || "";
-  const message =
+  const rawMessage =
     (typeof body?.error === "string" ? body.error : body?.error?.message) ||
     body?.message ||
     rawText.slice(0, 240) ||
     `HTTP ${status}`;
+  const message = redactSecret(rawMessage, secret);
 
   if (status === 401) {
     return `Exa API authentication failed (401): ${message}. Verify EXA_API_KEY at https://dashboard.exa.ai/api-keys.`;
@@ -267,6 +277,7 @@ export async function exaRequest(path, payload, ctx = {}) {
   const timeoutMs = ctx.timeoutMs ?? resolveTimeoutMs(ctx.env, DEFAULT_TIMEOUT_MS);
 
   let res;
+  let rawText;
   try {
     res = await fetchImpl(`${baseUrl}${path}`, {
       method: "POST",
@@ -279,6 +290,7 @@ export async function exaRequest(path, payload, ctx = {}) {
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(timeoutMs),
     });
+    rawText = await res.text();
   } catch (err) {
     if (err && typeof err === "object" && (err.name === "TimeoutError" || err.name === "AbortError")) {
       throw new Error(`Exa API ${path} timed out after ${timeoutMs}ms. Set EXA_TIMEOUT_MS to increase the timeout.`);
@@ -286,7 +298,6 @@ export async function exaRequest(path, payload, ctx = {}) {
     throw err;
   }
 
-  const rawText = await res.text();
   let body = null;
   if (rawText.trim()) {
     try {
@@ -297,7 +308,7 @@ export async function exaRequest(path, payload, ctx = {}) {
   }
 
   if (!res.ok) {
-    throw new Error(formatExaError(path, res.status, body, rawText));
+    throw new Error(formatExaError(path, res.status, body, rawText, apiKey));
   }
   if (!isPlainObject(body)) {
     throw new Error(`Unexpected empty or non-JSON response from Exa API ${path} (${res.status}).`);
@@ -494,6 +505,9 @@ export function parseQuestionSpecs(rawQuestions, existingKeys = new Set()) {
     const colon = entry.indexOf(":");
     if (colon > 0 && /^[a-zA-Z0-9_-]{1,64}$/.test(entry.slice(0, colon).trim())) {
       const key = entry.slice(0, colon).trim();
+      if (RESERVED_OBJECT_KEYS.has(key)) {
+        throw new Error(`Question key "${key}" is reserved. Choose a different key.`);
+      }
       const instructions = entry.slice(colon + 1).trim();
       if (!instructions) {
         throw new Error(`Question "${key}" is missing instructions after ":".`);
@@ -545,6 +559,15 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
     }
     const fromFile = loadDecisionsFile(opts.decisionsFile.trim());
     const base = preset === "qualify" ? buildQualifyDecisions(trimmed, cleanDomain) : null;
+    if (base) {
+      for (const key of Object.keys(fromFile.questions)) {
+        if (Object.hasOwn(base.questions, key)) {
+          throw new Error(
+            `Duplicate question key "${key}" in --decisions-file conflicts with --preset qualify. Rename the key or omit --preset qualify.`,
+          );
+        }
+      }
+    }
     const mergedQuestions = { ...(base?.questions || {}), ...fromFile.questions };
     if (opts.questions?.length) {
       const extra = parseQuestionSpecs(opts.questions, new Set(Object.keys(mergedQuestions)));
@@ -643,6 +666,9 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
       }
     }
   }
+  const validatedAnswers = Object.fromEntries(
+    questionKeys.map((qKey) => [qKey, data.decisions.answers[qKey]]),
+  );
   return {
     requestId,
     query: searchQuery,
@@ -650,7 +676,7 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
     questions: Object.fromEntries(
       Object.entries(decisions.questions).map(([k, q]) => [k, q?.instructions || k]),
     ),
-    answers: data.decisions.answers,
+    answers: validatedAnswers,
     searchTime: data.searchTime ?? null,
     costDollars: data.costDollars ?? null,
   };

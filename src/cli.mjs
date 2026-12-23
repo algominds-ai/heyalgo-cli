@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { clearConfig, readConfig, resolveOrigin, writeConfig } from "./config.mjs";
 import {
   checkDomainDeliverability,
@@ -250,6 +251,12 @@ function assertAllowedFlags(flags, allowed, commandLabel) {
   }
 }
 
+const SHORT_FLAGS = new Set(["-h", "-v", "-n", "-q"]);
+
+function isFlagBoundary(token) {
+  return token === undefined || token.startsWith("--") || SHORT_FLAGS.has(token);
+}
+
 export function parseFlags(argv) {
   const positional = [];
   const flags = {};
@@ -275,7 +282,7 @@ export function parseFlags(argv) {
     }
     if (arg === "-n") {
       const next = argv[i + 1];
-      if (next === undefined || next.startsWith("--")) {
+      if (isFlagBoundary(next)) {
         throw new Error("Missing value for -n (--num).");
       }
       flags.num = argv[++i];
@@ -283,7 +290,7 @@ export function parseFlags(argv) {
     }
     if (arg === "-q") {
       const next = argv[i + 1];
-      if (next === undefined || next.startsWith("--")) {
+      if (isFlagBoundary(next)) {
         throw new Error("Missing value for -q (--question).");
       }
       assignFlag(flags, "question", argv[++i]);
@@ -314,7 +321,7 @@ export function parseFlags(argv) {
         continue;
       }
       const next = argv[i + 1];
-      if (next === undefined || next.startsWith("--")) {
+      if (isFlagBoundary(next)) {
         if (VALUE_FLAGS.has(raw)) {
           throw new Error(`Missing value for --${raw}.`);
         }
@@ -908,8 +915,10 @@ async function cmdExa(positional, flags, io) {
       io.stdout.write("Changed since snapshot:\n");
       for (const item of res.changed) {
         io.stdout.write(`  [~] ${item.afterTitle || item.url}\n      ${item.url}\n`);
-        if (item.beforeTitle && item.afterTitle && item.beforeTitle !== item.afterTitle) {
-          io.stdout.write(`      Title:  "${item.beforeTitle}" -> "${item.afterTitle}"\n`);
+        if ((item.beforeTitle || item.afterTitle) && item.beforeTitle !== item.afterTitle) {
+          io.stdout.write(
+            `      Title:  "${item.beforeTitle || "(untitled)"}" -> "${item.afterTitle || "(untitled)"}"\n`,
+          );
         }
         if (item.beforeExcerpt) io.stdout.write(`      Before: ${item.beforeExcerpt}\n`);
         if (item.afterExcerpt) io.stdout.write(`      After:  ${item.afterExcerpt}\n`);
@@ -942,7 +951,7 @@ async function cmdExa(positional, flags, io) {
       suite = JSON.parse(raw);
     } catch (err) {
       if (err && typeof err === "object" && err.code === "ENOENT") {
-        throw new Error(`Eval suite file not found: "${suitePath}".`);
+        throw new Error(`Eval suite file not found: "${suitePath ?? fileURLToPath(DEFAULT_EVAL_SUITE_URL)}".`);
       }
       throw new Error(`Could not load eval suite: ${err instanceof Error ? err.message : String(err)}`);
     }
