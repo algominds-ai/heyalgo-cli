@@ -1,9 +1,16 @@
 # HeyAlgo CLI (`heyalgo`)
 
+[![CI](https://github.com/algominds-ai/heyalgo-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/algominds-ai/heyalgo-cli/actions/workflows/ci.yml)
+[![Release v0.2.0](https://img.shields.io/github/v/release/algominds-ai/heyalgo-cli?style=flat-square&color=2563eb)](https://github.com/algominds-ai/heyalgo-cli/releases/tag/v0.2.0)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](./LICENSE)
+[![Node >=20](https://img.shields.io/badge/Node-%3E%3D20-339933?style=flat-square)](./package.json)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0ea5e9?style=flat-square)](./package.json)
 [![HeyAlgo MCP server](https://glama.ai/mcp/connectors/ai.heyalgo/mcp/badges/score.svg)](https://glama.ai/mcp/connectors/ai.heyalgo/mcp)
 [![HeyAlgo on MCP.so](https://mcp.so/api/badge/server/heyalgo.svg)](https://mcp.so/servers/heyalgo)
 
-Official CLI for [HeyAlgo](https://heyalgo.ai), an AI outbound sales agent and hosted 150+ tool Model Context Protocol (MCP) server for B2B lead generation, dated last-90-day buying signals, cold email, LinkedIn outreach, and approval-first reply workflows.
+Open-source **Exa AI Search, Snapshot, Decisions & Evals CLI** plus the official CLI for [HeyAlgo](https://heyalgo.ai) (hosted 150+ tool B2B GTM MCP server for Claude Code, Codex, Cursor, VS Code, Antigravity, and Gemini CLI).
+
+![HeyAlgo CLI native Exa Search, Decisions, Snapshot diff, and eval terminal demo](./assets/exa-cli-demo.svg)
 
 Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all 150+ hosted HeyAlgo GTM tools for **Claude Code**, **Claude**, **OpenAI Codex**, **ChatGPT**, **Cursor**, **VS Code**, **Google Antigravity**, **Gemini CLI**, **AWS Kiro**, and bash agents.
 
@@ -23,37 +30,40 @@ Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all
 
 `heyalgo` uses **[Exa](https://exa.ai)** as its default open-source AI web search engine for standalone local research, temporal diffing, structured account qualification, and reproducible search evaluations. Zero runtime dependencies, MIT-licensed, bring your own `EXA_API_KEY` ([get a key](https://dashboard.exa.ai/api-keys)) — no HeyAlgo account required.
 
+Run immediately from GitHub (Node 20+, zero install):
+
 ```bash
 export EXA_API_KEY="your-exa-api-key"
 
 # 1. Live token-efficient AI web search (highlights by default)
-npx heyalgo exa search "Series A developer tools hiring sales engineers" --num 5 --json
+npx --yes github:algominds-ai/heyalgo-cli exa search "Series A developer tools hiring sales engineers" --num 5 --json
 
-# 2. Extract clean page contents or highlights from URLs
-npx heyalgo exa contents https://exa.ai/docs/search/snapshot --highlights
+# 2. Extract clean page contents or highlights from URLs (with optional Snapshot pinning)
+npx --yes github:algominds-ai/heyalgo-cli exa contents https://exa.ai/ --as-of 2026-12-01 --highlights
 
-# 3. Search the web as it existed on a fixed date (Exa Snapshot)
-npx heyalgo exa snapshot "Exa AI search engine" --as-of 2026-12-01 --num 3
+# 3. Search the web as it existed on a fixed UTC date (Exa Snapshot)
+npx --yes github:algominds-ai/heyalgo-cli exa snapshot "Exa AI search engine" --as-of 2026-12-01 --num 3
 
 # 4. Structured B2B account qualification with typed probabilities (Exa Decisions)
-npx heyalgo exa decide "Stripe" --domain stripe.com --json
+npx --yes github:algominds-ai/heyalgo-cli exa decide "Stripe" --domain stripe.com
 
-# 5. Custom yes/no (noul) questions or JSON rubric via Exa Decisions
-npx heyalgo exa decide "Linear" --domain linear.app \
-  --question "is_b2b:Does Linear sell primarily to software teams?" \
-  --question "enterprise_ready:Does Linear advertise enterprise security or SSO?"
+# 5. Compose the B2B qualify rubric with custom yes/no (noul) questions
+npx --yes github:algominds-ai/heyalgo-cli exa decide "Stripe" --domain stripe.com --preset qualify \
+  --question "soc2:Does Stripe publish SOC 2 or PCI compliance?"
 
 # 6. Temporal signal diff: compare live web vs. an earlier Exa Snapshot
-npx heyalgo exa diff "Stripe pricing plans" --as-of 2026-11-01 --domains stripe.com
+npx --yes github:algominds-ai/heyalgo-cli exa diff "Exa AI search" --as-of 2026-12-01 --domains exa.ai -n 3
 
 # 7. Run the bundled open-source Search, Decisions & Snapshot eval suite
-npx heyalgo exa eval --json
+npx --yes github:algominds-ai/heyalgo-cli exa eval
 
 # 8. Auto-install Exa's hosted MCP (https://mcp.exa.ai/mcp) into Claude Code, Codex & Cursor
-npx heyalgo exa mcp-install
+npx --yes github:algominds-ai/heyalgo-cli exa mcp-install
 ```
 
-See [`evals/exa-search-signals.eval.json`](./evals/exa-search-signals.eval.json) for the default eval fixture and [`templates/exa-mcp.json`](./templates/exa-mcp.json) for a combined Exa + HeyAlgo MCP config.
+*(Or clone locally: `git clone https://github.com/algominds-ai/heyalgo-cli && cd heyalgo-cli && npm link`, then run `heyalgo exa ...` directly.)*
+
+See [`evals/exa-search-signals.eval.json`](./evals/exa-search-signals.eval.json) for the default eval fixture, [`templates/exa-mcp.json`](./templates/exa-mcp.json) for a combined Exa + HeyAlgo MCP config, and [`CHANGELOG.md`](./CHANGELOG.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) for releases and contribution guidelines.
 
 ## Quick Start (Hosted HeyAlgo MCP)
 

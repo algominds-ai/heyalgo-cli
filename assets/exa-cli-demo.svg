@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560" role="img" aria-label="HeyAlgo CLI native Exa Search, Decisions, Snapshot diff, and eval terminal demo">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b0f17"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#181f2c"/>
+      <stop offset="100%" stop-color="#141b26"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="560" rx="14" fill="url(#bg)" stroke="#243044" stroke-width="1.5"/>
+  <rect width="960" height="40" rx="14" fill="url(#bar)"/>
+  <rect y="26" width="960" height="14" fill="url(#bar)"/>
+  <line x1="0" y1="40" x2="960" y2="40" stroke="#243044" stroke-width="1"/>
+  <circle cx="24" cy="20" r="6" fill="#ff5f56"/>
+  <circle cx="44" cy="20" r="6" fill="#ffbd2e"/>
+  <circle cx="64" cy="20" r="6" fill="#27c93f"/>
+  <text x="480" y="25" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600">heyalgo-cli v0.2.0 — Native Exa Search, Snapshot, Decisions &amp; Evals (MIT · Zero Dependencies)</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5">
+    <text x="28" y="74" fill="#64748b">$</text>
+    <text x="44" y="74" fill="#e2e8f0" font-weight="600">npx github:algominds-ai/heyalgo-cli exa decide "Stripe" --domain stripe.com --preset qualify -q "soc2:Publishes SOC 2/PCI?"</text>
+
+    <text x="28" y="102" fill="#93c5fd" font-weight="600">Exa Decisions: Stripe (stripe.com)</text>
+    <text x="28" y="122" fill="#94a3b8">Sources: 8 · $0.007</text>
+
+    <text x="40" y="148" fill="#cbd5e1">operating_status</text>
+    <text x="230" y="148" fill="#38bdf8">[choice]</text>
+    <text x="305" y="148" fill="#4ade80" font-weight="600">operating</text>
+    <text x="388" y="148" fill="#94a3b8">(98.6% prob, conf 0.9856)</text>
+
+    <text x="40" y="170" fill="#cbd5e1">is_b2b</text>
+    <text x="230" y="170" fill="#a78bfa">[noul]</text>
+    <text x="305" y="170" fill="#4ade80" font-weight="600">98.6% yes</text>
+
+    <text x="40" y="192" fill="#cbd5e1">active_growth_signals</text>
+    <text x="230" y="192" fill="#a78bfa">[noul]</text>
+    <text x="305" y="192" fill="#4ade80" font-weight="600">92.8% yes</text>
+
+    <text x="40" y="214" fill="#cbd5e1">technical_buyer_fit</text>
+    <text x="230" y="214" fill="#fbbf24">[score]</text>
+    <text x="305" y="214" fill="#4ade80" font-weight="600">2.8146</text>
+    <text x="368" y="214" fill="#94a3b8">(conf 0.8317) — Core AI, data, or developer infrastructure</text>
+
+    <text x="40" y="236" fill="#cbd5e1">soc2</text>
+    <text x="230" y="236" fill="#a78bfa">[noul]</text>
+    <text x="305" y="236" fill="#4ade80" font-weight="600">67.6% yes</text>
+
+    <line x1="28" y1="258" x2="932" y2="258" stroke="#1e293b" stroke-width="1"/>
+
+    <text x="28" y="286" fill="#64748b">$</text>
+    <text x="44" y="286" fill="#e2e8f0" font-weight="600">npx github:algominds-ai/heyalgo-cli exa diff "Exa AI search" --as-of 2026-12-01 --domains exa.ai -n 3</text>
+
+    <text x="28" y="314" fill="#93c5fd" font-weight="600">Exa Temporal Diff: "Exa AI search" (live vs. 2026-12-01)</text>
+    <text x="28" y="334" fill="#94a3b8">Summary: +0 added · ~3 changed · -0 removed · =0 unchanged</text>
+
+    <text x="40" y="360" fill="#fbbf24">[~]</text>
+    <text x="72" y="360" fill="#e2e8f0" font-weight="600">Exa | Search API for AI Agents — Real-Time Web Data</text>
+    <text x="72" y="380" fill="#60a5fa">https://exa.ai/</text>
+    <text x="72" y="400" fill="#f87171">Before:</text>
+    <text x="134" y="400" fill="#94a3b8">Exa gives AI agents web search and research tools. Use the Search API to find...</text>
+    <text x="72" y="420" fill="#4ade80">After:</text>
+    <text x="134" y="420" fill="#cbd5e1">Exa has the largest index of public and private information. We crawl and index...</text>
+
+    <line x1="28" y1="442" x2="932" y2="442" stroke="#1e293b" stroke-width="1"/>
+
+    <text x="28" y="470" fill="#64748b">$</text>
+    <text x="44" y="470" fill="#e2e8f0" font-weight="600">npx github:algominds-ai/heyalgo-cli exa eval</text>
+    <text x="28" y="496" fill="#4ade80" font-weight="600">Pass: 3/3 (100%)</text>
+    <text x="172" y="496" fill="#94a3b8">· p50 389ms · p95 545ms · $0.014  (live-docs-search, decisions-b2b-qualification, snapshot-date-pinned)</text>
+    <text x="28" y="528" fill="#64748b">github.com/algominds-ai/heyalgo-cli · MIT License · BYOK EXA_API_KEY (no HeyAlgo account required)</text>
+  </g>
+</svg>
