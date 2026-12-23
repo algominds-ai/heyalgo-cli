@@ -616,8 +616,59 @@ describe("heyalgo exa integration", () => {
     assert.equal(await runCli(["exa", "bogus-sub", "--json"], unknownJsonIo), 1);
     assert.match(JSON.parse(unknownJsonIo.readErr()).error, /Unknown exa subcommand: "bogus-sub"/);
 
+    // Empty eval suite path, extra paths, and empty --decisions-file= fail upfront with zero outbound calls.
+    for (const argv of [
+      ["exa", "eval", ""],
+      ["exa", "eval", "a.json", "b.json"],
+      ["exa", "decide", "Stripe", "--decisions-file="],
+      ["exa", "decide", "Stripe", "--decisions-file", ""],
+    ]) {
+      let emptyArgCalls = 0;
+      const emptyArgIo = captureIo(env, {
+        fetchImpl: async () => { emptyArgCalls++; throw new Error("should not call API"); },
+      });
+      assert.equal(await runCli(argv, emptyArgIo), 1);
+      assert.equal(emptyArgCalls, 0);
+    }
+
+    // Malformed HTTP 200 {} Snapshot response aborts exa diff before issuing the live search.
+    let diffCalls = 0;
+    const malformedSnapIo = captureIo(env, {
+      fetchImpl: async () => {
+        diffCalls++;
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    assert.equal(await runCli(["exa", "diff", "Exa", "--as-of", "2026-12-01"], malformedSnapIo), 1);
+    assert.match(malformedSnapIo.readErr(), /Malformed Exa API \/search response/);
+    assert.equal(diffCalls, 1);
+
+    // Diff detects content changes occurring past character 240 without truncating them away.
+    const prefix = "A".repeat(260);
+    const lateDiffIo = captureIo(env, {
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const text = body.contents?.snapshotAsOf ? `${prefix} price=$29/mo` : `${prefix} price=$49/mo`;
+        return new Response(
+          JSON.stringify({
+            requestId: "r_late",
+            results: [{ id: "https://example.com/pricing", url: "https://example.com/pricing", title: "Pricing", highlights: [text] }],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    assert.equal(await runCli(["exa", "diff", "pricing", "--as-of", "2026-12-01", "--json"], lateDiffIo), 0);
+    const lateDiff = JSON.parse(lateDiffIo.readOut());
+    assert.equal(lateDiff.summary.changedCount, 1);
+    assert.notEqual(lateDiff.changed[0].beforeExcerpt, lateDiff.changed[0].afterExcerpt);
+    assert.match(lateDiff.changed[0].afterExcerpt, /\$49\/mo/);
+
     // Malformed eval case #2 after a valid case #1 fails preflight with ZERO outbound calls.
     const badCases = [
+      { id: 123, mode: "search", query: "Exa" },
+      { id: "bad-include", mode: "search", query: "Exa", includeDomains: "exa.ai" },
+      { id: "bad-text-bool", mode: "search", query: "Exa", text: "false" },
       { id: "bad-domains", mode: "search", query: "Exa", expectedDomains: "exa.ai" },
       { id: "bad-num", mode: "search", query: "Exa", numResults: 0 },
       { id: "bad-snap-type", mode: "search", query: "Exa", snapshotDaysAgo: 10, type: "deep" },

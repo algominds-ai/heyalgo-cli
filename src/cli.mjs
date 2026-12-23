@@ -926,11 +926,18 @@ async function cmdExa(positional, flags, io) {
   }
 
   if (sub === "eval") {
-    const suitePath = rest[0];
+    if (rest.length > 1) {
+      throw new Error("Usage: npx heyalgo exa eval [suite.json] [--json] (at most one suite path).");
+    }
+    const hasExplicitPath = rest.length === 1;
+    const suitePath = hasExplicitPath ? rest[0] : null;
+    if (hasExplicitPath && (typeof suitePath !== "string" || !suitePath.trim())) {
+      throw new Error("Eval suite path cannot be empty.");
+    }
     let suite;
     try {
-      const raw = suitePath
-        ? readFileSync(suitePath, "utf8")
+      const raw = hasExplicitPath
+        ? readFileSync(suitePath.trim(), "utf8")
         : readFileSync(DEFAULT_EVAL_SUITE_URL, "utf8");
       suite = JSON.parse(raw);
     } catch (err) {

@@ -215,7 +215,10 @@ export function configureClaudeCodeExaMcp(endpoint, apiKey = null, exec = execFi
     exec,
   );
   if (apiKey && result.status === "configured") {
-    return { ...result, note: "Uses ${EXA_API_KEY} env reference (no literal secret passed on argv)." };
+    return {
+      ...result,
+      note: "Uses ${EXA_API_KEY} env reference (export EXA_API_KEY in Claude Code's launch environment; no literal secret passed on argv).",
+    };
   }
   return result;
 }

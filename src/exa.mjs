@@ -174,6 +174,7 @@ export async function exaRequest(path, payload, ctx = {}) {
 
   const res = await fetchImpl(`${baseUrl}${path}`, {
     method: "POST",
+    redirect: "error",
     headers: {
       "content-type": "application/json",
       accept: "application/json",
@@ -185,17 +186,19 @@ export async function exaRequest(path, payload, ctx = {}) {
 
   const rawText = await res.text();
   let body = null;
-  try {
-    body = rawText ? JSON.parse(rawText) : {};
-  } catch {
-    body = null;
+  if (rawText.trim()) {
+    try {
+      body = JSON.parse(rawText);
+    } catch {
+      body = null;
+    }
   }
 
   if (!res.ok) {
     throw new Error(formatExaError(path, res.status, body, rawText));
   }
-  if (!body || typeof body !== "object") {
-    throw new Error(`Unexpected non-JSON response from Exa API ${path} (${res.status}).`);
+  if (!isPlainObject(body)) {
+    throw new Error(`Unexpected empty or non-JSON response from Exa API ${path} (${res.status}).`);
   }
 
   return {
@@ -259,12 +262,15 @@ export async function exaSearch(query, opts = {}, ctx = {}) {
   }
 
   const { data, requestId } = await exaRequest("/search", payload, { ...ctx, baseUrl });
+  if (!Array.isArray(data.results)) {
+    throw new Error('Malformed Exa API /search response: missing "results" array.');
+  }
   return {
     requestId,
     query: trimmed,
     type,
     snapshotAsOf: contents.snapshotAsOf ?? null,
-    results: Array.isArray(data.results) ? data.results : [],
+    results: data.results,
     searchTime: data.searchTime ?? null,
     costDollars: data.costDollars ?? null,
     warnings: data.warnings ?? [],
@@ -315,10 +321,13 @@ export async function exaContents(urls, opts = {}, ctx = {}) {
   }
 
   const { data, requestId } = await exaRequest("/contents", payload, { ...ctx, baseUrl });
+  if (!Array.isArray(data.results)) {
+    throw new Error('Malformed Exa API /contents response: missing "results" array.');
+  }
   return {
     requestId,
     snapshotAsOf: payload.snapshotAsOf ?? null,
-    results: Array.isArray(data.results) ? data.results : [],
+    results: data.results,
     statuses: Array.isArray(data.statuses) ? data.statuses : [],
     searchTime: null,
     costDollars: data.costDollars ?? null,
@@ -419,16 +428,19 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
   }
 
   const cleanDomain = normalizeDomain(opts.domain);
-  const preset = opts.preset ? String(opts.preset).trim().toLowerCase() : null;
-  if (preset && preset !== "qualify") {
-    throw new Error(`Invalid --preset "${preset}". Supported presets: qualify.`);
+  const preset = opts.preset !== undefined ? String(opts.preset).trim().toLowerCase() : null;
+  if (preset !== null && preset !== "qualify") {
+    throw new Error(`Invalid --preset "${opts.preset}". Supported presets: qualify.`);
   }
 
   let decisions;
-  if (opts.decisions) {
+  if (opts.decisions !== undefined) {
     decisions = validateDecisionsRubric(opts.decisions, "decisions");
-  } else if (opts.decisionsFile) {
-    const fromFile = loadDecisionsFile(opts.decisionsFile);
+  } else if (opts.decisionsFile !== undefined) {
+    if (typeof opts.decisionsFile !== "string" || !opts.decisionsFile.trim()) {
+      throw new Error("Missing or empty file path for --decisions-file.");
+    }
+    const fromFile = loadDecisionsFile(opts.decisionsFile.trim());
     const base = preset === "qualify" ? buildQualifyDecisions(trimmed, cleanDomain) : null;
     const mergedQuestions = { ...(base?.questions || {}), ...fromFile.questions };
     if (opts.questions?.length) {
@@ -493,14 +505,20 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
   if (opts.excludeDomains?.length) payload.excludeDomains = opts.excludeDomains;
 
   const { data, requestId } = await exaRequest("/search", payload, ctx);
+  if (!Array.isArray(data.results)) {
+    throw new Error('Malformed Exa API /search response: missing "results" array.');
+  }
+  if (!isPlainObject(data.decisions?.answers)) {
+    throw new Error('Malformed Exa Decisions response: missing "decisions.answers" object.');
+  }
   return {
     requestId,
     query: searchQuery,
-    results: Array.isArray(data.results) ? data.results : [],
+    results: data.results,
     questions: Object.fromEntries(
       Object.entries(decisions.questions).map(([k, q]) => [k, q?.instructions || k]),
     ),
-    answers: data.decisions?.answers ?? {},
+    answers: data.decisions.answers,
     searchTime: data.searchTime ?? null,
     costDollars: data.costDollars ?? null,
   };
@@ -519,6 +537,40 @@ function normalizeUrlKey(rawUrl) {
 
 function normalizeText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function extractFullContent(result) {
+  const raw = Array.isArray(result?.highlights) && result.highlights.length
+    ? result.highlights.join(" ... ")
+    : result?.summary || result?.text || "";
+  return String(raw).replace(/\s+/g, " ").trim();
+}
+
+function formatDiffExcerpts(beforeFull, afterFull, maxLen = DIFF_EXCERPT_LEN) {
+  if (beforeFull.length <= maxLen && afterFull.length <= maxLen) {
+    return { beforeExcerpt: beforeFull, afterExcerpt: afterFull };
+  }
+  let diffAt = 0;
+  const minLen = Math.min(beforeFull.length, afterFull.length);
+  while (diffAt < minLen && beforeFull[diffAt] === afterFull[diffAt]) {
+    diffAt++;
+  }
+  if (diffAt < maxLen - 20) {
+    return {
+      beforeExcerpt: beforeFull.length > maxLen ? `${beforeFull.slice(0, maxLen - 1)}…` : beforeFull,
+      afterExcerpt: afterFull.length > maxLen ? `${afterFull.slice(0, maxLen - 1)}…` : afterFull,
+    };
+  }
+  const start = Math.max(0, diffAt - 40);
+  const windowLen = maxLen - 2;
+  const sliceWithEllipsis = (str) => {
+    const body = str.slice(start, start + windowLen);
+    return `${start > 0 ? "…" : ""}${body}${start + windowLen < str.length ? "…" : ""}`;
+  };
+  return {
+    beforeExcerpt: sliceWithEllipsis(beforeFull),
+    afterExcerpt: sliceWithEllipsis(afterFull),
+  };
 }
 
 export async function exaDiff(target, opts = {}, ctx = {}) {
@@ -560,11 +612,13 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
 
   const snapshotByUrl = new Map();
   for (const r of snapshot.results) {
-    snapshotByUrl.set(normalizeUrlKey(r.url || r.id), r);
+    const key = normalizeUrlKey(r.url || r.id);
+    if (!snapshotByUrl.has(key)) snapshotByUrl.set(key, r);
   }
   const liveByUrl = new Map();
   for (const r of live.results) {
-    liveByUrl.set(normalizeUrlKey(r.url || r.id), r);
+    const key = normalizeUrlKey(r.url || r.id);
+    if (!liveByUrl.has(key)) liveByUrl.set(key, r);
   }
 
   const added = [];
@@ -582,11 +636,12 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
         excerpt: extractExcerpt(liveItem, DIFF_EXCERPT_LEN),
       });
     } else {
-      const beforeExcerpt = extractExcerpt(snapItem, DIFF_EXCERPT_LEN);
-      const afterExcerpt = extractExcerpt(liveItem, DIFF_EXCERPT_LEN);
+      const beforeFull = extractFullContent(snapItem);
+      const afterFull = extractFullContent(liveItem);
       const titleChanged = normalizeText(liveItem.title) !== normalizeText(snapItem.title);
-      const excerptChanged = normalizeText(afterExcerpt) !== normalizeText(beforeExcerpt);
+      const excerptChanged = normalizeText(afterFull) !== normalizeText(beforeFull);
       if (titleChanged || excerptChanged) {
+        const { beforeExcerpt, afterExcerpt } = formatDiffExcerpts(beforeFull, afterFull, DIFF_EXCERPT_LEN);
         changed.push({
           url: liveItem.url || liveItem.id,
           changeKind: titleChanged && excerptChanged
@@ -613,7 +668,7 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
       removed.push({
         url: snapItem.url || snapItem.id,
         title: snapItem.title || "",
-        excerpt: extractExcerpt(snapItem),
+        excerpt: extractExcerpt(snapItem, DIFF_EXCERPT_LEN),
       });
     }
   }
@@ -631,8 +686,8 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
     liveRequestId: live.requestId,
     snapshotRequestId: snapshot.requestId,
     summary: {
-      liveCount: live.results.length,
-      snapshotCount: snapshot.results.length,
+      liveCount: liveByUrl.size,
+      snapshotCount: snapshotByUrl.size,
       addedCount: added.length,
       removedCount: removed.length,
       changedCount: changed.length,
@@ -687,6 +742,9 @@ export function validateEvalSuite(suite, ctx = {}) {
     if (!isPlainObject(c)) {
       throw new Error(`Eval case #${i + 1} must be an object.`);
     }
+    if (c.id !== undefined && (typeof c.id !== "string" || !c.id.trim())) {
+      throw new Error(`Eval case #${i + 1} "id" must be a non-empty string.`);
+    }
     const label = c.id ? `Eval case "${c.id}"` : `Eval case #${i + 1}`;
     const mode = c.mode ?? "search";
     if (!VALID_EVAL_MODES.has(mode)) {
@@ -703,6 +761,23 @@ export function validateEvalSuite(suite, ctx = {}) {
     const baseUrl = (ctx.baseUrl ?? resolveExaBaseUrl(ctx.env)).replace(/\/+$/, "");
     if (c.numResults !== undefined) {
       parseNumResults(c.numResults);
+    }
+    if (c.includeDomains !== undefined) {
+      assertNonEmptyStringArray(c.includeDomains, `${label} includeDomains`);
+    }
+    if (c.excludeDomains !== undefined) {
+      assertNonEmptyStringArray(c.excludeDomains, `${label} excludeDomains`);
+    }
+    if (c.category !== undefined && (typeof c.category !== "string" || !c.category.trim())) {
+      throw new Error(`${label} category must be a non-empty string.`);
+    }
+    if (c.domain !== undefined && (typeof c.domain !== "string" || !c.domain.trim())) {
+      throw new Error(`${label} domain must be a non-empty string.`);
+    }
+    for (const boolField of ["highlights", "text", "summary"]) {
+      if (c[boolField] !== undefined && typeof c[boolField] !== "boolean") {
+        throw new Error(`${label} "${boolField}" must be a boolean.`);
+      }
     }
     const searchType = c.type !== undefined ? String(c.type).trim().toLowerCase() : "auto";
     if (mode !== "contents" && !VALID_SEARCH_TYPES.has(searchType)) {
