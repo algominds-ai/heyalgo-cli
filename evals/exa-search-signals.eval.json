@@ -1,0 +1,40 @@
+{
+  "name": "Exa Search, Decisions & Snapshot Eval Suite",
+  "description": "Open-source search quality, typed account qualification, and historical Snapshot evaluation suite powered by Exa.",
+  "cases": [
+    {
+      "id": "live-docs-search",
+      "mode": "search",
+      "query": "Exa Search API highlights and contents documentation",
+      "numResults": 5,
+      "type": "auto",
+      "minResults": 1,
+      "expectedDomains": ["exa.ai"],
+      "expectedKeywords": ["search"]
+    },
+    {
+      "id": "decisions-b2b-qualification",
+      "mode": "decide",
+      "query": "Stripe",
+      "domain": "stripe.com",
+      "numResults": 6,
+      "type": "auto",
+      "minResults": 1,
+      "expectedDomains": ["stripe.com"],
+      "expectedDecisions": {
+        "operating_status": { "choice": "operating" },
+        "is_b2b": { "minNoul": 0.7 }
+      }
+    },
+    {
+      "id": "snapshot-date-pinned-search",
+      "mode": "search",
+      "query": "Exa AI search engine",
+      "numResults": 3,
+      "type": "auto",
+      "snapshotDaysAgo": 21,
+      "minResults": 1,
+      "expectedDomains": ["exa.ai"]
+    }
+  ]
+}
