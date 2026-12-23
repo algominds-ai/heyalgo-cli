@@ -1,17 +1,20 @@
 import { readFileSync } from "node:fs";
 
 export const DEFAULT_EXA_BASE_URL = "https://api.exa.ai";
-export const EXA_MCP_BASE_URL = "https://mcp.exa.ai/mcp";
-export const DEFAULT_EXA_MCP_TOOLS = [
-  "web_search_exa",
-  "web_fetch_exa",
-  "web_search_advanced_exa",
-];
 
 const VALID_SEARCH_TYPES = new Set(["auto", "fast", "deep", "neural", "lite"]);
 const VALID_SNAPSHOT_SEARCH_TYPES = new Set(["auto", "lite"]);
+const VALID_EVAL_MODES = new Set(["search", "decide", "contents"]);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DEFAULT_TIMEOUT_MS = 30_000;
+
+function toFiniteCost(value) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+    return null;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
 
 export function resolveExaApiKey(env = process.env) {
   const key = env.EXA_API_KEY?.trim();
@@ -27,7 +30,7 @@ export function resolveExaBaseUrl(env = process.env) {
   return (env.EXA_BASE_URL?.trim() || DEFAULT_EXA_BASE_URL).replace(/\/+$/, "");
 }
 
-export function validateIsoDate(value, label = "--as-of") {
+export function validateIsoDate(value, label = "--as-of", { allowFuture = true, todayUtc } = {}) {
   if (typeof value !== "string" || !ISO_DATE_RE.test(value.trim())) {
     throw new Error(`${label} must be an ISO date in YYYY-MM-DD format (e.g. 2026-12-01).`);
   }
@@ -37,25 +40,49 @@ export function validateIsoDate(value, label = "--as-of") {
   if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
     throw new Error(`${label} is not a valid calendar date: ${normalized}`);
   }
+  if (!allowFuture) {
+    const today = todayUtc ?? new Date().toISOString().slice(0, 10);
+    if (normalized > today) {
+      throw new Error(`${label} cannot be in the future (${normalized} > ${today} UTC).`);
+    }
+  }
   return normalized;
 }
 
-export function parseCsvList(value) {
-  if (!value) return undefined;
+export function parseCsvList(value, label = "value") {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "boolean") {
+    throw new Error(`Missing value for ${label}.`);
+  }
   const items = (Array.isArray(value) ? value : [value])
     .flatMap((entry) => String(entry).split(","))
     .map((entry) => entry.trim())
     .filter(Boolean);
-  return items.length ? items : undefined;
+  if (!items.length) {
+    throw new Error(`${label} cannot be empty.`);
+  }
+  return items;
 }
 
 export function parseNumResults(raw, fallback = 5) {
-  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "boolean" || String(raw).trim() === "") {
+    throw new Error("--num must be an integer between 1 and 100.");
+  }
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
     throw new Error("--num must be an integer between 1 and 100.");
   }
   return parsed;
+}
+
+export function extractExcerpt(result, maxLen = 280) {
+  const raw = Array.isArray(result?.highlights) && result.highlights.length
+    ? result.highlights.join(" ... ")
+    : result?.summary || result?.text || "";
+  const compact = String(raw).replace(/\s+/g, " ").trim();
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1)}…`;
 }
 
 function assertSnapshotCompatible(baseUrl, opts = {}) {
@@ -154,7 +181,9 @@ export async function exaSearch(query, opts = {}, ctx = {}) {
   const contents = {};
   const explicitText = Boolean(opts.text);
   const explicitSummary = Boolean(opts.summary);
-  const explicitHighlights = opts.highlights === undefined ? !(explicitText || explicitSummary) : Boolean(opts.highlights);
+  const explicitHighlights = opts.highlights === undefined
+    ? !(explicitText || explicitSummary)
+    : Boolean(opts.highlights);
 
   if (explicitHighlights) contents.highlights = true;
   if (explicitText) contents.text = true;
@@ -162,7 +191,10 @@ export async function exaSearch(query, opts = {}, ctx = {}) {
 
   const baseUrl = (ctx.baseUrl ?? resolveExaBaseUrl(ctx.env)).replace(/\/+$/, "");
   if (opts.snapshotAsOf) {
-    const asOf = validateIsoDate(opts.snapshotAsOf, "--as-of");
+    const asOf = validateIsoDate(opts.snapshotAsOf, "--as-of", {
+      allowFuture: false,
+      todayUtc: ctx.todayUtc,
+    });
     if (!VALID_SNAPSHOT_SEARCH_TYPES.has(type)) {
       throw new Error(`Exa Snapshot search only supports --type auto or lite (received "${type}").`);
     }
@@ -200,22 +232,33 @@ export async function exaSearch(query, opts = {}, ctx = {}) {
   };
 }
 
+function validateHttpUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Invalid URL "${raw}". URLs must be valid http:// or https:// addresses.`);
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error(`Invalid URL "${raw}". URLs must be valid http:// or https:// addresses.`);
+  }
+  return parsed.href;
+}
+
 export async function exaContents(urls, opts = {}, ctx = {}) {
-  const ids = (Array.isArray(urls) ? urls : [urls])
+  const rawIds = (Array.isArray(urls) ? urls : [urls])
     .map((u) => String(u ?? "").trim())
     .filter(Boolean);
-  if (!ids.length) {
+  if (!rawIds.length) {
     throw new Error("Provide at least one URL to fetch with `heyalgo exa contents <url...>`.");
   }
-  for (const id of ids) {
-    if (!/^https?:\/\//i.test(id)) {
-      throw new Error(`Invalid URL "${id}". URLs must start with http:// or https://.`);
-    }
-  }
+  const ids = rawIds.map(validateHttpUrl);
 
   const explicitHighlights = Boolean(opts.highlights);
   const explicitSummary = Boolean(opts.summary);
-  const explicitText = opts.text === undefined ? !(explicitHighlights || explicitSummary) : Boolean(opts.text);
+  const explicitText = opts.text === undefined
+    ? !(explicitHighlights || explicitSummary)
+    : Boolean(opts.text);
 
   const payload = { ids };
   if (explicitText) payload.text = true;
@@ -224,7 +267,10 @@ export async function exaContents(urls, opts = {}, ctx = {}) {
 
   const baseUrl = (ctx.baseUrl ?? resolveExaBaseUrl(ctx.env)).replace(/\/+$/, "");
   if (opts.snapshotAsOf) {
-    const asOf = validateIsoDate(opts.snapshotAsOf, "--as-of");
+    const asOf = validateIsoDate(opts.snapshotAsOf, "--as-of", {
+      allowFuture: false,
+      todayUtc: ctx.todayUtc,
+    });
     assertSnapshotCompatible(baseUrl, {});
     payload.snapshotAsOf = asOf;
   }
@@ -239,9 +285,14 @@ export async function exaContents(urls, opts = {}, ctx = {}) {
   };
 }
 
+function normalizeDomain(domain) {
+  if (!domain) return "";
+  return String(domain).trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
+
 export function buildQualifyDecisions(subject, domain) {
   const cleanSubject = String(subject ?? "").trim();
-  const cleanDomain = domain ? String(domain).trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "") : "";
+  const cleanDomain = normalizeDomain(domain);
   const targetDesc = cleanDomain ? `${cleanSubject} (https://${cleanDomain})` : cleanSubject;
 
   return {
@@ -278,13 +329,16 @@ export function buildQualifyDecisions(subject, domain) {
   };
 }
 
-export function parseQuestionSpecs(rawQuestions) {
-  const list = (Array.isArray(rawQuestions) ? rawQuestions : [rawQuestions])
-    .map((q) => String(q ?? "").trim())
-    .filter(Boolean);
+export function parseQuestionSpecs(rawQuestions, existingKeys = new Set()) {
+  const list = Array.isArray(rawQuestions) ? rawQuestions : [rawQuestions];
   const questions = {};
-  for (let i = 0; i < list.length; i++) {
-    const entry = list[i];
+  let autoIndex = 1;
+
+  for (const rawEntry of list) {
+    if (typeof rawEntry !== "string" || !rawEntry.trim()) {
+      throw new Error("--question cannot be empty. Use --question \"key:Is this company B2B?\".");
+    }
+    const entry = rawEntry.trim();
     const colon = entry.indexOf(":");
     if (colon > 0 && /^[a-zA-Z0-9_-]{1,64}$/.test(entry.slice(0, colon).trim())) {
       const key = entry.slice(0, colon).trim();
@@ -292,9 +346,16 @@ export function parseQuestionSpecs(rawQuestions) {
       if (!instructions) {
         throw new Error(`Question "${key}" is missing instructions after ":".`);
       }
+      if (key in questions || existingKeys.has(key)) {
+        throw new Error(`Duplicate question key "${key}". Use unique keys for each --question.`);
+      }
       questions[key] = { type: "noul", instructions };
     } else {
-      questions[`q${i + 1}`] = { type: "noul", instructions: entry };
+      while (`q${autoIndex}` in questions || existingKeys.has(`q${autoIndex}`)) {
+        autoIndex++;
+      }
+      questions[`q${autoIndex}`] = { type: "noul", instructions: entry };
+      autoIndex++;
     }
   }
   return questions;
@@ -308,8 +369,15 @@ export function loadDecisionsFile(filePath) {
     throw new Error(`Could not read decisions JSON file "${filePath}": ${err.message}`);
   }
   const decisions = parsed?.decisions ?? parsed;
-  if (!decisions || typeof decisions !== "object" || !decisions.questions || typeof decisions.questions !== "object") {
-    throw new Error(`Decisions file "${filePath}" must contain a "questions" object.`);
+  if (
+    !decisions ||
+    typeof decisions !== "object" ||
+    Array.isArray(decisions) ||
+    !decisions.questions ||
+    typeof decisions.questions !== "object" ||
+    Array.isArray(decisions.questions)
+  ) {
+    throw new Error(`Decisions file "${filePath}" must contain a "questions" object (not an array).`);
   }
   return decisions;
 }
@@ -320,19 +388,38 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
     throw new Error("Provide a subject or search query for `heyalgo exa decide <query>`.");
   }
 
+  const cleanDomain = normalizeDomain(opts.domain);
+  const preset = opts.preset ? String(opts.preset).trim().toLowerCase() : null;
+  if (preset && preset !== "qualify") {
+    throw new Error(`Invalid --preset "${preset}". Supported presets: qualify.`);
+  }
+
   let decisions;
   if (opts.decisions) {
     decisions = opts.decisions;
   } else if (opts.decisionsFile) {
     decisions = loadDecisionsFile(opts.decisionsFile);
+    if (opts.questions?.length) {
+      const extra = parseQuestionSpecs(opts.questions, new Set(Object.keys(decisions.questions)));
+      decisions = { ...decisions, questions: { ...decisions.questions, ...extra } };
+    }
   } else if (opts.questions?.length) {
-    const questions = parseQuestionSpecs(opts.questions);
-    decisions = {
-      ...(opts.decisionPrompt ? { decisionPrompt: String(opts.decisionPrompt).trim() } : {}),
-      questions,
-    };
+    if (preset === "qualify") {
+      const base = buildQualifyDecisions(trimmed, cleanDomain);
+      const extra = parseQuestionSpecs(opts.questions, new Set(Object.keys(base.questions)));
+      decisions = {
+        decisionPrompt: opts.decisionPrompt ? String(opts.decisionPrompt).trim() : base.decisionPrompt,
+        questions: { ...base.questions, ...extra },
+      };
+    } else {
+      const questions = parseQuestionSpecs(opts.questions);
+      decisions = {
+        ...(opts.decisionPrompt ? { decisionPrompt: String(opts.decisionPrompt).trim() } : {}),
+        questions,
+      };
+    }
   } else {
-    decisions = buildQualifyDecisions(trimmed, opts.domain);
+    decisions = buildQualifyDecisions(trimmed, cleanDomain);
     if (opts.decisionPrompt) {
       decisions.decisionPrompt = String(opts.decisionPrompt).trim();
     }
@@ -352,8 +439,8 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
     throw new Error(`Invalid --type "${type}". Use one of: auto, fast, deep, lite, neural.`);
   }
 
-  const searchQuery = opts.domain && !trimmed.includes(opts.domain)
-    ? `${trimmed} (${opts.domain})`
+  const searchQuery = cleanDomain && !trimmed.toLowerCase().includes(cleanDomain.toLowerCase())
+    ? `${trimmed} (${cleanDomain})`
     : trimmed;
 
   const payload = {
@@ -371,6 +458,9 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
     requestId,
     query: searchQuery,
     results: Array.isArray(data.results) ? data.results : [],
+    questions: Object.fromEntries(
+      Object.entries(decisions.questions).map(([k, q]) => [k, q.instructions || k]),
+    ),
     answers: data.decisions?.answers ?? {},
     searchTime: data.searchTime ?? null,
     costDollars: data.costDollars ?? null,
@@ -388,15 +478,6 @@ function normalizeUrlKey(rawUrl) {
   }
 }
 
-function extractExcerpt(result, maxLen = 280) {
-  const raw = Array.isArray(result?.highlights) && result.highlights.length
-    ? result.highlights.join(" ... ")
-    : result?.text || result?.summary || "";
-  const compact = String(raw).replace(/\s+/g, " ").trim();
-  if (compact.length <= maxLen) return compact;
-  return `${compact.slice(0, maxLen - 1)}…`;
-}
-
 function fingerprintResult(result) {
   const title = String(result?.title ?? "").replace(/\s+/g, " ").trim().toLowerCase();
   const excerpt = extractExcerpt(result, 240).toLowerCase();
@@ -411,7 +492,10 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
   if (!opts.asOf) {
     throw new Error("Missing required --as-of YYYY-MM-DD flag for `heyalgo exa diff`.");
   }
-  const asOf = validateIsoDate(opts.asOf, "--as-of");
+  const asOf = validateIsoDate(opts.asOf, "--as-of", {
+    allowFuture: false,
+    todayUtc: ctx.todayUtc,
+  });
   const numResults = parseNumResults(opts.numResults, 5);
   const type = opts.type ? String(opts.type).trim().toLowerCase() : "auto";
   if (!VALID_SNAPSHOT_SEARCH_TYPES.has(type)) {
@@ -480,11 +564,11 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
     }
   }
 
-  const liveCost = Number(live.costDollars?.total);
-  const snapCost = Number(snapshot.costDollars?.total);
+  const liveCost = toFiniteCost(live.costDollars?.total);
+  const snapCost = toFiniteCost(snapshot.costDollars?.total);
   const totalCostDollars =
-    Number.isFinite(liveCost) || Number.isFinite(snapCost)
-      ? Number(((Number.isFinite(liveCost) ? liveCost : 0) + (Number.isFinite(snapCost) ? snapCost : 0)).toFixed(6))
+    liveCost !== null || snapCost !== null
+      ? Number(((liveCost ?? 0) + (snapCost ?? 0)).toFixed(6))
       : null;
 
   return {
@@ -524,10 +608,43 @@ function percentile(sortedNumbers, p) {
   return sortedNumbers[Math.max(0, idx)];
 }
 
-export async function runExaEval(suite, ctx = {}) {
-  if (!suite || !Array.isArray(suite.cases) || suite.cases.length === 0) {
+export function validateEvalSuite(suite, ctx = {}) {
+  if (!suite || typeof suite !== "object" || Array.isArray(suite)) {
+    throw new Error('Eval suite must be a JSON object with a non-empty "cases" array.');
+  }
+  if (!Array.isArray(suite.cases) || suite.cases.length === 0) {
     throw new Error('Eval suite must contain a non-empty "cases" array.');
   }
+
+  for (let i = 0; i < suite.cases.length; i++) {
+    const c = suite.cases[i];
+    if (!c || typeof c !== "object" || Array.isArray(c)) {
+      throw new Error(`Eval case #${i + 1} must be an object.`);
+    }
+    const label = c.id ? `Eval case "${c.id}"` : `Eval case #${i + 1}`;
+    const mode = c.mode ?? "search";
+    if (!VALID_EVAL_MODES.has(mode)) {
+      throw new Error(`${label} has invalid mode "${mode}". Use: search, decide, or contents.`);
+    }
+    if (mode === "contents") {
+      if (!Array.isArray(c.urls) || c.urls.length === 0) {
+        throw new Error(`${label} (mode: contents) requires a non-empty "urls" array.`);
+      }
+      c.urls.forEach(validateHttpUrl);
+    } else if (typeof c.query !== "string" || !c.query.trim()) {
+      throw new Error(`${label} (mode: ${mode}) requires a non-empty string "query".`);
+    }
+    if (c.snapshotAsOf !== undefined) {
+      validateIsoDate(c.snapshotAsOf, `${label} snapshotAsOf`, {
+        allowFuture: false,
+        todayUtc: ctx.todayUtc,
+      });
+    }
+  }
+}
+
+export async function runExaEval(suite, ctx = {}) {
+  validateEvalSuite(suite, ctx);
 
   const now = ctx.now ?? (() => Date.now());
   const caseResults = [];
@@ -550,7 +667,9 @@ export async function runExaEval(suite, ctx = {}) {
             includeDomains: testCase.includeDomains,
             excludeDomains: testCase.excludeDomains,
             snapshotAsOf: testCase.snapshotAsOf,
-            highlights: true,
+            highlights: testCase.highlights,
+            text: testCase.text,
+            summary: testCase.summary,
           },
           ctx,
         );
@@ -567,18 +686,17 @@ export async function runExaEval(suite, ctx = {}) {
           },
           ctx,
         );
-      } else if (mode === "contents") {
+      } else {
         response = await exaContents(
           testCase.urls,
           {
             snapshotAsOf: testCase.snapshotAsOf,
             highlights: testCase.highlights,
-            text: testCase.text ?? !testCase.highlights,
+            text: testCase.text,
+            summary: testCase.summary,
           },
           ctx,
         );
-      } else {
-        throw new Error(`Unsupported eval case mode: "${mode}".`);
       }
 
       const results = response.results ?? [];
@@ -645,9 +763,7 @@ export async function runExaEval(suite, ctx = {}) {
       (sum, r) => sum + ((r.highlights || []).join(" ").length || (r.text || "").length || (r.summary || "").length),
       0,
     );
-    const costDollars = Number.isFinite(Number(response?.costDollars?.total))
-      ? Number(response.costDollars.total)
-      : null;
+    const costDollars = toFiniteCost(response?.costDollars?.total);
 
     caseResults.push({
       id,

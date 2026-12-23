@@ -299,7 +299,7 @@ describe("heyalgo exa integration", () => {
     );
     const sentCustom = seenRequests.at(-1).body.decisions.questions;
     assert.equal(sentCustom.soc2.type, "noul");
-    assert.equal(sentCustom.q2.instructions, "Is Stripe public?");
+    assert.equal(sentCustom.q1.instructions, "Is Stripe public?");
 
     const rubricPath = join(tmp, "rubric.json");
     writeFileSync(rubricPath, JSON.stringify(buildQualifyDecisions("Stripe", "stripe.com")));
@@ -407,18 +407,95 @@ describe("heyalgo exa integration", () => {
     assert.equal(res.clients.length, 3);
   });
 
-  test("date validation and flag parsing edge cases", () => {
+  test("date validation, strict flag errors, preset merging, and eval schema validation", async () => {
+    const env = { EXA_API_KEY: "test-exa-key", EXA_BASE_URL: baseUrl };
+
     assert.equal(validateIsoDate("2026-12-01"), "2026-12-01");
     assert.throws(() => validateIsoDate("2026-02-30"), /not a valid calendar date/);
     assert.throws(() => validateIsoDate("12/01/2026"), /YYYY-MM-DD/);
-    assert.deepEqual(parseQuestionSpecs(["b2b:Is it B2B?", "Is it hiring?"]), {
-      b2b: { type: "noul", instructions: "Is it B2B?" },
-      q2: { type: "noul", instructions: "Is it hiring?" },
+    assert.throws(
+      () => validateIsoDate("2027-06-01", "--as-of", { allowFuture: false, todayUtc: "2026-12-23" }),
+      /cannot be in the future/,
+    );
+    assert.deepEqual(parseQuestionSpecs(["q1:First?", "Second?"]), {
+      q1: { type: "noul", instructions: "First?" },
+      q2: { type: "noul", instructions: "Second?" },
     });
     const parsed = parseFlags(["exa", "decide", "Acme", "--question", "a:One", "-q", "b:Two", "-n", "4", "--json"]);
     assert.deepEqual(parsed.positional, ["exa", "decide", "Acme"]);
     assert.deepEqual(parsed.flags.question, ["a:One", "b:Two"]);
     assert.equal(parsed.flags.num, "4");
     assert.equal(parsed.flags.json, true);
+
+    // Unknown flag rejected instead of silently ignored.
+    const bogusIo = captureIo(env);
+    assert.equal(await runCli(["exa", "search", "Exa", "--bogus-flag"], bogusIo), 1);
+    assert.match(bogusIo.readErr(), /Unknown or unsupported flag "--bogus-flag"/);
+
+    // Value-taking flag without value rejected instead of silently ignored.
+    const missingValIo = captureIo(env);
+    assert.equal(await runCli(["exa", "search", "Exa", "--domains", "--json"], missingValIo), 1);
+    assert.match(missingValIo.readErr(), /Missing value for --domains/);
+
+    const emptyNumIo = captureIo(env);
+    assert.equal(await runCli(["exa", "search", "Exa", "--num="], emptyNumIo), 1);
+    assert.match(emptyNumIo.readErr(), /--num must be an integer/);
+
+    // Future --as-of rejected.
+    const futureIo = captureIo(env, { todayUtc: "2026-12-23" });
+    assert.equal(await runCli(["exa", "diff", "Exa", "--as-of", "2027-06-01"], futureIo), 1);
+    assert.match(futureIo.readErr(), /cannot be in the future/);
+
+    // --preset qualify merges with custom -q questions.
+    const mergedIo = captureIo(env);
+    assert.equal(
+      await runCli(["exa", "decide", "Stripe", "--domain", "stripe.com", "--preset", "qualify", "-q", "soc2:Has SOC 2?", "--json"], mergedIo),
+      0,
+    );
+    const mergedQuestions = seenRequests.at(-1).body.decisions.questions;
+    assert.ok(mergedQuestions.operating_status);
+    assert.ok(mergedQuestions.is_b2b);
+    assert.ok(mergedQuestions.soc2);
+
+    // Per-subcommand help includes focused schema/type info.
+    const decideHelpIo = captureIo(env);
+    assert.equal(await runCli(["exa", "decide", "--help"], decideHelpIo), 0);
+    assert.match(decideHelpIo.readOut(), /--preset qualify/);
+    assert.match(decideHelpIo.readOut(), /noul/);
+
+    const evalHelpIo = captureIo(env);
+    assert.equal(await runCli(["exa", "eval", "--help"], evalHelpIo), 0);
+    assert.match(evalHelpIo.readOut(), /Suite JSON schema/);
+
+    // Malformed eval suite fails schema validation up front before calling Exa.
+    const countBefore = seenRequests.length;
+    const badSuitePath = join(tmp, "bad-schema.eval.json");
+    writeFileSync(badSuitePath, JSON.stringify({ name: "Bad", cases: [{ id: "empty-case" }] }));
+    const badSuiteIo = captureIo(env);
+    assert.equal(await runCli(["exa", "eval", badSuitePath], badSuiteIo), 1);
+    assert.match(badSuiteIo.readErr(), /requires a non-empty string "query"/);
+    assert.equal(seenRequests.length, countBefore);
+
+    // Duplicate question keys are rejected instead of silently dropping the first question.
+    const dupKeyIo = captureIo(env);
+    assert.equal(
+      await runCli(["exa", "decide", "Stripe", "-q", "a:One?", "-q", "a:Two?", "--json"], dupKeyIo),
+      1,
+    );
+    assert.equal(JSON.parse(dupKeyIo.readErr()).error.includes('Duplicate question key "a"'), true);
+
+    // Diff text mode shows title changes and consistent removed wording.
+    const diffTextIo = captureIo(env);
+    assert.equal(await runCli(["exa", "diff", "Exa AI", "--as-of", "2026-12-01"], diffTextIo), 0);
+    assert.match(diffTextIo.readOut(), /Title:\s+"Exa — AI Search \(Legacy Title\)" -> "Exa — The world's data for AI agents"/);
+    assert.match(diffTextIo.readOut(), /Removed from top results since snapshot/);
+
+    // Non-object ~/.cursor/mcp.json returns clean error.
+    const badCursorHome = join(tmp, "bad-cursor");
+    mkdirSync(join(badCursorHome, ".cursor"), { recursive: true });
+    writeFileSync(join(badCursorHome, ".cursor", "mcp.json"), "[]");
+    const badCursorRes = configureCursorExaMcp("https://mcp.exa.ai/mcp", null, badCursorHome);
+    assert.equal(badCursorRes.status, "error");
+    assert.match(badCursorRes.reason, /JSON object/);
   });
 });

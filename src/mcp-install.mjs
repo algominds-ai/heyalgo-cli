@@ -3,10 +3,18 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-/**
- * Safely merges the HeyAlgo MCP server into Cursor's `~/.cursor/mcp.json` if Cursor is installed.
- */
-export function configureCursorMcp(endpoint, token, home = homedir()) {
+export const EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp";
+export const DEFAULT_EXA_MCP_TOOLS = [
+  "web_search_exa",
+  "web_fetch_exa",
+  "web_search_advanced_exa",
+];
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function configureCursorServer(serverName, entry, home = homedir()) {
   const cursorDir = join(home, ".cursor");
   if (!existsSync(cursorDir)) return { client: "cursor", status: "skipped" };
 
@@ -14,7 +22,14 @@ export function configureCursorMcp(endpoint, token, home = homedir()) {
   let config = {};
   if (existsSync(mcpFile)) {
     try {
-      config = JSON.parse(readFileSync(mcpFile, "utf8")) || {};
+      const parsed = JSON.parse(readFileSync(mcpFile, "utf8"));
+      if (!isPlainObject(parsed)) {
+        return { client: "cursor", status: "error", reason: "Existing ~/.cursor/mcp.json must be a JSON object" };
+      }
+      if (parsed.mcpServers !== undefined && !isPlainObject(parsed.mcpServers)) {
+        return { client: "cursor", status: "error", reason: "Existing ~/.cursor/mcp.json has a non-object mcpServers field" };
+      }
+      config = parsed;
     } catch {
       return { client: "cursor", status: "error", reason: "Existing ~/.cursor/mcp.json is invalid JSON" };
     }
@@ -24,10 +39,7 @@ export function configureCursorMcp(endpoint, token, home = homedir()) {
     ...config,
     mcpServers: {
       ...(config.mcpServers || {}),
-      heyalgo: {
-        url: endpoint,
-        headers: { Authorization: `Bearer ${token}` },
-      },
+      [serverName]: entry,
     },
   };
 
@@ -41,14 +53,10 @@ export function configureCursorMcp(endpoint, token, home = homedir()) {
   return { client: "cursor", status: "configured", path: mcpFile };
 }
 
-/**
- * Configures Claude Code MCP via `claude mcp add` when the `claude` CLI is available on PATH.
- * Removes any stale `heyalgo` entry first so re-running `heyalgo login` refreshes the token cleanly.
- */
-export function configureClaudeCodeMcp(endpoint, token, exec = execFileSync) {
+function configureClaudeCodeServer(serverName, endpoint, header = null, exec = execFileSync) {
   for (const removeArgs of [
-    ["mcp", "remove", "-s", "user", "heyalgo"],
-    ["mcp", "remove", "heyalgo"],
+    ["mcp", "remove", "-s", "user", serverName],
+    ["mcp", "remove", serverName],
   ]) {
     try {
       exec("claude", removeArgs, { stdio: "ignore", timeout: 10_000 });
@@ -57,46 +65,60 @@ export function configureClaudeCodeMcp(endpoint, token, exec = execFileSync) {
     }
   }
 
+  const addArgs = ["mcp", "add", "--transport", "http", "--scope", "user", serverName, endpoint];
+  if (header) addArgs.push("--header", header);
+
   try {
-    exec(
-      "claude",
-      [
-        "mcp",
-        "add",
-        "--transport",
-        "http",
-        "--scope",
-        "user",
-        "heyalgo",
-        endpoint,
-        "--header",
-        `Authorization: Bearer ${token}`,
-      ],
-      { stdio: "ignore", timeout: 10_000 },
-    );
+    exec("claude", addArgs, { stdio: "ignore", timeout: 10_000 });
     return { client: "claude-code", status: "configured" };
   } catch {
     return { client: "claude-code", status: "skipped" };
   }
 }
 
-/**
- * Configures OpenAI Codex CLI MCP via `codex mcp add` when `codex` is available on PATH.
- * Uses the hosted Streamable HTTP endpoint so Codex can complete 1-click OAuth (`codex mcp login heyalgo`).
- */
-export function configureCodexMcp(endpoint, exec = execFileSync) {
+function configureCodexServer(serverName, endpoint, exec = execFileSync, note = null) {
   try {
-    exec("codex", ["mcp", "remove", "heyalgo"], { stdio: "ignore", timeout: 10_000 });
+    exec("codex", ["mcp", "remove", serverName], { stdio: "ignore", timeout: 10_000 });
   } catch {
     // Entry may not exist yet or `codex` may not be installed.
   }
 
   try {
-    exec("codex", ["mcp", "add", "heyalgo", "--url", endpoint], { stdio: "ignore", timeout: 10_000 });
-    return { client: "codex", status: "configured", note: "Run `codex mcp login heyalgo` to finish OAuth sign-in." };
+    exec("codex", ["mcp", "add", serverName, "--url", endpoint], { stdio: "ignore", timeout: 10_000 });
+    return note ? { client: "codex", status: "configured", note } : { client: "codex", status: "configured" };
   } catch {
     return { client: "codex", status: "skipped" };
   }
+}
+
+/**
+ * Safely merges the HeyAlgo MCP server into Cursor's `~/.cursor/mcp.json` if Cursor is installed.
+ */
+export function configureCursorMcp(endpoint, token, home = homedir()) {
+  return configureCursorServer(
+    "heyalgo",
+    { url: endpoint, headers: { Authorization: `Bearer ${token}` } },
+    home,
+  );
+}
+
+/**
+ * Configures Claude Code MCP via `claude mcp add` when the `claude` CLI is available on PATH.
+ */
+export function configureClaudeCodeMcp(endpoint, token, exec = execFileSync) {
+  return configureClaudeCodeServer("heyalgo", endpoint, `Authorization: Bearer ${token}`, exec);
+}
+
+/**
+ * Configures OpenAI Codex CLI MCP via `codex mcp add` when `codex` is available on PATH.
+ */
+export function configureCodexMcp(endpoint, exec = execFileSync) {
+  return configureCodexServer(
+    "heyalgo",
+    endpoint,
+    exec,
+    "Run `codex mcp login heyalgo` to finish OAuth sign-in.",
+  );
 }
 
 /**
@@ -109,13 +131,6 @@ export function autoConfigureMcpClients(endpoint, token, home = homedir(), exec 
     configureCursorMcp(endpoint, token, home),
   ];
 }
-
-export const EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp";
-export const DEFAULT_EXA_MCP_TOOLS = [
-  "web_search_exa",
-  "web_fetch_exa",
-  "web_search_advanced_exa",
-];
 
 /**
  * Builds an Exa hosted MCP URL with optional comma-separated tool filtering.
@@ -132,83 +147,25 @@ export function buildExaMcpUrl(tools = DEFAULT_EXA_MCP_TOOLS) {
  * Safely merges Exa's hosted MCP server into Cursor's `~/.cursor/mcp.json` if Cursor is installed.
  */
 export function configureCursorExaMcp(endpoint, apiKey = null, home = homedir()) {
-  const cursorDir = join(home, ".cursor");
-  if (!existsSync(cursorDir)) return { client: "cursor", status: "skipped" };
-
-  const mcpFile = join(cursorDir, "mcp.json");
-  let config = {};
-  if (existsSync(mcpFile)) {
-    try {
-      config = JSON.parse(readFileSync(mcpFile, "utf8")) || {};
-    } catch {
-      return { client: "cursor", status: "error", reason: "Existing ~/.cursor/mcp.json is invalid JSON" };
-    }
-  }
-
-  const entry = apiKey
-    ? { url: endpoint, headers: { "x-api-key": apiKey } }
-    : { url: endpoint };
-
-  const next = {
-    ...config,
-    mcpServers: {
-      ...(config.mcpServers || {}),
-      exa: entry,
-    },
-  };
-
-  mkdirSync(dirname(mcpFile), { recursive: true, mode: 0o700 });
-  writeFileSync(mcpFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-  try {
-    chmodSync(mcpFile, 0o600);
-  } catch {
-    // Windows / restricted filesystems may ignore chmod.
-  }
-  return { client: "cursor", status: "configured", path: mcpFile };
+  const entry = apiKey ? { url: endpoint, headers: { "x-api-key": apiKey } } : { url: endpoint };
+  return configureCursorServer("exa", entry, home);
 }
 
 /**
  * Configures Exa's hosted MCP server in Claude Code via `claude mcp add`.
  */
 export function configureClaudeCodeExaMcp(endpoint, apiKey = null, exec = execFileSync) {
-  for (const removeArgs of [
-    ["mcp", "remove", "-s", "user", "exa"],
-    ["mcp", "remove", "exa"],
-  ]) {
-    try {
-      exec("claude", removeArgs, { stdio: "ignore", timeout: 10_000 });
-    } catch {
-      // Entry may not exist yet or `claude` may not be installed.
-    }
-  }
-
-  const addArgs = ["mcp", "add", "--transport", "http", "--scope", "user", "exa", endpoint];
-  if (apiKey) addArgs.push("--header", `x-api-key: ${apiKey}`);
-
-  try {
-    exec("claude", addArgs, { stdio: "ignore", timeout: 10_000 });
-    return { client: "claude-code", status: "configured" };
-  } catch {
-    return { client: "claude-code", status: "skipped" };
-  }
+  return configureClaudeCodeServer("exa", endpoint, apiKey ? `x-api-key: ${apiKey}` : null, exec);
 }
 
 /**
  * Configures Exa's hosted MCP server in OpenAI Codex CLI via `codex mcp add`.
  */
-export function configureCodexExaMcp(endpoint, exec = execFileSync) {
-  try {
-    exec("codex", ["mcp", "remove", "exa"], { stdio: "ignore", timeout: 10_000 });
-  } catch {
-    // Entry may not exist yet or `codex` may not be installed.
-  }
-
-  try {
-    exec("codex", ["mcp", "add", "exa", "--url", endpoint], { stdio: "ignore", timeout: 10_000 });
-    return { client: "codex", status: "configured" };
-  } catch {
-    return { client: "codex", status: "skipped" };
-  }
+export function configureCodexExaMcp(endpoint, exec = execFileSync, apiKey = null) {
+  const note = apiKey
+    ? "Codex CLI does not inject custom headers; Exa MCP was added without x-api-key."
+    : null;
+  return configureCodexServer("exa", endpoint, exec, note);
 }
 
 /**
@@ -225,7 +182,7 @@ export function autoConfigureExaMcpClients({
     endpoint,
     clients: [
       configureClaudeCodeExaMcp(endpoint, apiKey, exec),
-      configureCodexExaMcp(endpoint, exec),
+      configureCodexExaMcp(endpoint, exec, apiKey),
       configureCursorExaMcp(endpoint, apiKey, home),
     ],
   };

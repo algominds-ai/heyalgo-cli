@@ -19,6 +19,7 @@ import {
   exaDecide,
   exaDiff,
   exaSearch,
+  extractExcerpt,
   parseCsvList,
   resolveExaApiKey,
   runExaEval,
@@ -60,7 +61,175 @@ const BOOLEAN_FLAGS = new Set([
   "summary",
   "with-key",
 ]);
+const VALUE_FLAGS = new Set([
+  "num",
+  "type",
+  "category",
+  "domains",
+  "exclude-domains",
+  "since",
+  "until",
+  "as-of",
+  "domain",
+  "prompt",
+  "question",
+  "decisions-file",
+  "preset",
+  "tools",
+  "segment",
+  "client",
+  "tier",
+  "workspace",
+]);
 const REPEATABLE_FLAGS = new Set(["question"]);
+
+const EXA_SUBCOMMAND_FLAGS = {
+  search: new Set([
+    "num", "type", "category", "domains", "exclude-domains",
+    "since", "until", "as-of", "highlights", "text", "summary", "json", "help", "h",
+  ]),
+  contents: new Set(["as-of", "highlights", "text", "summary", "json", "help", "h"]),
+  snapshot: new Set([
+    "as-of", "num", "type", "category", "domains", "exclude-domains",
+    "highlights", "text", "summary", "json", "help", "h",
+  ]),
+  decide: new Set([
+    "num", "type", "domain", "prompt", "question", "decisions-file",
+    "preset", "domains", "exclude-domains", "json", "help", "h",
+  ]),
+  diff: new Set(["as-of", "num", "type", "domains", "exclude-domains", "json", "help", "h"]),
+  eval: new Set(["json", "help", "h"]),
+  "mcp-install": new Set(["tools", "with-key", "json", "help", "h"]),
+};
+
+const EXA_SUBCOMMAND_HELP = {
+  search: `heyalgo exa search — Live AI web search powered by Exa (requires EXA_API_KEY)
+
+Usage:
+  npx heyalgo exa search <query> [options]
+
+Options:
+  -n, --num <1-100>            Number of results (default: 5)
+  --type <mode>                auto | fast | deep | lite | neural (default: auto)
+  --category <name>            Exa category (company, news, research paper, people, ...)
+  --domains <a.com,b.com>      Restrict results to comma-separated domains
+  --exclude-domains <x.com>    Exclude comma-separated domains
+  --since <YYYY-MM-DD>         Start published date (live search only)
+  --until <YYYY-MM-DD>         End published date (live search only)
+  --as-of <YYYY-MM-DD>         Pin to an Exa Snapshot date (cannot combine with --since/--until)
+  --highlights                 Return concise query-relevant highlights (default)
+  --text                       Return full extracted page text
+  --summary                    Return page summaries
+  --json                       Machine-readable JSON output
+`,
+  contents: `heyalgo exa contents — Extract clean page text, highlights, or summaries (requires EXA_API_KEY)
+
+Usage:
+  npx heyalgo exa contents <url...> [options]
+
+Options:
+  --as-of <YYYY-MM-DD>         Fetch the stored Exa Snapshot version as of UTC date
+  --text                       Return full page text (default when no format flag is set)
+  --highlights                 Return concise highlights
+  --summary                    Return page summaries
+  --json                       Machine-readable JSON output
+`,
+  snapshot: `heyalgo exa snapshot — Search the web as it existed on a past UTC date (requires EXA_API_KEY)
+
+Usage:
+  npx heyalgo exa snapshot <query> --as-of YYYY-MM-DD [options]
+
+Options:
+  --as-of <YYYY-MM-DD>         Required UTC cutoff date (today or earlier)
+  -n, --num <1-100>            Number of results (default: 5)
+  --type <auto|lite>           Snapshot supports auto or lite (default: auto)
+  --category <name>            Exa category filter
+  --domains <a.com,b.com>      Restrict results to comma-separated domains
+  --exclude-domains <x.com>    Exclude comma-separated domains
+  --highlights / --text / --summary
+  --json                       Machine-readable JSON output
+`,
+  decide: `heyalgo exa decide — Structured typed answers via Exa Decisions (requires EXA_API_KEY)
+
+Usage:
+  npx heyalgo exa decide <query> [options]
+
+Behavior:
+  - With no --question or --decisions-file, runs the 4-question B2B \`qualify\` preset
+    (operating_status [choice], is_b2b [noul], active_growth_signals [noul], technical_buyer_fit [score]).
+  - Passing -q/--question runs ONLY your custom questions unless you also pass --preset qualify.
+  - Answer types:
+      noul    -> probability 0..1 that a yes/no statement is true
+      choice  -> most likely option key + per-option probabilities & confidence
+      score   -> probability-weighted ordinal level (0..N) + legend & confidence
+      refusal -> retrieved results did not contain enough evidence
+
+Options:
+  --domain <domain>            Target company domain (disambiguates entity)
+  --preset qualify             Include the default 4-question B2B rubric alongside custom -q flags
+  -q, --question <spec>        Repeatable yes/no (noul) question: "key:Question?" or "Question?" (auto-keyed q1, q2...)
+  --prompt <text>              Shared decisionPrompt guiding all questions
+  --decisions-file <path>      JSON file with { "decisionPrompt"?, "questions": { ... } }
+  -n, --num <1-100>            Number of search results to ground answers (default: 8)
+  --type <mode>                auto | fast | deep | lite | neural (default: auto)
+  --domains / --exclude-domains
+  --json                       Machine-readable JSON output
+`,
+  diff: `heyalgo exa diff — Compare top-N live Exa search results vs. an earlier Exa Snapshot (requires EXA_API_KEY)
+
+Usage:
+  npx heyalgo exa diff <query> --as-of YYYY-MM-DD [options]
+
+Compares the top-N live results against the top-N stored results as of --as-of,
+grouping URLs into added, changed (title/highlight diff), removed, and unchanged.
+
+Options:
+  --as-of <YYYY-MM-DD>         Required UTC Snapshot date (today or earlier)
+  -n, --num <1-100>            Top-N results to compare on each side (default: 5)
+  --type <auto|lite>           Snapshot-compatible search type (default: auto)
+  --domains <a.com,b.com>      Restrict diff to specific domains
+  --exclude-domains <x.com>    Exclude comma-separated domains
+  --json                       Machine-readable JSON output
+`,
+  eval: `heyalgo exa eval — Run reproducible Exa Search, Decisions & Snapshot quality/latency evals (requires EXA_API_KEY)
+
+Usage:
+  npx heyalgo exa eval [suite.json] [--json]
+
+If [suite.json] is omitted, runs the bundled 3-case suite (evals/exa-search-signals.eval.json).
+Exits 0 when all cases pass, 1 when any case fails.
+
+Suite JSON schema:
+  {
+    "name": "My Eval Suite",
+    "cases": [
+      {
+        "id": "case-1",
+        "mode": "search | decide | contents",
+        "query": "required for search/decide",
+        "urls": ["https://..."],
+        "snapshotAsOf": "2026-12-01",
+        "minResults": 1,
+        "expectedDomains": ["exa.ai"],
+        "expectedKeywords": ["search"],
+        "expectedDecisions": { "is_b2b": { "minNoul": 0.7 }, "operating_status": { "choice": "operating" } }
+      }
+    ]
+  }
+`,
+  "mcp-install": `heyalgo exa mcp-install — Auto-configure Exa hosted MCP (https://mcp.exa.ai/mcp)
+
+Usage:
+  npx heyalgo exa mcp-install [options]
+
+Configures Claude Code, OpenAI Codex CLI, and Cursor (when detected).
+
+Options:
+  --tools <a,b,c|all>          Comma-separated Exa MCP tools, or "all" for unfiltered endpoint
+  --with-key                   Include EXA_API_KEY header in Claude Code & Cursor configs
+  --json                       Machine-readable JSON output
+`,
+};
 
 function assignFlag(flags, key, value) {
   if (REPEATABLE_FLAGS.has(key)) {
@@ -69,6 +238,16 @@ function assignFlag(flags, key, value) {
     return;
   }
   flags[key] = value;
+}
+
+function assertAllowedFlags(flags, allowed, commandLabel) {
+  for (const key of Object.keys(flags)) {
+    if (!allowed.has(key)) {
+      throw new Error(
+        `Unknown or unsupported flag "--${key}" for \`${commandLabel}\`. Run \`${commandLabel} --help\`.`,
+      );
+    }
+  }
 }
 
 export function parseFlags(argv) {
@@ -94,11 +273,19 @@ export function parseFlags(argv) {
       flags.version = true;
       continue;
     }
-    if (arg === "-n" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+    if (arg === "-n") {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        throw new Error("Missing value for -n (--num).");
+      }
       flags.num = argv[++i];
       continue;
     }
-    if (arg === "-q" && argv[i + 1] && !argv[i + 1].startsWith("--")) {
+    if (arg === "-q") {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        throw new Error("Missing value for -q (--question).");
+      }
       assignFlag(flags, "question", argv[++i]);
       continue;
     }
@@ -114,7 +301,10 @@ export function parseFlags(argv) {
         continue;
       }
       const next = argv[i + 1];
-      if (!next || next.startsWith("--")) {
+      if (next === undefined || next.startsWith("--")) {
+        if (VALUE_FLAGS.has(raw)) {
+          throw new Error(`Missing value for --${raw}.`);
+        }
         assignFlag(flags, raw, true);
       } else {
         assignFlag(flags, raw, next);
@@ -171,7 +361,7 @@ Usage:
   npx heyalgo exa eval [suite.json] [--json]      Run search, Decisions & Snapshot quality/latency eval suite
   npx heyalgo exa mcp-install [options]           Install Exa hosted MCP into Claude Code, Codex, and Cursor
 
-Options:
+Options (run \`npx heyalgo exa <subcommand> --help\` for subcommand details & eval schema):
   -n, --num <1-100>            Number of results (default: 5; decide: 8)
   --type <mode>                Search mode: auto, fast, deep, lite, neural (Snapshot: auto, lite)
   --category <name>            Exa category filter (e.g. company, news, research paper, people)
@@ -179,15 +369,16 @@ Options:
   --exclude-domains <x.com>    Exclude comma-separated domains
   --since <YYYY-MM-DD>         Start published date (live search only; cannot combine with --as-of)
   --until <YYYY-MM-DD>         End published date (live search only; cannot combine with --as-of)
-  --as-of <YYYY-MM-DD>         Pin Search/Contents to an Exa Snapshot cutoff date (UTC)
+  --as-of <YYYY-MM-DD>         Pin search, contents, or diff to an Exa Snapshot UTC date (today or earlier)
   --highlights                 Return concise query-relevant highlights
   --text                       Return full extracted page text
   --summary                    Return page summaries
-  --domain <domain>            Target company domain for \`exa decide\` B2B qualification
+  --domain <domain>            Target company domain for \`exa decide\`
+  --preset qualify             Combine default 4-question B2B rubric with custom \`-q\` flags
   --prompt <text>              Shared decisionPrompt for \`exa decide\`
-  -q, --question <key:text>    Repeatable yes/no (noul) question for \`exa decide\`
+  -q, --question <spec>        Repeatable yes/no (noul) question ("key:text" or "text"); replaces preset unless --preset qualify
   --decisions-file <path>      JSON file with custom Exa Decisions \`questions\` rubric
-  --tools <a,b,c>              Comma-separated tools for \`exa mcp-install\`
+  --tools <a,b,c|all>          Comma-separated tools (or "all") for \`exa mcp-install\`
   --with-key                   Include EXA_API_KEY header when configuring MCP clients
   --json                       Machine-readable JSON output
   -h, --help                   Show this help message
@@ -513,10 +704,9 @@ function writeSearchResultsText(out, res, heading) {
     const dateTag = r.publishedDate ? ` (${String(r.publishedDate).slice(0, 10)})` : "";
     out.write(`${i + 1}. ${r.title || "(untitled)"}${dateTag}\n`);
     out.write(`   ${r.url || r.id}\n`);
-    const excerpt = (r.highlights || []).join(" ... ") || r.summary || r.text || "";
+    const excerpt = extractExcerpt(r, 260);
     if (excerpt) {
-      const compact = excerpt.replace(/\s+/g, " ").trim();
-      out.write(`   ${compact.slice(0, 260)}${compact.length > 260 ? "…" : ""}\n`);
+      out.write(`   ${excerpt}\n`);
     }
     out.write("\n");
   }
@@ -524,14 +714,32 @@ function writeSearchResultsText(out, res, heading) {
 
 async function cmdExa(positional, flags, io) {
   const [sub, ...rest] = positional;
-  if (!sub || sub === "help" || flags.help || flags.h) {
+  if (!sub || sub === "help") {
     printExaHelp(io.stdout);
     return 0;
   }
 
+  if (flags.help || flags.h) {
+    if (EXA_SUBCOMMAND_HELP[sub]) {
+      io.stdout.write(EXA_SUBCOMMAND_HELP[sub]);
+      return 0;
+    }
+    printExaHelp(io.stdout);
+    return 0;
+  }
+
+  if (!EXA_SUBCOMMAND_FLAGS[sub]) {
+    const valid = Object.keys(EXA_SUBCOMMAND_FLAGS).join(", ");
+    io.stderr.write(`Unknown exa subcommand: "${sub}". Valid subcommands: ${valid}.\nRun \`npx heyalgo exa --help\` for usage.\n`);
+    return 1;
+  }
+
+  assertAllowedFlags(flags, EXA_SUBCOMMAND_FLAGS[sub], `heyalgo exa ${sub}`);
+
   const ctx = {
     env: io.env,
     fetchImpl: io.fetchImpl,
+    todayUtc: io.todayUtc,
   };
 
   if (sub === "search" || sub === "snapshot") {
@@ -543,7 +751,7 @@ async function cmdExa(positional, flags, io) {
           : "Usage: npx heyalgo exa search <query> [--num 5] [--type auto] [--json]",
       );
     }
-    const asOf = typeof flags["as-of"] === "string" ? flags["as-of"] : undefined;
+    const asOf = flags["as-of"];
     if (sub === "snapshot" && !asOf) {
       throw new Error("Missing required --as-of YYYY-MM-DD flag for `heyalgo exa snapshot`.");
     }
@@ -551,12 +759,12 @@ async function cmdExa(positional, flags, io) {
       query,
       {
         numResults: flags.num,
-        type: typeof flags.type === "string" ? flags.type : undefined,
-        category: typeof flags.category === "string" ? flags.category : undefined,
-        includeDomains: parseCsvList(flags.domains),
-        excludeDomains: parseCsvList(flags["exclude-domains"]),
-        startPublishedDate: typeof flags.since === "string" ? flags.since : undefined,
-        endPublishedDate: typeof flags.until === "string" ? flags.until : undefined,
+        type: flags.type,
+        category: flags.category,
+        includeDomains: parseCsvList(flags.domains, "--domains"),
+        excludeDomains: parseCsvList(flags["exclude-domains"], "--exclude-domains"),
+        startPublishedDate: flags.since,
+        endPublishedDate: flags.until,
         snapshotAsOf: asOf,
         highlights: flags.highlights ? true : undefined,
         text: Boolean(flags.text),
@@ -579,7 +787,7 @@ async function cmdExa(positional, flags, io) {
     const res = await exaContents(
       rest,
       {
-        snapshotAsOf: typeof flags["as-of"] === "string" ? flags["as-of"] : undefined,
+        snapshotAsOf: flags["as-of"],
         highlights: Boolean(flags.highlights),
         summary: Boolean(flags.summary),
         text: flags.text ? true : undefined,
@@ -608,20 +816,21 @@ async function cmdExa(positional, flags, io) {
     const query = rest.join(" ").trim();
     if (!query) {
       throw new Error(
-        'Usage: npx heyalgo exa decide <query> [--domain acme.com] [--question "key:question"] [--decisions-file rubric.json] [--json]',
+        'Usage: npx heyalgo exa decide <query> [--domain acme.com] [--preset qualify] [--question "key:question"] [--decisions-file rubric.json] [--json]',
       );
     }
     const res = await exaDecide(
       query,
       {
         numResults: flags.num,
-        type: typeof flags.type === "string" ? flags.type : undefined,
-        domain: typeof flags.domain === "string" ? flags.domain : undefined,
-        decisionPrompt: typeof flags.prompt === "string" ? flags.prompt : undefined,
+        type: flags.type,
+        domain: flags.domain,
+        preset: flags.preset,
+        decisionPrompt: flags.prompt,
         questions: Array.isArray(flags.question) ? flags.question : undefined,
-        decisionsFile: typeof flags["decisions-file"] === "string" ? flags["decisions-file"] : undefined,
-        includeDomains: parseCsvList(flags.domains),
-        excludeDomains: parseCsvList(flags["exclude-domains"]),
+        decisionsFile: flags["decisions-file"],
+        includeDomains: parseCsvList(flags.domains, "--domains"),
+        excludeDomains: parseCsvList(flags["exclude-domains"], "--exclude-domains"),
       },
       ctx,
     );
@@ -633,7 +842,8 @@ async function cmdExa(positional, flags, io) {
     const cost = res.costDollars?.total != null ? ` · $${res.costDollars.total}` : "";
     io.stdout.write(`Sources: ${res.results.length}${cost}\n\n`);
     for (const [k, ans] of Object.entries(res.answers)) {
-      io.stdout.write(`${formatDecisionAnswer(k, ans)}\n`);
+      const labelNote = /^q\d+$/.test(k) && res.questions?.[k] ? `  # ${res.questions[k]}` : "";
+      io.stdout.write(`${formatDecisionAnswer(k, ans)}${labelNote}\n`);
     }
     if (res.results.length) {
       io.stdout.write("\nTop sources:\n");
@@ -649,11 +859,11 @@ async function cmdExa(positional, flags, io) {
     const res = await exaDiff(
       query,
       {
-        asOf: typeof flags["as-of"] === "string" ? flags["as-of"] : undefined,
+        asOf: flags["as-of"],
         numResults: flags.num,
-        type: typeof flags.type === "string" ? flags.type : undefined,
-        includeDomains: parseCsvList(flags.domains),
-        excludeDomains: parseCsvList(flags["exclude-domains"]),
+        type: flags.type,
+        includeDomains: parseCsvList(flags.domains, "--domains"),
+        excludeDomains: parseCsvList(flags["exclude-domains"], "--exclude-domains"),
       },
       ctx,
     );
@@ -663,10 +873,10 @@ async function cmdExa(positional, flags, io) {
     }
     io.stdout.write(`\nExa Temporal Diff: "${res.query}" (live vs. ${res.asOf})\n`);
     io.stdout.write(
-      `Summary: +${res.summary.addedCount} new · ~${res.summary.changedCount} changed · -${res.summary.removedCount} dropped · =${res.summary.unchangedCount} unchanged\n\n`,
+      `Summary: +${res.summary.addedCount} added · ~${res.summary.changedCount} changed · -${res.summary.removedCount} removed · =${res.summary.unchangedCount} unchanged\n\n`,
     );
     if (res.added.length) {
-      io.stdout.write("New since snapshot:\n");
+      io.stdout.write("Added since snapshot:\n");
       for (const item of res.added) {
         io.stdout.write(`  [+] ${item.title || item.url}\n      ${item.url}\n`);
         if (item.excerpt) io.stdout.write(`      ${item.excerpt}\n`);
@@ -677,13 +887,16 @@ async function cmdExa(positional, flags, io) {
       io.stdout.write("Changed since snapshot:\n");
       for (const item of res.changed) {
         io.stdout.write(`  [~] ${item.afterTitle || item.url}\n      ${item.url}\n`);
+        if (item.beforeTitle && item.afterTitle && item.beforeTitle !== item.afterTitle) {
+          io.stdout.write(`      Title:  "${item.beforeTitle}" -> "${item.afterTitle}"\n`);
+        }
         if (item.beforeExcerpt) io.stdout.write(`      Before: ${item.beforeExcerpt}\n`);
         if (item.afterExcerpt) io.stdout.write(`      After:  ${item.afterExcerpt}\n`);
       }
       io.stdout.write("\n");
     }
     if (res.removed.length) {
-      io.stdout.write("Dropped from top results since snapshot:\n");
+      io.stdout.write("Removed from top results since snapshot:\n");
       for (const item of res.removed) {
         io.stdout.write(`  [-] ${item.title || item.url} (${item.url})\n`);
       }
@@ -700,6 +913,9 @@ async function cmdExa(positional, flags, io) {
         : readFileSync(DEFAULT_EVAL_SUITE_URL, "utf8");
       suite = JSON.parse(raw);
     } catch (err) {
+      if (err && typeof err === "object" && err.code === "ENOENT") {
+        throw new Error(`Eval suite file not found: "${suitePath}".`);
+      }
       throw new Error(`Could not load eval suite: ${err instanceof Error ? err.message : String(err)}`);
     }
     const report = await runExaEval(suite, ctx);
@@ -714,8 +930,9 @@ async function cmdExa(positional, flags, io) {
     );
     for (const c of report.cases) {
       const badge = c.passed ? "PASS" : "FAIL";
+      const resultWord = c.resultCount === 1 ? "result" : "results";
       io.stdout.write(
-        `  [${badge}] ${c.id.padEnd(28)} (${c.mode}, ${c.resultCount} results, ${c.latencyMs}ms)\n`,
+        `  [${badge}] ${c.id.padEnd(28)} (${c.mode}, ${c.resultCount} ${resultWord}, ${c.latencyMs}ms)\n`,
       );
       for (const fail of c.failures) {
         io.stdout.write(`         - ${fail}\n`);
@@ -724,42 +941,53 @@ async function cmdExa(positional, flags, io) {
     return report.failed === 0 ? 0 : 1;
   }
 
-  if (sub === "mcp-install") {
-    const tools = typeof flags.tools === "string" ? parseCsvList(flags.tools) : undefined;
-    const apiKey = flags["with-key"] ? resolveExaApiKey(io.env) : null;
-    const result = autoConfigureExaMcpClients({
-      tools,
-      apiKey,
-      home: io.home,
-      exec: io.exec,
-    });
-    if (flags.json) {
-      io.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-      return 0;
-    }
-    io.stdout.write(`\nExa MCP endpoint: ${result.endpoint}\n`);
-    for (const item of result.clients) {
-      if (item.status === "configured") {
-        io.stdout.write(`  ✓ Configured Exa MCP for ${item.client}\n`);
-      } else if (item.status === "error") {
-        io.stdout.write(`  ! ${item.client}: ${item.reason}\n`);
-      } else {
-        io.stdout.write(`  - Skipped ${item.client} (not detected)\n`);
-      }
-    }
+  // sub === "mcp-install"
+  let tools;
+  if (flags.tools !== undefined) {
+    tools = String(flags.tools).trim().toLowerCase() === "all"
+      ? []
+      : parseCsvList(flags.tools, "--tools");
+  }
+  const apiKey = flags["with-key"] ? resolveExaApiKey(io.env) : null;
+  const result = autoConfigureExaMcpClients({
+    tools,
+    apiKey,
+    home: io.home,
+    exec: io.exec,
+  });
+  if (flags.json) {
+    io.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return 0;
   }
-
-  io.stderr.write(`Unknown exa subcommand: ${sub}\n\n`);
-  printExaHelp(io.stderr);
-  return 1;
+  io.stdout.write(`\nExa MCP endpoint: ${result.endpoint}\n`);
+  for (const item of result.clients) {
+    if (item.status === "configured") {
+      const suffix = item.note ? ` (${item.note})` : "";
+      io.stdout.write(`  ✓ Configured Exa MCP for ${item.client}${suffix}\n`);
+    } else if (item.status === "error") {
+      io.stdout.write(`  ! ${item.client}: ${item.reason}\n`);
+    } else {
+      io.stdout.write(`  - Skipped ${item.client} (not detected)\n`);
+    }
+  }
+  return 0;
 }
 
 export async function runCli(
   argv,
   io = { stdout: process.stdout, stderr: process.stderr, env: process.env },
 ) {
-  const { positional, flags } = parseFlags(argv);
+  let positional;
+  let flags;
+  try {
+    ({ positional, flags } = parseFlags(argv));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const wantsJson = argv.includes("--json");
+    io.stderr.write(wantsJson ? `${JSON.stringify({ error: message })}\n` : `Error: ${message}\n`);
+    return 1;
+  }
+
   const [command, ...rest] = positional;
 
   if (flags.version || flags.v) {
@@ -767,12 +995,7 @@ export async function runCli(
     return 0;
   }
 
-  if (!command || command === "help" || (!rest.length && command !== "exa" && (flags.help || flags.h))) {
-    printHelp(io.stdout);
-    return 0;
-  }
-
-  if (command !== "exa" && (flags.help || flags.h)) {
+  if (!command || command === "help" || (command !== "exa" && (flags.help || flags.h))) {
     printHelp(io.stdout);
     return 0;
   }
@@ -795,7 +1018,8 @@ export async function runCli(
     printHelp(io.stderr);
     return 1;
   } catch (error) {
-    io.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+    const message = error instanceof Error ? error.message : String(error);
+    io.stderr.write(flags.json ? `${JSON.stringify({ error: message })}\n` : `Error: ${message}\n`);
     return 1;
   }
 }
