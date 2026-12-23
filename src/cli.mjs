@@ -703,7 +703,7 @@ function formatDecisionAnswer(key, ans) {
   return `  ${key.padEnd(24)} ${JSON.stringify(ans)}`;
 }
 
-function writeSearchResultsText(out, res, heading) {
+function writeSearchResultsText(out, res, heading, { fullText = false } = {}) {
   out.write(`\n${heading}\n`);
   const metaParts = [];
   if (typeof res.searchTime === "number" && Number.isFinite(res.searchTime)) {
@@ -720,9 +720,13 @@ function writeSearchResultsText(out, res, heading) {
     const dateTag = r.publishedDate ? ` (${String(r.publishedDate).slice(0, 10)})` : "";
     out.write(`${i + 1}. ${r.title || "(untitled)"}${dateTag}\n`);
     out.write(`   ${r.url || r.id}\n`);
-    const excerpt = extractExcerpt(r, 260);
-    if (excerpt) {
-      out.write(`   ${excerpt}\n`);
+    if (fullText && r.text) {
+      out.write(`   ${String(r.text).trim()}\n`);
+    } else {
+      const excerpt = extractExcerpt(r, 260);
+      if (excerpt) {
+        out.write(`   ${excerpt}\n`);
+      }
     }
     out.write("\n");
   }
@@ -746,8 +750,7 @@ async function cmdExa(positional, flags, io) {
 
   if (!Object.hasOwn(EXA_SUBCOMMAND_FLAGS, sub)) {
     const valid = Object.keys(EXA_SUBCOMMAND_FLAGS).join(", ");
-    io.stderr.write(`Unknown exa subcommand: "${sub}". Valid subcommands: ${valid}.\nRun \`npx heyalgo exa --help\` for usage.\n`);
-    return 1;
+    throw new Error(`Unknown exa subcommand: "${sub}". Valid subcommands: ${valid}. Run \`npx heyalgo exa --help\` for usage.`);
   }
 
   assertAllowedFlags(flags, EXA_SUBCOMMAND_FLAGS[sub], `heyalgo exa ${sub}`);
@@ -782,9 +785,9 @@ async function cmdExa(positional, flags, io) {
         startPublishedDate: flags.since,
         endPublishedDate: flags.until,
         snapshotAsOf: asOf,
-        highlights: flags.highlights ? true : undefined,
-        text: Boolean(flags.text),
-        summary: Boolean(flags.summary),
+        highlights: flags.highlights,
+        text: flags.text === true,
+        summary: flags.summary === true,
       },
       ctx,
     );
@@ -795,7 +798,7 @@ async function cmdExa(positional, flags, io) {
     const label = res.snapshotAsOf
       ? `Exa Snapshot (${res.snapshotAsOf}): ${res.query}`
       : `Exa Search (${res.type}): ${res.query}`;
-    writeSearchResultsText(io.stdout, res, label);
+    writeSearchResultsText(io.stdout, res, label, { fullText: flags.text === true });
     return 0;
   }
 
@@ -804,28 +807,30 @@ async function cmdExa(positional, flags, io) {
       rest,
       {
         snapshotAsOf: flags["as-of"],
-        highlights: Boolean(flags.highlights),
-        summary: Boolean(flags.summary),
-        text: flags.text ? true : undefined,
+        highlights: flags.highlights === true,
+        summary: flags.summary === true,
+        text: flags.text,
       },
       ctx,
     );
+    const failedStatuses = res.statuses.filter((s) => s.status !== "success");
+    const allFailed = res.results.length === 0 && failedStatuses.length > 0;
     if (flags.json) {
       io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-      return 0;
+      return allFailed ? 1 : 0;
     }
     const heading = res.snapshotAsOf
       ? `Exa Contents Snapshot (${res.snapshotAsOf})`
       : "Exa Contents";
-    writeSearchResultsText(io.stdout, res, heading);
-    const failedStatuses = res.statuses.filter((s) => s.status !== "success");
+    const renderFullText = flags.text === true || (flags.text === undefined && !flags.highlights && !flags.summary);
+    writeSearchResultsText(io.stdout, res, heading, { fullText: renderFullText });
     if (failedStatuses.length) {
       io.stdout.write("Unavailable URLs:\n");
       for (const s of failedStatuses) {
         io.stdout.write(`  - ${s.id}: ${s.error?.tag || s.status}\n`);
       }
     }
-    return 0;
+    return allFailed ? 1 : 0;
   }
 
   if (sub === "decide") {
@@ -958,6 +963,11 @@ async function cmdExa(positional, flags, io) {
   }
 
   if (sub === "mcp-install") {
+    if (rest.length) {
+      throw new Error(
+        `Unexpected argument(s) for \`heyalgo exa mcp-install\`: ${rest.join(" ")}. Use --with-key or --with-key=false.`,
+      );
+    }
     let tools;
     if (flags.tools !== undefined) {
       tools = String(flags.tools).trim().toLowerCase() === "all"

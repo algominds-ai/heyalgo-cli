@@ -200,19 +200,24 @@ export function configureCursorExaMcp(endpoint, apiKey = null, home = homedir())
 
 /**
  * Configures Exa's hosted MCP server in Claude Code (user scope only; never removes project-local configs).
+ * When keyed auth is requested, passes the `${EXA_API_KEY}` env reference rather than a literal secret on argv.
  */
 export function configureClaudeCodeExaMcp(endpoint, apiKey = null, exec = execFileSync) {
-  return configureClaudeCodeServer(
+  const result = configureClaudeCodeServer(
     "exa",
     endpoint,
     {
-      header: apiKey ? `x-api-key: ${apiKey}` : null,
+      header: apiKey ? "x-api-key: ${EXA_API_KEY}" : null,
       secret: apiKey,
       removeUnscoped: false,
       strictErrors: true,
     },
     exec,
   );
+  if (apiKey && result.status === "configured") {
+    return { ...result, note: "Uses ${EXA_API_KEY} env reference (no literal secret passed on argv)." };
+  }
+  return result;
 }
 
 /**

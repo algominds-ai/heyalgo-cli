@@ -14,6 +14,39 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+const DIFF_EXCERPT_LEN = 240;
+
+function resolveDaysAgoUtc(daysAgo, todayUtc) {
+  if (typeof daysAgo !== "number" || !Number.isInteger(daysAgo) || daysAgo < 0 || daysAgo > 3650) {
+    throw new Error("snapshotDaysAgo must be an integer between 0 and 3650.");
+  }
+  const baseDate = todayUtc ? new Date(`${todayUtc}T00:00:00Z`) : new Date();
+  baseDate.setUTCDate(baseDate.getUTCDate() - daysAgo);
+  return baseDate.toISOString().slice(0, 10);
+}
+
+export function validateDecisionsRubric(decisions, label = "decisions") {
+  if (!isPlainObject(decisions) || !isPlainObject(decisions.questions)) {
+    throw new Error(`${label} must contain a "questions" object (not an array).`);
+  }
+  const entries = Object.entries(decisions.questions);
+  if (entries.length === 0) {
+    throw new Error(`${label} requires at least one question.`);
+  }
+  if (entries.length > 100) {
+    throw new Error(`${label} supports at most 100 questions per request.`);
+  }
+  for (const [key, q] of entries) {
+    if (!isPlainObject(q) || !VALID_DECISION_TYPES.has(q.type)) {
+      throw new Error(`Question "${key}" in ${label} must be an object with type "noul", "choice", or "score".`);
+    }
+    if (typeof q.instructions !== "string" || !q.instructions.trim()) {
+      throw new Error(`Question "${key}" in ${label} must include non-empty string "instructions".`);
+    }
+  }
+  return decisions;
+}
+
 function toFiniteCost(value) {
   if (value === null || value === undefined || value === "" || typeof value === "boolean") {
     return null;
@@ -196,7 +229,7 @@ export async function exaSearch(query, opts = {}, ctx = {}) {
   if (explicitSummary) contents.summary = true;
 
   const baseUrl = (ctx.baseUrl ?? resolveExaBaseUrl(ctx.env)).replace(/\/+$/, "");
-  if (opts.snapshotAsOf) {
+  if (opts.snapshotAsOf !== undefined) {
     const asOf = validateIsoDate(opts.snapshotAsOf, "--as-of", {
       allowFuture: false,
       todayUtc: ctx.todayUtc,
@@ -218,10 +251,10 @@ export async function exaSearch(query, opts = {}, ctx = {}) {
   if (opts.category) payload.category = String(opts.category).trim();
   if (opts.includeDomains?.length) payload.includeDomains = opts.includeDomains;
   if (opts.excludeDomains?.length) payload.excludeDomains = opts.excludeDomains;
-  if (opts.startPublishedDate) {
+  if (opts.startPublishedDate !== undefined) {
     payload.startPublishedDate = validateIsoDate(opts.startPublishedDate, "--since");
   }
-  if (opts.endPublishedDate) {
+  if (opts.endPublishedDate !== undefined) {
     payload.endPublishedDate = validateIsoDate(opts.endPublishedDate, "--until");
   }
 
@@ -272,7 +305,7 @@ export async function exaContents(urls, opts = {}, ctx = {}) {
   if (explicitSummary) payload.summary = true;
 
   const baseUrl = (ctx.baseUrl ?? resolveExaBaseUrl(ctx.env)).replace(/\/+$/, "");
-  if (opts.snapshotAsOf) {
+  if (opts.snapshotAsOf !== undefined) {
     const asOf = validateIsoDate(opts.snapshotAsOf, "--as-of", {
       allowFuture: false,
       todayUtc: ctx.todayUtc,
@@ -376,18 +409,7 @@ export function loadDecisionsFile(filePath) {
     throw new Error(`Could not read decisions JSON file "${filePath}": ${err.message}`);
   }
   const decisions = parsed?.decisions ?? parsed;
-  if (!isPlainObject(decisions) || !isPlainObject(decisions.questions)) {
-    throw new Error(`Decisions file "${filePath}" must contain a "questions" object (not an array).`);
-  }
-  for (const [key, q] of Object.entries(decisions.questions)) {
-    if (!isPlainObject(q) || !VALID_DECISION_TYPES.has(q.type)) {
-      throw new Error(`Question "${key}" in "${filePath}" must be an object with type "noul", "choice", or "score".`);
-    }
-    if (typeof q.instructions !== "string" || !q.instructions.trim()) {
-      throw new Error(`Question "${key}" in "${filePath}" must include non-empty string "instructions".`);
-    }
-  }
-  return decisions;
+  return validateDecisionsRubric(decisions, `decisions file "${filePath}"`);
 }
 
 export async function exaDecide(query, opts = {}, ctx = {}) {
@@ -404,7 +426,7 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
 
   let decisions;
   if (opts.decisions) {
-    decisions = opts.decisions;
+    decisions = validateDecisionsRubric(opts.decisions, "decisions");
   } else if (opts.decisionsFile) {
     const fromFile = loadDecisionsFile(opts.decisionsFile);
     const base = preset === "qualify" ? buildQualifyDecisions(trimmed, cleanDomain) : null;
@@ -531,10 +553,10 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
     highlights: true,
   };
 
-  const [live, snapshot] = await Promise.all([
-    exaSearch(query, sharedOpts, resolvedCtx),
-    exaSearch(query, { ...sharedOpts, snapshotAsOf: asOf }, resolvedCtx),
-  ]);
+  // Run Snapshot first so accounts without Snapshot entitlement (403 SNAPSHOT_NOT_ON_PLAN)
+  // fail before billing a live search request.
+  const snapshot = await exaSearch(query, { ...sharedOpts, snapshotAsOf: asOf }, resolvedCtx);
+  const live = await exaSearch(query, sharedOpts, resolvedCtx);
 
   const snapshotByUrl = new Map();
   for (const r of snapshot.results) {
@@ -557,11 +579,13 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
         url: liveItem.url || liveItem.id,
         title: liveItem.title || "",
         publishedDate: liveItem.publishedDate ?? null,
-        excerpt: extractExcerpt(liveItem),
+        excerpt: extractExcerpt(liveItem, DIFF_EXCERPT_LEN),
       });
     } else {
+      const beforeExcerpt = extractExcerpt(snapItem, DIFF_EXCERPT_LEN);
+      const afterExcerpt = extractExcerpt(liveItem, DIFF_EXCERPT_LEN);
       const titleChanged = normalizeText(liveItem.title) !== normalizeText(snapItem.title);
-      const excerptChanged = normalizeText(extractExcerpt(liveItem, 240)) !== normalizeText(extractExcerpt(snapItem, 240));
+      const excerptChanged = normalizeText(afterExcerpt) !== normalizeText(beforeExcerpt);
       if (titleChanged || excerptChanged) {
         changed.push({
           url: liveItem.url || liveItem.id,
@@ -572,8 +596,8 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
               : "excerpt_only",
           beforeTitle: snapItem.title || "",
           afterTitle: liveItem.title || "",
-          beforeExcerpt: extractExcerpt(snapItem, 200),
-          afterExcerpt: extractExcerpt(liveItem, 200),
+          beforeExcerpt,
+          afterExcerpt,
         });
       } else {
         unchanged.push({
@@ -676,14 +700,39 @@ export function validateEvalSuite(suite, ctx = {}) {
     } else if (typeof c.query !== "string" || !c.query.trim()) {
       throw new Error(`${label} (mode: ${mode}) requires a non-empty string "query".`);
     }
-    if (c.snapshotAsOf !== undefined) {
+    const baseUrl = (ctx.baseUrl ?? resolveExaBaseUrl(ctx.env)).replace(/\/+$/, "");
+    if (c.numResults !== undefined) {
+      parseNumResults(c.numResults);
+    }
+    const searchType = c.type !== undefined ? String(c.type).trim().toLowerCase() : "auto";
+    if (mode !== "contents" && !VALID_SEARCH_TYPES.has(searchType)) {
+      throw new Error(`${label} has invalid type "${c.type}". Use one of: auto, fast, deep, lite, neural.`);
+    }
+    if (c.snapshotAsOf !== undefined && c.snapshotDaysAgo !== undefined) {
+      throw new Error(`${label} cannot specify both snapshotAsOf and snapshotDaysAgo.`);
+    }
+    if (c.snapshotAsOf !== undefined || c.snapshotDaysAgo !== undefined) {
       if (mode === "decide") {
-        throw new Error(`${label} (mode: decide) does not support snapshotAsOf.`);
+        throw new Error(`${label} (mode: decide) does not support snapshotAsOf or snapshotDaysAgo.`);
       }
-      validateIsoDate(c.snapshotAsOf, `${label} snapshotAsOf`, {
-        allowFuture: false,
-        todayUtc: ctx.todayUtc,
-      });
+      if (c.snapshotAsOf !== undefined) {
+        validateIsoDate(c.snapshotAsOf, `${label} snapshotAsOf`, {
+          allowFuture: false,
+          todayUtc: ctx.todayUtc,
+        });
+      } else {
+        resolveDaysAgoUtc(c.snapshotDaysAgo, ctx.todayUtc);
+      }
+      if (mode === "search" && !VALID_SNAPSHOT_SEARCH_TYPES.has(searchType)) {
+        throw new Error(`${label} Snapshot search only supports type auto or lite (received "${searchType}").`);
+      }
+      assertSnapshotCompatible(baseUrl, {});
+    }
+    if (c.decisions !== undefined) {
+      if (mode !== "decide") {
+        throw new Error(`${label} decisions is only valid for mode "decide".`);
+      }
+      validateDecisionsRubric(c.decisions, `${label} decisions`);
     }
     if (c.minResults !== undefined) {
       if (typeof c.minResults !== "number" || !Number.isInteger(c.minResults) || c.minResults < 0) {
@@ -742,6 +791,9 @@ export function validateEvalSuite(suite, ctx = {}) {
 
 export async function runExaEval(suite, ctx = {}) {
   validateEvalSuite(suite, ctx);
+  const apiKey = ctx.apiKey ?? resolveExaApiKey(ctx.env);
+  const baseUrl = (ctx.baseUrl ?? resolveExaBaseUrl(ctx.env)).replace(/\/+$/, "");
+  const resolvedCtx = { ...ctx, apiKey, baseUrl };
 
   const now = ctx.now ?? (() => Date.now());
   const caseResults = [];
@@ -749,6 +801,11 @@ export async function runExaEval(suite, ctx = {}) {
   for (const testCase of suite.cases) {
     const id = testCase.id || `case-${caseResults.length + 1}`;
     const mode = testCase.mode || "search";
+    const resolvedSnapshotAsOf = testCase.snapshotAsOf !== undefined
+      ? testCase.snapshotAsOf
+      : testCase.snapshotDaysAgo !== undefined
+        ? resolveDaysAgoUtc(testCase.snapshotDaysAgo, ctx.todayUtc)
+        : undefined;
     const started = now();
     const failures = [];
     let response = null;
@@ -763,12 +820,12 @@ export async function runExaEval(suite, ctx = {}) {
             category: testCase.category,
             includeDomains: testCase.includeDomains,
             excludeDomains: testCase.excludeDomains,
-            snapshotAsOf: testCase.snapshotAsOf,
+            snapshotAsOf: resolvedSnapshotAsOf,
             highlights: testCase.highlights,
             text: testCase.text,
             summary: testCase.summary,
           },
-          ctx,
+          resolvedCtx,
         );
       } else if (mode === "decide") {
         response = await exaDecide(
@@ -781,18 +838,18 @@ export async function runExaEval(suite, ctx = {}) {
             excludeDomains: testCase.excludeDomains,
             decisions: testCase.decisions,
           },
-          ctx,
+          resolvedCtx,
         );
       } else {
         response = await exaContents(
           testCase.urls,
           {
-            snapshotAsOf: testCase.snapshotAsOf,
+            snapshotAsOf: resolvedSnapshotAsOf,
             highlights: testCase.highlights,
             text: testCase.text,
             summary: testCase.summary,
           },
-          ctx,
+          resolvedCtx,
         );
       }
 

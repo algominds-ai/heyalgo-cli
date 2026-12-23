@@ -32,7 +32,7 @@
       "query": "Exa AI search engine",
       "numResults": 3,
       "type": "auto",
-      "snapshotAsOf": "2026-12-01",
+      "snapshotDaysAgo": 21,
       "minResults": 1,
       "expectedDomains": ["exa.ai"]
     }

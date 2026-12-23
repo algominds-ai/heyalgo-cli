@@ -22,6 +22,7 @@ function captureIo(env, extra = {}) {
   let err = "";
   return {
     env,
+    todayUtc: "2026-12-23",
     ...extra,
     stdout: { write: (s) => { out += s; } },
     stderr: { write: (s) => { err += s; } },
@@ -411,7 +412,7 @@ describe("heyalgo exa integration", () => {
     assert.match(res.endpoint, /^https:\/\/mcp\.exa\.ai\/mcp\?tools=/);
     assert.equal(res.clients.length, 3);
 
-    // --with-key=false must never resolve EXA_API_KEY or inject an x-api-key header.
+    // --with-key=false and space-separated `--with-key false` must never resolve EXA_API_KEY or inject a header.
     const noKeyCalls = [];
     const noKeyHome = join(tmp, "no-key-home");
     mkdirSync(join(noKeyHome, ".cursor"), { recursive: true });
@@ -426,6 +427,23 @@ describe("heyalgo exa integration", () => {
     assert.equal(noKeyCalls.flat().some((a) => String(a).includes("secret_should_not_be_used")), false);
     const cursorNoKey = JSON.parse(readFileSync(join(noKeyHome, ".cursor", "mcp.json"), "utf8"));
     assert.equal(cursorNoKey.mcpServers.exa.headers, undefined);
+
+    const spaceFalseCalls = [];
+    const spaceFalseIo = captureIo(
+      { EXA_API_KEY: "secret_should_not_be_used" },
+      { home: join(tmp, "space-false-home"), exec: (bin, args) => { spaceFalseCalls.push([bin, ...args]); } },
+    );
+    assert.equal(await runCli(["exa", "mcp-install", "--with-key", "false", "--json"], spaceFalseIo), 1);
+    assert.equal(spaceFalseCalls.length, 0);
+
+    // Claude Code keyed install uses ${EXA_API_KEY} env reference and never passes literal secret in argv.
+    const claudeKeyCalls = [];
+    const keyedClaude = configureClaudeCodeExaMcp(url, "exa_literal_secret_xyz", (bin, args) => {
+      claudeKeyCalls.push([bin, ...args]);
+    });
+    assert.equal(keyedClaude.status, "configured");
+    assert.equal(claudeKeyCalls.flat().some((a) => String(a).includes("exa_literal_secret_xyz")), false);
+    assert.equal(claudeKeyCalls.flat().includes("x-api-key: ${EXA_API_KEY}"), true);
 
     // ENOENT means client not installed (skipped, exit 0); non-ENOENT error surfaces status="error" and exits 1.
     const enoentExec = () => {
@@ -579,15 +597,43 @@ describe("heyalgo exa integration", () => {
     assert.equal(portDiff.summary.unchangedCount, 1);
     assert.equal(portDiff.added[0].url, "https://example.com:8443/docs");
 
-    // Malformed eval assertions and snapshotAsOf on decide fail upfront with zero outbound calls.
+    // Empty --as-of= must reject upfront with zero outbound calls (never silently downgrade to live).
+    for (const argv of [
+      ["exa", "search", "Exa", "--as-of="],
+      ["exa", "contents", "https://exa.ai/", "--as-of="],
+    ]) {
+      let emptyDateCalls = 0;
+      const emptyDateIo = captureIo(env, {
+        fetchImpl: async () => { emptyDateCalls++; throw new Error("should not call API"); },
+      });
+      assert.equal(await runCli(argv, emptyDateIo), 1);
+      assert.match(emptyDateIo.readErr(), /YYYY-MM-DD/);
+      assert.equal(emptyDateCalls, 0);
+    }
+
+    // Unknown Exa subcommand honors --json error formatting.
+    const unknownJsonIo = captureIo(env);
+    assert.equal(await runCli(["exa", "bogus-sub", "--json"], unknownJsonIo), 1);
+    assert.match(JSON.parse(unknownJsonIo.readErr()).error, /Unknown exa subcommand: "bogus-sub"/);
+
+    // Malformed eval case #2 after a valid case #1 fails preflight with ZERO outbound calls.
     const badCases = [
       { id: "bad-domains", mode: "search", query: "Exa", expectedDomains: "exa.ai" },
+      { id: "bad-num", mode: "search", query: "Exa", numResults: 0 },
+      { id: "bad-snap-type", mode: "search", query: "Exa", snapshotDaysAgo: 10, type: "deep" },
       { id: "bad-op", mode: "decide", query: "Stripe", expectedDecisions: { is_b2b: { minProb: 0.7 } } },
+      { id: "bad-rubric", mode: "decide", query: "Stripe", decisions: { questions: { q1: { type: "invalid", instructions: "x" } } } },
       { id: "decide-snap", mode: "decide", query: "Stripe", snapshotAsOf: "2026-12-01" },
     ];
     for (const badCase of badCases) {
       const p = join(tmp, `${badCase.id}.eval.json`);
-      writeFileSync(p, JSON.stringify({ name: "Bad", cases: [badCase] }));
+      writeFileSync(
+        p,
+        JSON.stringify({
+          name: "Preflight Suite",
+          cases: [{ id: "valid-first", mode: "search", query: "Exa" }, badCase],
+        }),
+      );
       let callsMade = 0;
       const badEvalIo = captureIo(env, {
         fetchImpl: async () => { callsMade++; throw new Error("should not call API"); },
