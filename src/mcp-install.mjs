@@ -14,6 +14,18 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isMissingBinaryError(err) {
+  return Boolean(err && typeof err === "object" && err.code === "ENOENT");
+}
+
+function sanitizeExecError(err, secret = null) {
+  let msg = err instanceof Error ? err.message : String(err || "Command failed");
+  if (secret) {
+    msg = msg.split(secret).join("[REDACTED]");
+  }
+  return msg.replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
 function configureCursorServer(serverName, entry, home = homedir()) {
   const cursorDir = join(home, ".cursor");
   if (!existsSync(cursorDir)) return { client: "cursor", status: "skipped" };
@@ -43,24 +55,40 @@ function configureCursorServer(serverName, entry, home = homedir()) {
     },
   };
 
-  mkdirSync(dirname(mcpFile), { recursive: true, mode: 0o700 });
-  writeFileSync(mcpFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
   try {
-    chmodSync(mcpFile, 0o600);
-  } catch {
-    // Windows / restricted filesystems may ignore chmod.
+    mkdirSync(dirname(mcpFile), { recursive: true, mode: 0o700 });
+    writeFileSync(mcpFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    try {
+      chmodSync(mcpFile, 0o600);
+    } catch {
+      // Windows / restricted filesystems may ignore chmod.
+    }
+    return { client: "cursor", status: "configured", path: mcpFile };
+  } catch (err) {
+    return { client: "cursor", status: "error", reason: sanitizeExecError(err) };
   }
-  return { client: "cursor", status: "configured", path: mcpFile };
 }
 
-function configureClaudeCodeServer(serverName, endpoint, header = null, exec = execFileSync) {
-  for (const removeArgs of [
-    ["mcp", "remove", "-s", "user", serverName],
-    ["mcp", "remove", serverName],
-  ]) {
+function configureClaudeCodeServer(
+  serverName,
+  endpoint,
+  { header = null, secret = null, removeUnscoped = false, strictErrors = false } = {},
+  exec = execFileSync,
+) {
+  const removeAttempts = removeUnscoped
+    ? [
+        ["mcp", "remove", "-s", "user", serverName],
+        ["mcp", "remove", serverName],
+      ]
+    : [["mcp", "remove", "-s", "user", serverName]];
+
+  for (const removeArgs of removeAttempts) {
     try {
       exec("claude", removeArgs, { stdio: "ignore", timeout: 10_000 });
-    } catch {
+    } catch (err) {
+      if (strictErrors && isMissingBinaryError(err)) {
+        return { client: "claude-code", status: "skipped" };
+      }
       // Entry may not exist yet or `claude` may not be installed.
     }
   }
@@ -71,23 +99,37 @@ function configureClaudeCodeServer(serverName, endpoint, header = null, exec = e
   try {
     exec("claude", addArgs, { stdio: "ignore", timeout: 10_000 });
     return { client: "claude-code", status: "configured" };
-  } catch {
-    return { client: "claude-code", status: "skipped" };
+  } catch (err) {
+    if (!strictErrors || isMissingBinaryError(err)) {
+      return { client: "claude-code", status: "skipped" };
+    }
+    return { client: "claude-code", status: "error", reason: sanitizeExecError(err, secret) };
   }
 }
 
-function configureCodexServer(serverName, endpoint, exec = execFileSync, note = null) {
+function configureCodexServer(
+  serverName,
+  endpoint,
+  { note = null, strictErrors = false } = {},
+  exec = execFileSync,
+) {
   try {
     exec("codex", ["mcp", "remove", serverName], { stdio: "ignore", timeout: 10_000 });
-  } catch {
+  } catch (err) {
+    if (strictErrors && isMissingBinaryError(err)) {
+      return { client: "codex", status: "skipped" };
+    }
     // Entry may not exist yet or `codex` may not be installed.
   }
 
   try {
     exec("codex", ["mcp", "add", serverName, "--url", endpoint], { stdio: "ignore", timeout: 10_000 });
     return note ? { client: "codex", status: "configured", note } : { client: "codex", status: "configured" };
-  } catch {
-    return { client: "codex", status: "skipped" };
+  } catch (err) {
+    if (!strictErrors || isMissingBinaryError(err)) {
+      return { client: "codex", status: "skipped" };
+    }
+    return { client: "codex", status: "error", reason: sanitizeExecError(err) };
   }
 }
 
@@ -106,7 +148,12 @@ export function configureCursorMcp(endpoint, token, home = homedir()) {
  * Configures Claude Code MCP via `claude mcp add` when the `claude` CLI is available on PATH.
  */
 export function configureClaudeCodeMcp(endpoint, token, exec = execFileSync) {
-  return configureClaudeCodeServer("heyalgo", endpoint, `Authorization: Bearer ${token}`, exec);
+  return configureClaudeCodeServer(
+    "heyalgo",
+    endpoint,
+    { header: `Authorization: Bearer ${token}`, secret: token, removeUnscoped: true, strictErrors: false },
+    exec,
+  );
 }
 
 /**
@@ -116,8 +163,8 @@ export function configureCodexMcp(endpoint, exec = execFileSync) {
   return configureCodexServer(
     "heyalgo",
     endpoint,
+    { note: "Run `codex mcp login heyalgo` to finish OAuth sign-in.", strictErrors: false },
     exec,
-    "Run `codex mcp login heyalgo` to finish OAuth sign-in.",
   );
 }
 
@@ -152,10 +199,20 @@ export function configureCursorExaMcp(endpoint, apiKey = null, home = homedir())
 }
 
 /**
- * Configures Exa's hosted MCP server in Claude Code via `claude mcp add`.
+ * Configures Exa's hosted MCP server in Claude Code (user scope only; never removes project-local configs).
  */
 export function configureClaudeCodeExaMcp(endpoint, apiKey = null, exec = execFileSync) {
-  return configureClaudeCodeServer("exa", endpoint, apiKey ? `x-api-key: ${apiKey}` : null, exec);
+  return configureClaudeCodeServer(
+    "exa",
+    endpoint,
+    {
+      header: apiKey ? `x-api-key: ${apiKey}` : null,
+      secret: apiKey,
+      removeUnscoped: false,
+      strictErrors: true,
+    },
+    exec,
+  );
 }
 
 /**
@@ -165,7 +222,7 @@ export function configureCodexExaMcp(endpoint, exec = execFileSync, apiKey = nul
   const note = apiKey
     ? "Codex CLI does not inject custom headers; Exa MCP was added without x-api-key."
     : null;
-  return configureCodexServer("exa", endpoint, exec, note);
+  return configureCodexServer("exa", endpoint, { note, strictErrors: true }, exec);
 }
 
 /**

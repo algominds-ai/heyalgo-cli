@@ -262,6 +262,8 @@ describe("heyalgo exa integration", () => {
       0,
     );
     assert.match(io.readOut(), /Exa Contents Snapshot \(2026-12-01\)/);
+    assert.doesNotMatch(io.readOut(), /NaNms/);
+    assert.match(io.readOut(), /Results: 1 \(\$0\.002\)/);
     assert.match(io.readOut(), /CONTENT_NOT_CACHED/);
     assert.equal(seenRequests.at(-1).body.snapshotAsOf, "2026-12-01");
     assert.deepEqual(seenRequests.at(-1).body.ids, [
@@ -397,14 +399,52 @@ describe("heyalgo exa integration", () => {
 
     configureClaudeCodeExaMcp(url, null, fakeExec);
     configureCodexExaMcp(url, fakeExec);
-    assert.deepEqual(calls[2], ["claude", "mcp", "add", "--transport", "http", "--scope", "user", "exa", url]);
-    assert.deepEqual(calls[4], ["codex", "mcp", "add", "exa", "--url", url]);
+    // User-scope removal only: must never run unscoped `claude mcp remove exa` (protects project-local configs).
+    assert.deepEqual(calls[0], ["claude", "mcp", "remove", "-s", "user", "exa"]);
+    assert.deepEqual(calls[1], ["claude", "mcp", "add", "--transport", "http", "--scope", "user", "exa", url]);
+    assert.deepEqual(calls[2], ["codex", "mcp", "remove", "exa"]);
+    assert.deepEqual(calls[3], ["codex", "mcp", "add", "exa", "--url", url]);
 
     const cliIo = captureIo({}, { home: fakeHome, exec: fakeExec });
     assert.equal(await runCli(["exa", "mcp-install", "--json"], cliIo), 0);
     const res = JSON.parse(cliIo.readOut());
     assert.match(res.endpoint, /^https:\/\/mcp\.exa\.ai\/mcp\?tools=/);
     assert.equal(res.clients.length, 3);
+
+    // --with-key=false must never resolve EXA_API_KEY or inject an x-api-key header.
+    const noKeyCalls = [];
+    const noKeyHome = join(tmp, "no-key-home");
+    mkdirSync(join(noKeyHome, ".cursor"), { recursive: true });
+    const noKeyIo = captureIo(
+      { EXA_API_KEY: "secret_should_not_be_used" },
+      {
+        home: noKeyHome,
+        exec: (bin, args) => { noKeyCalls.push([bin, ...args]); },
+      },
+    );
+    assert.equal(await runCli(["exa", "mcp-install", "--with-key=false", "--json"], noKeyIo), 0);
+    assert.equal(noKeyCalls.flat().some((a) => String(a).includes("secret_should_not_be_used")), false);
+    const cursorNoKey = JSON.parse(readFileSync(join(noKeyHome, ".cursor", "mcp.json"), "utf8"));
+    assert.equal(cursorNoKey.mcpServers.exa.headers, undefined);
+
+    // ENOENT means client not installed (skipped, exit 0); non-ENOENT error surfaces status="error" and exits 1.
+    const enoentExec = () => {
+      const err = new Error("spawn claude ENOENT");
+      err.code = "ENOENT";
+      throw err;
+    };
+    const skipIo = captureIo({}, { home: join(tmp, "missing-home"), exec: enoentExec });
+    assert.equal(await runCli(["exa", "mcp-install", "--json"], skipIo), 0);
+    assert.equal(JSON.parse(skipIo.readOut()).clients.every((c) => c.status === "skipped"), true);
+
+    const permExec = () => {
+      const err = new Error("permission denied writing config");
+      err.code = "EACCES";
+      throw err;
+    };
+    const errIo = captureIo({}, { home: join(tmp, "missing-home"), exec: permExec });
+    assert.equal(await runCli(["exa", "mcp-install", "--json"], errIo), 1);
+    assert.equal(JSON.parse(errIo.readOut()).clients[0].status, "error");
   });
 
   test("date validation, strict flag errors, preset merging, and eval schema validation", async () => {
@@ -490,12 +530,91 @@ describe("heyalgo exa integration", () => {
     assert.match(diffTextIo.readOut(), /Title:\s+"Exa — AI Search \(Legacy Title\)" -> "Exa — The world's data for AI agents"/);
     assert.match(diffTextIo.readOut(), /Removed from top results since snapshot/);
 
-    // Non-object ~/.cursor/mcp.json returns clean error.
+    // Non-object ~/.cursor/mcp.json returns clean error and exits 1 via CLI.
     const badCursorHome = join(tmp, "bad-cursor");
     mkdirSync(join(badCursorHome, ".cursor"), { recursive: true });
     writeFileSync(join(badCursorHome, ".cursor", "mcp.json"), "[]");
     const badCursorRes = configureCursorExaMcp("https://mcp.exa.ai/mcp", null, badCursorHome);
     assert.equal(badCursorRes.status, "error");
     assert.match(badCursorRes.reason, /JSON object/);
+    const badCursorCliIo = captureIo({}, {
+      home: badCursorHome,
+      exec: () => { const e = new Error("ENOENT"); e.code = "ENOENT"; throw e; },
+    });
+    assert.equal(await runCli(["exa", "mcp-install", "--json"], badCursorCliIo), 1);
+
+    // Inherited Object.prototype property names (constructor, toString) must be rejected with zero side effects.
+    let touchedExec = false;
+    const protoIo = captureIo(env, { exec: () => { touchedExec = true; } });
+    assert.equal(await runCli(["exa", "constructor"], protoIo), 1);
+    assert.match(protoIo.readErr(), /Unknown exa subcommand: "constructor"/);
+    assert.equal(touchedExec, false);
+
+    // EU endpoint on exa diff fails upfront with zero outbound HTTP calls.
+    let fetchCalls = 0;
+    const euDiffIo = captureIo(
+      { EXA_API_KEY: "test-exa-key", EXA_BASE_URL: "https://api.eu.exa.ai" },
+      { fetchImpl: async () => { fetchCalls++; throw new Error("should not be called"); } },
+    );
+    assert.equal(await runCli(["exa", "diff", "Exa", "--as-of", "2026-12-01"], euDiffIo), 1);
+    assert.match(euDiffIo.readErr(), /EU endpoint/);
+    assert.equal(fetchCalls, 0);
+
+    // Distinct non-default ports are not conflated in exa diff.
+    const portDiffIo = captureIo(env, {
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const results = body.contents?.snapshotAsOf
+          ? [{ id: "https://example.com/docs", url: "https://example.com/docs", title: "Docs", highlights: ["Same"] }]
+          : [
+              { id: "https://example.com/docs", url: "https://example.com/docs", title: "Docs", highlights: ["Same"] },
+              { id: "https://example.com:8443/docs", url: "https://example.com:8443/docs", title: "Port Docs", highlights: ["Other"] },
+            ];
+        return new Response(JSON.stringify({ requestId: "r_port", results }), { status: 200 });
+      },
+    });
+    assert.equal(await runCli(["exa", "diff", "docs", "--as-of", "2026-12-01", "--json"], portDiffIo), 0);
+    const portDiff = JSON.parse(portDiffIo.readOut());
+    assert.equal(portDiff.summary.addedCount, 1);
+    assert.equal(portDiff.summary.unchangedCount, 1);
+    assert.equal(portDiff.added[0].url, "https://example.com:8443/docs");
+
+    // Malformed eval assertions and snapshotAsOf on decide fail upfront with zero outbound calls.
+    const badCases = [
+      { id: "bad-domains", mode: "search", query: "Exa", expectedDomains: "exa.ai" },
+      { id: "bad-op", mode: "decide", query: "Stripe", expectedDecisions: { is_b2b: { minProb: 0.7 } } },
+      { id: "decide-snap", mode: "decide", query: "Stripe", snapshotAsOf: "2026-12-01" },
+    ];
+    for (const badCase of badCases) {
+      const p = join(tmp, `${badCase.id}.eval.json`);
+      writeFileSync(p, JSON.stringify({ name: "Bad", cases: [badCase] }));
+      let callsMade = 0;
+      const badEvalIo = captureIo(env, {
+        fetchImpl: async () => { callsMade++; throw new Error("should not call API"); },
+      });
+      assert.equal(await runCli(["exa", "eval", p], badEvalIo), 1);
+      assert.equal(callsMade, 0);
+    }
+
+    // --decisions-file respects --prompt and --preset qualify.
+    const customRubric = join(tmp, "custom-rubric.json");
+    writeFileSync(
+      customRubric,
+      JSON.stringify({
+        questions: { soc2: { type: "noul", instructions: "Has SOC 2?" } },
+      }),
+    );
+    const filePresetIo = captureIo(env);
+    assert.equal(
+      await runCli(
+        ["exa", "decide", "Stripe", "--domain", "stripe.com", "--decisions-file", customRubric, "--preset", "qualify", "--prompt", "Focus strictly on Stripe Inc.", "--json"],
+        filePresetIo,
+      ),
+      0,
+    );
+    const sentFileReq = seenRequests.at(-1).body.decisions;
+    assert.equal(sentFileReq.decisionPrompt, "Focus strictly on Stripe Inc.");
+    assert.ok(sentFileReq.questions.operating_status);
+    assert.ok(sentFileReq.questions.soc2);
   });
 });

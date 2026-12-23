@@ -293,7 +293,20 @@ export function parseFlags(argv) {
       const raw = arg.slice(2);
       const eq = raw.indexOf("=");
       if (eq !== -1) {
-        assignFlag(flags, raw.slice(0, eq), raw.slice(eq + 1));
+        const key = raw.slice(0, eq);
+        const val = raw.slice(eq + 1);
+        if (BOOLEAN_FLAGS.has(key)) {
+          const lower = val.trim().toLowerCase();
+          if (lower === "true" || lower === "1") {
+            flags[key] = true;
+          } else if (lower === "false" || lower === "0") {
+            flags[key] = false;
+          } else {
+            throw new Error(`Invalid boolean value for --${key}: "${val}". Use true or false.`);
+          }
+          continue;
+        }
+        assignFlag(flags, key, val);
         continue;
       }
       if (BOOLEAN_FLAGS.has(raw)) {
@@ -692,12 +705,15 @@ function formatDecisionAnswer(key, ans) {
 
 function writeSearchResultsText(out, res, heading) {
   out.write(`\n${heading}\n`);
-  if (res.searchTime !== null) {
-    const cost = res.costDollars?.total != null ? ` · $${res.costDollars.total}` : "";
-    out.write(`Results: ${res.results.length} (${Math.round(res.searchTime)}ms${cost})\n\n`);
-  } else {
-    out.write(`Results: ${res.results.length}\n\n`);
+  const metaParts = [];
+  if (typeof res.searchTime === "number" && Number.isFinite(res.searchTime)) {
+    metaParts.push(`${Math.round(res.searchTime)}ms`);
   }
+  if (res.costDollars?.total != null) {
+    metaParts.push(`$${res.costDollars.total}`);
+  }
+  const metaSuffix = metaParts.length ? ` (${metaParts.join(" · ")})` : "";
+  out.write(`Results: ${res.results.length}${metaSuffix}\n\n`);
 
   for (let i = 0; i < res.results.length; i++) {
     const r = res.results[i];
@@ -720,7 +736,7 @@ async function cmdExa(positional, flags, io) {
   }
 
   if (flags.help || flags.h) {
-    if (EXA_SUBCOMMAND_HELP[sub]) {
+    if (Object.hasOwn(EXA_SUBCOMMAND_HELP, sub)) {
       io.stdout.write(EXA_SUBCOMMAND_HELP[sub]);
       return 0;
     }
@@ -728,7 +744,7 @@ async function cmdExa(positional, flags, io) {
     return 0;
   }
 
-  if (!EXA_SUBCOMMAND_FLAGS[sub]) {
+  if (!Object.hasOwn(EXA_SUBCOMMAND_FLAGS, sub)) {
     const valid = Object.keys(EXA_SUBCOMMAND_FLAGS).join(", ");
     io.stderr.write(`Unknown exa subcommand: "${sub}". Valid subcommands: ${valid}.\nRun \`npx heyalgo exa --help\` for usage.\n`);
     return 1;
@@ -941,36 +957,40 @@ async function cmdExa(positional, flags, io) {
     return report.failed === 0 ? 0 : 1;
   }
 
-  // sub === "mcp-install"
-  let tools;
-  if (flags.tools !== undefined) {
-    tools = String(flags.tools).trim().toLowerCase() === "all"
-      ? []
-      : parseCsvList(flags.tools, "--tools");
-  }
-  const apiKey = flags["with-key"] ? resolveExaApiKey(io.env) : null;
-  const result = autoConfigureExaMcpClients({
-    tools,
-    apiKey,
-    home: io.home,
-    exec: io.exec,
-  });
-  if (flags.json) {
-    io.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return 0;
-  }
-  io.stdout.write(`\nExa MCP endpoint: ${result.endpoint}\n`);
-  for (const item of result.clients) {
-    if (item.status === "configured") {
-      const suffix = item.note ? ` (${item.note})` : "";
-      io.stdout.write(`  ✓ Configured Exa MCP for ${item.client}${suffix}\n`);
-    } else if (item.status === "error") {
-      io.stdout.write(`  ! ${item.client}: ${item.reason}\n`);
-    } else {
-      io.stdout.write(`  - Skipped ${item.client} (not detected)\n`);
+  if (sub === "mcp-install") {
+    let tools;
+    if (flags.tools !== undefined) {
+      tools = String(flags.tools).trim().toLowerCase() === "all"
+        ? []
+        : parseCsvList(flags.tools, "--tools");
     }
+    const apiKey = flags["with-key"] === true ? resolveExaApiKey(io.env) : null;
+    const result = autoConfigureExaMcpClients({
+      tools,
+      apiKey,
+      home: io.home,
+      exec: io.exec,
+    });
+    const hasError = result.clients.some((item) => item.status === "error");
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return hasError ? 1 : 0;
+    }
+    io.stdout.write(`\nExa MCP endpoint: ${result.endpoint}\n`);
+    for (const item of result.clients) {
+      if (item.status === "configured") {
+        const suffix = item.note ? ` (${item.note})` : "";
+        io.stdout.write(`  ✓ Configured Exa MCP for ${item.client}${suffix}\n`);
+      } else if (item.status === "error") {
+        io.stdout.write(`  ! ${item.client}: ${item.reason}\n`);
+      } else {
+        io.stdout.write(`  - Skipped ${item.client} (not detected)\n`);
+      }
+    }
+    return hasError ? 1 : 0;
   }
-  return 0;
+
+  throw new Error(`Unhandled exa subcommand: "${sub}".`);
 }
 
 export async function runCli(

@@ -5,8 +5,14 @@ export const DEFAULT_EXA_BASE_URL = "https://api.exa.ai";
 const VALID_SEARCH_TYPES = new Set(["auto", "fast", "deep", "neural", "lite"]);
 const VALID_SNAPSHOT_SEARCH_TYPES = new Set(["auto", "lite"]);
 const VALID_EVAL_MODES = new Set(["search", "decide", "contents"]);
+const VALID_DECISION_TYPES = new Set(["noul", "choice", "score"]);
+const VALID_DECISION_ASSERT_KEYS = new Set(["choice", "minNoul", "maxNoul", "minScore", "maxScore"]);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DEFAULT_TIMEOUT_MS = 30_000;
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 function toFiniteCost(value) {
   if (value === null || value === undefined || value === "" || typeof value === "boolean") {
@@ -281,6 +287,7 @@ export async function exaContents(urls, opts = {}, ctx = {}) {
     snapshotAsOf: payload.snapshotAsOf ?? null,
     results: Array.isArray(data.results) ? data.results : [],
     statuses: Array.isArray(data.statuses) ? data.statuses : [],
+    searchTime: null,
     costDollars: data.costDollars ?? null,
   };
 }
@@ -369,15 +376,16 @@ export function loadDecisionsFile(filePath) {
     throw new Error(`Could not read decisions JSON file "${filePath}": ${err.message}`);
   }
   const decisions = parsed?.decisions ?? parsed;
-  if (
-    !decisions ||
-    typeof decisions !== "object" ||
-    Array.isArray(decisions) ||
-    !decisions.questions ||
-    typeof decisions.questions !== "object" ||
-    Array.isArray(decisions.questions)
-  ) {
+  if (!isPlainObject(decisions) || !isPlainObject(decisions.questions)) {
     throw new Error(`Decisions file "${filePath}" must contain a "questions" object (not an array).`);
+  }
+  for (const [key, q] of Object.entries(decisions.questions)) {
+    if (!isPlainObject(q) || !VALID_DECISION_TYPES.has(q.type)) {
+      throw new Error(`Question "${key}" in "${filePath}" must be an object with type "noul", "choice", or "score".`);
+    }
+    if (typeof q.instructions !== "string" || !q.instructions.trim()) {
+      throw new Error(`Question "${key}" in "${filePath}" must include non-empty string "instructions".`);
+    }
   }
   return decisions;
 }
@@ -398,11 +406,20 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
   if (opts.decisions) {
     decisions = opts.decisions;
   } else if (opts.decisionsFile) {
-    decisions = loadDecisionsFile(opts.decisionsFile);
+    const fromFile = loadDecisionsFile(opts.decisionsFile);
+    const base = preset === "qualify" ? buildQualifyDecisions(trimmed, cleanDomain) : null;
+    const mergedQuestions = { ...(base?.questions || {}), ...fromFile.questions };
     if (opts.questions?.length) {
-      const extra = parseQuestionSpecs(opts.questions, new Set(Object.keys(decisions.questions)));
-      decisions = { ...decisions, questions: { ...decisions.questions, ...extra } };
+      const extra = parseQuestionSpecs(opts.questions, new Set(Object.keys(mergedQuestions)));
+      Object.assign(mergedQuestions, extra);
     }
+    const prompt = opts.decisionPrompt
+      ? String(opts.decisionPrompt).trim()
+      : fromFile.decisionPrompt || base?.decisionPrompt;
+    decisions = {
+      ...(prompt ? { decisionPrompt: prompt } : {}),
+      questions: mergedQuestions,
+    };
   } else if (opts.questions?.length) {
     if (preset === "qualify") {
       const base = buildQualifyDecisions(trimmed, cleanDomain);
@@ -459,7 +476,7 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
     query: searchQuery,
     results: Array.isArray(data.results) ? data.results : [],
     questions: Object.fromEntries(
-      Object.entries(decisions.questions).map(([k, q]) => [k, q.instructions || k]),
+      Object.entries(decisions.questions).map(([k, q]) => [k, q?.instructions || k]),
     ),
     answers: data.decisions?.answers ?? {},
     searchTime: data.searchTime ?? null,
@@ -472,16 +489,14 @@ function normalizeUrlKey(rawUrl) {
     const u = new URL(rawUrl);
     u.hash = "";
     const pathname = u.pathname.replace(/\/+$/, "") || "/";
-    return `${u.protocol}//${u.hostname.toLowerCase()}${pathname}${u.search}`;
+    return `${u.protocol}//${u.host.toLowerCase()}${pathname}${u.search}`;
   } catch {
     return String(rawUrl ?? "").trim().replace(/\/+$/, "");
   }
 }
 
-function fingerprintResult(result) {
-  const title = String(result?.title ?? "").replace(/\s+/g, " ").trim().toLowerCase();
-  const excerpt = extractExcerpt(result, 240).toLowerCase();
-  return `${title}::${excerpt}`;
+function normalizeText(value) {
+  return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
 export async function exaDiff(target, opts = {}, ctx = {}) {
@@ -502,6 +517,12 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
     throw new Error(`Exa Snapshot diff only supports --type auto or lite (received "${type}").`);
   }
 
+  // Validate snapshot endpoint and API key upfront so no live search is billed if Snapshot is unsupported.
+  const baseUrl = (ctx.baseUrl ?? resolveExaBaseUrl(ctx.env)).replace(/\/+$/, "");
+  assertSnapshotCompatible(baseUrl, {});
+  const apiKey = ctx.apiKey ?? resolveExaApiKey(ctx.env);
+  const resolvedCtx = { ...ctx, apiKey, baseUrl };
+
   const sharedOpts = {
     numResults,
     type,
@@ -511,8 +532,8 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
   };
 
   const [live, snapshot] = await Promise.all([
-    exaSearch(query, sharedOpts, ctx),
-    exaSearch(query, { ...sharedOpts, snapshotAsOf: asOf }, ctx),
+    exaSearch(query, sharedOpts, resolvedCtx),
+    exaSearch(query, { ...sharedOpts, snapshotAsOf: asOf }, resolvedCtx),
   ]);
 
   const snapshotByUrl = new Map();
@@ -538,19 +559,28 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
         publishedDate: liveItem.publishedDate ?? null,
         excerpt: extractExcerpt(liveItem),
       });
-    } else if (fingerprintResult(liveItem) !== fingerprintResult(snapItem)) {
-      changed.push({
-        url: liveItem.url || liveItem.id,
-        beforeTitle: snapItem.title || "",
-        afterTitle: liveItem.title || "",
-        beforeExcerpt: extractExcerpt(snapItem, 200),
-        afterExcerpt: extractExcerpt(liveItem, 200),
-      });
     } else {
-      unchanged.push({
-        url: liveItem.url || liveItem.id,
-        title: liveItem.title || "",
-      });
+      const titleChanged = normalizeText(liveItem.title) !== normalizeText(snapItem.title);
+      const excerptChanged = normalizeText(extractExcerpt(liveItem, 240)) !== normalizeText(extractExcerpt(snapItem, 240));
+      if (titleChanged || excerptChanged) {
+        changed.push({
+          url: liveItem.url || liveItem.id,
+          changeKind: titleChanged && excerptChanged
+            ? "title_and_excerpt"
+            : titleChanged
+              ? "title"
+              : "excerpt_only",
+          beforeTitle: snapItem.title || "",
+          afterTitle: liveItem.title || "",
+          beforeExcerpt: extractExcerpt(snapItem, 200),
+          afterExcerpt: extractExcerpt(liveItem, 200),
+        });
+      } else {
+        unchanged.push({
+          url: liveItem.url || liveItem.id,
+          title: liveItem.title || "",
+        });
+      }
     }
   }
 
@@ -608,8 +638,20 @@ function percentile(sortedNumbers, p) {
   return sortedNumbers[Math.max(0, idx)];
 }
 
+function assertNonEmptyStringArray(value, label) {
+  if (!Array.isArray(value) || value.length === 0 || value.some((v) => typeof v !== "string" || !v.trim())) {
+    throw new Error(`${label} must be a non-empty array of non-empty strings.`);
+  }
+}
+
+function assertFiniteBound(value, label, { min = -Infinity, max = Infinity } = {}) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
+    throw new Error(`${label} must be a finite number between ${min} and ${max}.`);
+  }
+}
+
 export function validateEvalSuite(suite, ctx = {}) {
-  if (!suite || typeof suite !== "object" || Array.isArray(suite)) {
+  if (!isPlainObject(suite)) {
     throw new Error('Eval suite must be a JSON object with a non-empty "cases" array.');
   }
   if (!Array.isArray(suite.cases) || suite.cases.length === 0) {
@@ -618,7 +660,7 @@ export function validateEvalSuite(suite, ctx = {}) {
 
   for (let i = 0; i < suite.cases.length; i++) {
     const c = suite.cases[i];
-    if (!c || typeof c !== "object" || Array.isArray(c)) {
+    if (!isPlainObject(c)) {
       throw new Error(`Eval case #${i + 1} must be an object.`);
     }
     const label = c.id ? `Eval case "${c.id}"` : `Eval case #${i + 1}`;
@@ -635,10 +677,65 @@ export function validateEvalSuite(suite, ctx = {}) {
       throw new Error(`${label} (mode: ${mode}) requires a non-empty string "query".`);
     }
     if (c.snapshotAsOf !== undefined) {
+      if (mode === "decide") {
+        throw new Error(`${label} (mode: decide) does not support snapshotAsOf.`);
+      }
       validateIsoDate(c.snapshotAsOf, `${label} snapshotAsOf`, {
         allowFuture: false,
         todayUtc: ctx.todayUtc,
       });
+    }
+    if (c.minResults !== undefined) {
+      if (typeof c.minResults !== "number" || !Number.isInteger(c.minResults) || c.minResults < 0) {
+        throw new Error(`${label} minResults must be an integer >= 0.`);
+      }
+    }
+    if (c.expectedDomains !== undefined) {
+      assertNonEmptyStringArray(c.expectedDomains, `${label} expectedDomains`);
+    }
+    if (c.expectedKeywords !== undefined) {
+      assertNonEmptyStringArray(c.expectedKeywords, `${label} expectedKeywords`);
+    }
+    if (c.expectedDecisions !== undefined) {
+      if (mode !== "decide") {
+        throw new Error(`${label} expectedDecisions is only valid for mode "decide".`);
+      }
+      if (!isPlainObject(c.expectedDecisions) || Object.keys(c.expectedDecisions).length === 0) {
+        throw new Error(`${label} expectedDecisions must be a non-empty object.`);
+      }
+      for (const [qKey, rule] of Object.entries(c.expectedDecisions)) {
+        if (!isPlainObject(rule) || Object.keys(rule).length === 0) {
+          throw new Error(`${label} expectedDecisions["${qKey}"] must be a non-empty rule object.`);
+        }
+        for (const op of Object.keys(rule)) {
+          if (!VALID_DECISION_ASSERT_KEYS.has(op)) {
+            throw new Error(
+              `${label} expectedDecisions["${qKey}"] has unsupported operator "${op}". Allowed: ${[...VALID_DECISION_ASSERT_KEYS].join(", ")}.`,
+            );
+          }
+        }
+        if (rule.choice !== undefined && (typeof rule.choice !== "string" || !rule.choice.trim())) {
+          throw new Error(`${label} expectedDecisions["${qKey}"].choice must be a non-empty string.`);
+        }
+        if (rule.minNoul !== undefined) {
+          assertFiniteBound(rule.minNoul, `${label} expectedDecisions["${qKey}"].minNoul`, { min: 0, max: 1 });
+        }
+        if (rule.maxNoul !== undefined) {
+          assertFiniteBound(rule.maxNoul, `${label} expectedDecisions["${qKey}"].maxNoul`, { min: 0, max: 1 });
+        }
+        if (rule.minNoul !== undefined && rule.maxNoul !== undefined && rule.minNoul > rule.maxNoul) {
+          throw new Error(`${label} expectedDecisions["${qKey}"] has minNoul > maxNoul.`);
+        }
+        if (rule.minScore !== undefined) {
+          assertFiniteBound(rule.minScore, `${label} expectedDecisions["${qKey}"].minScore`, { min: 0 });
+        }
+        if (rule.maxScore !== undefined) {
+          assertFiniteBound(rule.maxScore, `${label} expectedDecisions["${qKey}"].maxScore`, { min: 0 });
+        }
+        if (rule.minScore !== undefined && rule.maxScore !== undefined && rule.minScore > rule.maxScore) {
+          throw new Error(`${label} expectedDecisions["${qKey}"] has minScore > maxScore.`);
+        }
+      }
     }
   }
 }
