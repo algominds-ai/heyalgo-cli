@@ -20,7 +20,7 @@
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5">
     <text x="28" y="74" fill="#64748b">$</text>
-    <text x="44" y="74" fill="#e2e8f0" font-weight="600">npx github:algominds-ai/heyalgo-cli exa decide "Stripe" --domain stripe.com --preset qualify -q "soc2:Publishes SOC 2/PCI?"</text>
+    <text x="44" y="74" fill="#e2e8f0" font-weight="600">npx github:algominds-ai/heyalgo-cli exa decide "Stripe" --domain stripe.com --preset qualify -q "soc2:SOC 2?"</text>
 
     <text x="28" y="102" fill="#93c5fd" font-weight="600">Exa Decisions: Stripe (stripe.com)</text>
     <text x="28" y="122" fill="#94a3b8">Sources: 8 · $0.007</text>
@@ -68,7 +68,7 @@
     <text x="28" y="470" fill="#64748b">$</text>
     <text x="44" y="470" fill="#e2e8f0" font-weight="600">npx github:algominds-ai/heyalgo-cli exa eval</text>
     <text x="28" y="496" fill="#4ade80" font-weight="600">Pass: 3/3 (100%)</text>
-    <text x="172" y="496" fill="#94a3b8">· p50 389ms · p95 545ms · $0.014  (live-docs-search, decisions-b2b-qualification, snapshot-date-pinned)</text>
+    <text x="172" y="496" fill="#94a3b8">· p50 389ms · p95 545ms · $0.014  [search, decisions, snapshot]</text>
     <text x="28" y="528" fill="#64748b">github.com/algominds-ai/heyalgo-cli · MIT License · BYOK EXA_API_KEY (no HeyAlgo account required)</text>
   </g>
 </svg>
