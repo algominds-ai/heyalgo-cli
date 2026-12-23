@@ -19,7 +19,43 @@ Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all
 - **Agent Docs:** [skill.md](https://heyalgo.ai/skill.md) | [auth.md](https://heyalgo.ai/auth.md) | [llms.txt](https://heyalgo.ai/llms.txt)
 - **Pricing:** [https://heyalgo.ai/pricing](https://heyalgo.ai/pricing)
 
-## Quick Start
+## Native Exa AI Search, Snapshot, Decisions & Evals (BYOK, No HeyAlgo Login)
+
+`heyalgo` uses **[Exa](https://exa.ai)** as its default open-source AI web search engine for standalone local research, temporal diffing, structured account qualification, and reproducible search evaluations. Zero runtime dependencies, MIT-licensed, bring your own `EXA_API_KEY` ([get a key](https://dashboard.exa.ai/api-keys)) — no HeyAlgo account required.
+
+```bash
+export EXA_API_KEY="your-exa-api-key"
+
+# 1. Live token-efficient AI web search (highlights by default)
+npx heyalgo exa search "Series A developer tools hiring sales engineers" --num 5 --json
+
+# 2. Extract clean page contents or highlights from URLs
+npx heyalgo exa contents https://exa.ai/docs/search/snapshot --highlights
+
+# 3. Search the web as it existed on a fixed date (Exa Snapshot)
+npx heyalgo exa snapshot "Exa AI search engine" --as-of 2026-12-01 --num 3
+
+# 4. Structured B2B account qualification with typed probabilities (Exa Decisions)
+npx heyalgo exa decide "Stripe" --domain stripe.com --json
+
+# 5. Custom yes/no (noul) questions or JSON rubric via Exa Decisions
+npx heyalgo exa decide "Linear" --domain linear.app \
+  --question "is_b2b:Does Linear sell primarily to software teams?" \
+  --question "enterprise_ready:Does Linear advertise enterprise security or SSO?"
+
+# 6. Temporal signal diff: compare live web vs. an earlier Exa Snapshot
+npx heyalgo exa diff "Stripe pricing plans" --as-of 2026-11-01 --domains stripe.com
+
+# 7. Run the bundled open-source Search, Decisions & Snapshot eval suite
+npx heyalgo exa eval --json
+
+# 8. Auto-install Exa's hosted MCP (https://mcp.exa.ai/mcp) into Claude Code, Codex & Cursor
+npx heyalgo exa mcp-install
+```
+
+See [`evals/exa-search-signals.eval.json`](./evals/exa-search-signals.eval.json) for the default eval fixture and [`templates/exa-mcp.json`](./templates/exa-mcp.json) for a combined Exa + HeyAlgo MCP config.
+
+## Quick Start (Hosted HeyAlgo MCP)
 
 ```bash
 npx heyalgo login
@@ -35,7 +71,14 @@ Prefer direct remote MCP without installing a CLI? Connect your MCP client to `h
 
 | Command | Description |
 |---|---|
-| `npx heyalgo login` | Human-in-the-loop claim ceremony + auto-configure MCP |
+| `npx heyalgo exa search <query>` | Native Exa AI web search with highlights/text/summary (BYOK `EXA_API_KEY`, no login) |
+| `npx heyalgo exa contents <url...>` | Extract clean contents/highlights for URLs, optionally pinned with `--as-of` |
+| `npx heyalgo exa snapshot <query> --as-of DATE` | Date-pinned historical search via Exa Snapshot (`YYYY-MM-DD`) |
+| `npx heyalgo exa decide <query>` | Typed probability account qualification & custom rubrics via Exa Decisions |
+| `npx heyalgo exa diff <query> --as-of DATE` | Compare live search vs. Exa Snapshot to detect launches, pricing & doc changes |
+| `npx heyalgo exa eval [suite.json]` | Run reproducible Exa Search, Decisions & Snapshot quality/latency evals |
+| `npx heyalgo exa mcp-install` | Auto-configure Exa hosted MCP (`https://mcp.exa.ai/mcp`) in Claude Code, Codex & Cursor |
+| `npx heyalgo login` | Human-in-the-loop claim ceremony + auto-configure HeyAlgo MCP |
 | `npx heyalgo check <domain> [--json]` | Free live MX/SPF/DMARC/DKIM outbound deliverability audit (no login) |
 | `npx heyalgo play [slug] [--segment saas]` | Browse or inspect curated & community signal playbooks (no login) |
 | `npx heyalgo status [--json]` | Inspect workspace credits, plan, and `canLaunch` status |
@@ -46,9 +89,10 @@ Prefer direct remote MCP without installing a CLI? Connect your MCP client to `h
 
 ## Copy-Paste Agent Templates
 
-Drop-in configs and skills for connecting your AI coding agent directly to `ai.heyalgo/mcp`:
+Drop-in configs and skills for connecting your AI coding agent directly to Exa MCP and `ai.heyalgo/mcp`:
 
-- **Universal MCP JSON (Claude Desktop, Cursor, VS Code):** [`templates/mcp.json`](./templates/mcp.json)
+- **Combined Exa + HeyAlgo MCP JSON:** [`templates/exa-mcp.json`](./templates/exa-mcp.json)
+- **Universal HeyAlgo MCP JSON (Claude Desktop, Cursor, VS Code):** [`templates/mcp.json`](./templates/mcp.json)
 - **Claude Code Sales Skill:** [`templates/claude-code/b2b-sales-mcp-skill.md`](./templates/claude-code/b2b-sales-mcp-skill.md)
 - **Cursor Rule (`.cursor/rules/`):** [`templates/cursor/heyalgo-sales-mcp.mdc`](./templates/cursor/heyalgo-sales-mcp.mdc)
 - **OpenAI Codex Config (`~/.codex/config.toml`):** [`templates/codex/config.toml`](./templates/codex/config.toml)
