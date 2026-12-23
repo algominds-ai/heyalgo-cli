@@ -8,13 +8,23 @@ const VALID_EVAL_MODES = new Set(["search", "decide", "contents"]);
 const VALID_DECISION_TYPES = new Set(["noul", "choice", "score"]);
 const VALID_DECISION_ASSERT_KEYS = new Set(["choice", "minNoul", "maxNoul", "minScore", "maxScore"]);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const DEFAULT_TIMEOUT_MS = 30_000;
-
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+const DEFAULT_TIMEOUT_MS = 30_000;
+const LONG_TIMEOUT_MS = 60_000;
 const DIFF_EXCERPT_LEN = 240;
+
+function resolveTimeoutMs(env = process.env, fallback = DEFAULT_TIMEOUT_MS) {
+  const raw = env?.EXA_TIMEOUT_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1_000 || parsed > 300_000) {
+    throw new Error("EXA_TIMEOUT_MS must be an integer between 1000 and 300000.");
+  }
+  return parsed;
+}
 
 function resolveDaysAgoUtc(daysAgo, todayUtc) {
   if (typeof daysAgo !== "number" || !Number.isInteger(daysAgo) || daysAgo < 0 || daysAgo > 3650) {
@@ -29,6 +39,12 @@ export function validateDecisionsRubric(decisions, label = "decisions") {
   if (!isPlainObject(decisions) || !isPlainObject(decisions.questions)) {
     throw new Error(`${label} must contain a "questions" object (not an array).`);
   }
+  if (
+    decisions.decisionPrompt !== undefined &&
+    (typeof decisions.decisionPrompt !== "string" || !decisions.decisionPrompt.trim())
+  ) {
+    throw new Error(`${label} "decisionPrompt" must be a non-empty string.`);
+  }
   const entries = Object.entries(decisions.questions);
   if (entries.length === 0) {
     throw new Error(`${label} requires at least one question.`);
@@ -42,6 +58,36 @@ export function validateDecisionsRubric(decisions, label = "decisions") {
     }
     if (typeof q.instructions !== "string" || !q.instructions.trim()) {
       throw new Error(`Question "${key}" in ${label} must include non-empty string "instructions".`);
+    }
+    if (q.type === "choice") {
+      if (!isPlainObject(q.criteria)) {
+        throw new Error(`Choice question "${key}" in ${label} requires a "criteria" object mapping 2-255 options.`);
+      }
+      const options = Object.entries(q.criteria);
+      if (options.length < 2 || options.length > 255) {
+        throw new Error(`Choice question "${key}" in ${label} must define between 2 and 255 criteria options.`);
+      }
+      for (const [optKey, optDesc] of options) {
+        if (!optKey.trim() || typeof optDesc !== "string" || !optDesc.trim()) {
+          throw new Error(`Choice question "${key}" option "${optKey}" in ${label} must have a non-empty string description.`);
+        }
+      }
+    } else if (q.type === "score") {
+      if (!Array.isArray(q.criteria) || q.criteria.length < 2 || q.criteria.length > 10) {
+        throw new Error(`Score question "${key}" in ${label} requires a "criteria" array of 2-10 ordered levels.`);
+      }
+      if (q.criteria.some((lvl) => typeof lvl !== "string" || !lvl.trim())) {
+        throw new Error(`Score question "${key}" in ${label} criteria levels must be non-empty strings.`);
+      }
+    } else if (q.type === "noul" && q.criteria !== undefined) {
+      if (!isPlainObject(q.criteria)) {
+        throw new Error(`Noul question "${key}" in ${label} "criteria" must be an object with true/false descriptions.`);
+      }
+      for (const [ck, cv] of Object.entries(q.criteria)) {
+        if ((ck !== "true" && ck !== "false") || typeof cv !== "string" || !cv.trim()) {
+          throw new Error(`Noul question "${key}" in ${label} criteria may only contain non-empty string "true"/"false" keys.`);
+        }
+      }
     }
   }
   return decisions;
@@ -170,19 +216,27 @@ export async function exaRequest(path, payload, ctx = {}) {
   const apiKey = ctx.apiKey ?? resolveExaApiKey(ctx.env);
   const baseUrl = (ctx.baseUrl ?? resolveExaBaseUrl(ctx.env)).replace(/\/+$/, "");
   const fetchImpl = ctx.fetchImpl ?? fetch;
-  const timeoutMs = ctx.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = ctx.timeoutMs ?? resolveTimeoutMs(ctx.env, DEFAULT_TIMEOUT_MS);
 
-  const res = await fetchImpl(`${baseUrl}${path}`, {
-    method: "POST",
-    redirect: "error",
-    headers: {
-      "content-type": "application/json",
-      accept: "application/json",
-      "x-api-key": apiKey,
-    },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  let res;
+  try {
+    res = await fetchImpl(`${baseUrl}${path}`, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-api-key": apiKey,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err && typeof err === "object" && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new Error(`Exa API ${path} timed out after ${timeoutMs}ms. Set EXA_TIMEOUT_MS to increase the timeout.`);
+    }
+    throw err;
+  }
 
   const rawText = await res.text();
   let body = null;
@@ -215,9 +269,9 @@ export async function exaSearch(query, opts = {}, ctx = {}) {
   }
 
   const numResults = parseNumResults(opts.numResults, 5);
-  const type = opts.type ? String(opts.type).trim().toLowerCase() : "auto";
+  const type = opts.type !== undefined ? String(opts.type).trim().toLowerCase() : "auto";
   if (!VALID_SEARCH_TYPES.has(type)) {
-    throw new Error(`Invalid --type "${type}". Use one of: auto, fast, deep, lite, neural.`);
+    throw new Error(`Invalid --type "${opts.type}". Use one of: auto, fast, deep, lite, neural.`);
   }
 
   const contents = {};
@@ -261,7 +315,12 @@ export async function exaSearch(query, opts = {}, ctx = {}) {
     payload.endPublishedDate = validateIsoDate(opts.endPublishedDate, "--until");
   }
 
-  const { data, requestId } = await exaRequest("/search", payload, { ...ctx, baseUrl });
+  const defaultTimeout = type === "deep" ? LONG_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+  const { data, requestId } = await exaRequest("/search", payload, {
+    ...ctx,
+    baseUrl,
+    timeoutMs: ctx.timeoutMs ?? resolveTimeoutMs(ctx.env, defaultTimeout),
+  });
   if (!Array.isArray(data.results)) {
     throw new Error('Malformed Exa API /search response: missing "results" array.');
   }
@@ -395,12 +454,12 @@ export function parseQuestionSpecs(rawQuestions, existingKeys = new Set()) {
       if (!instructions) {
         throw new Error(`Question "${key}" is missing instructions after ":".`);
       }
-      if (key in questions || existingKeys.has(key)) {
+      if (Object.hasOwn(questions, key) || existingKeys.has(key)) {
         throw new Error(`Duplicate question key "${key}". Use unique keys for each --question.`);
       }
       questions[key] = { type: "noul", instructions };
     } else {
-      while (`q${autoIndex}` in questions || existingKeys.has(`q${autoIndex}`)) {
+      while (Object.hasOwn(questions, `q${autoIndex}`) || existingKeys.has(`q${autoIndex}`)) {
         autoIndex++;
       }
       questions[`q${autoIndex}`] = { type: "noul", instructions: entry };
@@ -485,9 +544,9 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
   }
 
   const numResults = parseNumResults(opts.numResults, 8);
-  const type = opts.type ? String(opts.type).trim().toLowerCase() : "auto";
+  const type = opts.type !== undefined ? String(opts.type).trim().toLowerCase() : "auto";
   if (!VALID_SEARCH_TYPES.has(type)) {
-    throw new Error(`Invalid --type "${type}". Use one of: auto, fast, deep, lite, neural.`);
+    throw new Error(`Invalid --type "${opts.type}". Use one of: auto, fast, deep, lite, neural.`);
   }
 
   const searchQuery = cleanDomain && !trimmed.toLowerCase().includes(cleanDomain.toLowerCase())
@@ -504,12 +563,36 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
   if (opts.includeDomains?.length) payload.includeDomains = opts.includeDomains;
   if (opts.excludeDomains?.length) payload.excludeDomains = opts.excludeDomains;
 
-  const { data, requestId } = await exaRequest("/search", payload, ctx);
+  const { data, requestId } = await exaRequest("/search", payload, {
+    ...ctx,
+    timeoutMs: ctx.timeoutMs ?? resolveTimeoutMs(ctx.env, LONG_TIMEOUT_MS),
+  });
   if (!Array.isArray(data.results)) {
     throw new Error('Malformed Exa API /search response: missing "results" array.');
   }
   if (!isPlainObject(data.decisions?.answers)) {
     throw new Error('Malformed Exa Decisions response: missing "decisions.answers" object.');
+  }
+  for (const qKey of questionKeys) {
+    if (!Object.hasOwn(data.decisions.answers, qKey)) {
+      throw new Error(`Malformed Exa Decisions response: missing answer for requested question "${qKey}".`);
+    }
+    const ans = data.decisions.answers[qKey];
+    if (!isPlainObject(ans) || typeof ans.type !== "string") {
+      throw new Error(`Malformed Exa Decisions answer for "${qKey}": expected object with "type".`);
+    }
+    if (ans.type === "noul" && (typeof ans.noul !== "number" || !Number.isFinite(ans.noul))) {
+      throw new Error(`Malformed Exa Decisions noul answer for "${qKey}".`);
+    }
+    if (ans.type === "choice" && (typeof ans.choice !== "string" || !ans.choice.trim())) {
+      throw new Error(`Malformed Exa Decisions choice answer for "${qKey}".`);
+    }
+    if (ans.type === "score" && (typeof ans.score !== "number" || !Number.isFinite(ans.score))) {
+      throw new Error(`Malformed Exa Decisions score answer for "${qKey}".`);
+    }
+    if (!["noul", "choice", "score", "refusal", "unknown"].includes(ans.type)) {
+      throw new Error(`Malformed Exa Decisions answer type "${ans.type}" for "${qKey}".`);
+    }
   }
   return {
     requestId,
@@ -539,16 +622,22 @@ function normalizeText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-function extractFullContent(result) {
-  const raw = Array.isArray(result?.highlights) && result.highlights.length
-    ? result.highlights.join(" ... ")
-    : result?.summary || result?.text || "";
+function extractComparisonContent(result) {
+  const raw = result?.text
+    ? result.text
+    : Array.isArray(result?.highlights) && result.highlights.length
+      ? result.highlights.join(" ... ")
+      : result?.summary || "";
   return String(raw).replace(/\s+/g, " ").trim();
 }
 
 function formatDiffExcerpts(beforeFull, afterFull, maxLen = DIFF_EXCERPT_LEN) {
   if (beforeFull.length <= maxLen && afterFull.length <= maxLen) {
     return { beforeExcerpt: beforeFull, afterExcerpt: afterFull };
+  }
+  if (beforeFull === afterFull) {
+    const truncated = `${beforeFull.slice(0, maxLen - 1)}…`;
+    return { beforeExcerpt: truncated, afterExcerpt: truncated };
   }
   let diffAt = 0;
   const minLen = Math.min(beforeFull.length, afterFull.length);
@@ -586,9 +675,9 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
     todayUtc: ctx.todayUtc,
   });
   const numResults = parseNumResults(opts.numResults, 5);
-  const type = opts.type ? String(opts.type).trim().toLowerCase() : "auto";
+  const type = opts.type !== undefined ? String(opts.type).trim().toLowerCase() : "auto";
   if (!VALID_SNAPSHOT_SEARCH_TYPES.has(type)) {
-    throw new Error(`Exa Snapshot diff only supports --type auto or lite (received "${type}").`);
+    throw new Error(`Exa Snapshot diff only supports --type auto or lite (received "${opts.type ?? type}").`);
   }
 
   // Validate snapshot endpoint and API key upfront so no live search is billed if Snapshot is unsupported.
@@ -602,6 +691,7 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
     type,
     includeDomains: opts.includeDomains,
     excludeDomains: opts.excludeDomains,
+    text: true,
     highlights: true,
   };
 
@@ -636,8 +726,8 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
         excerpt: extractExcerpt(liveItem, DIFF_EXCERPT_LEN),
       });
     } else {
-      const beforeFull = extractFullContent(snapItem);
-      const afterFull = extractFullContent(liveItem);
+      const beforeFull = extractComparisonContent(snapItem);
+      const afterFull = extractComparisonContent(liveItem);
       const titleChanged = normalizeText(liveItem.title) !== normalizeText(snapItem.title);
       const excerptChanged = normalizeText(afterFull) !== normalizeText(beforeFull);
       if (titleChanged || excerptChanged) {

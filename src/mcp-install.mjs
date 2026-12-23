@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -55,16 +56,21 @@ function configureCursorServer(serverName, entry, home = homedir()) {
     },
   };
 
+  const tmpFile = `${mcpFile}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
     mkdirSync(dirname(mcpFile), { recursive: true, mode: 0o700 });
-    writeFileSync(mcpFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-    try {
-      chmodSync(mcpFile, 0o600);
-    } catch {
-      // Windows / restricted filesystems may ignore chmod.
+    writeFileSync(tmpFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    if (process.platform !== "win32") {
+      chmodSync(tmpFile, 0o600);
     }
+    renameSync(tmpFile, mcpFile);
     return { client: "cursor", status: "configured", path: mcpFile };
   } catch (err) {
+    try {
+      rmSync(tmpFile, { force: true });
+    } catch {
+      // Ignore temp cleanup failure.
+    }
     return { client: "cursor", status: "error", reason: sanitizeExecError(err) };
   }
 }

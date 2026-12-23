@@ -1020,7 +1020,7 @@ export async function runCli(
     ({ positional, flags } = parseFlags(argv));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const wantsJson = argv.includes("--json");
+    const wantsJson = argv.some((a) => a === "--json" || a === "--json=true" || a === "--json=1");
     io.stderr.write(wantsJson ? `${JSON.stringify({ error: message })}\n` : `Error: ${message}\n`);
     return 1;
   }

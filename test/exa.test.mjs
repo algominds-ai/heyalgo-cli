@@ -64,6 +64,38 @@ describe("heyalgo exa integration", () => {
 
       if (req.url === "/search") {
         if (body.decisions) {
+          const baseAnswers = {
+            operating_status: {
+              type: "choice",
+              choice: "operating",
+              probabilities: { operating: 0.99, acquired: 0.01, shut_down: 0 },
+              confidence: 0.98,
+            },
+            is_b2b: { type: "noul", noul: 0.97 },
+            active_growth_signals: { type: "noul", noul: 0.88 },
+            technical_buyer_fit: {
+              type: "score",
+              score: 2.91,
+              legend: {
+                "0": "Not a software or technology company",
+                "1": "General software company with limited technical buyer focus",
+                "2": "Software company using AI or serving technical teams",
+                "3": "Core AI, data, or developer infrastructure company",
+              },
+              probabilities: { "0": 0, "1": 0, "2": 0.09, "3": 0.91 },
+              confidence: 0.95,
+            },
+            soc2: { type: "noul", noul: 0.94 },
+            q1: { type: "noul", noul: 0.12 },
+            missing_info: { type: "refusal" },
+          };
+          const answers = {};
+          for (const key of Object.keys(body.decisions.questions || {})) {
+            answers[key] = baseAnswers[key] ?? { type: "noul", noul: 0.5 };
+          }
+          if (body.decisions.questions?.operating_status && !("missing_info" in answers)) {
+            answers.missing_info = baseAnswers.missing_info;
+          }
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -78,32 +110,7 @@ describe("heyalgo exa integration", () => {
                   highlights: ["Stripe builds programmable financial infrastructure for businesses."],
                 },
               ],
-              decisions: {
-                answers: {
-                  operating_status: {
-                    type: "choice",
-                    choice: "operating",
-                    probabilities: { operating: 0.99, acquired: 0.01, shut_down: 0 },
-                    confidence: 0.98,
-                  },
-                  is_b2b: { type: "noul", noul: 0.97 },
-                  active_growth_signals: { type: "noul", noul: 0.88 },
-                  technical_buyer_fit: {
-                    type: "score",
-                    score: 2.91,
-                    legend: {
-                      "0": "Not a software or technology company",
-                      "1": "General software company with limited technical buyer focus",
-                      "2": "Software company using AI or serving technical teams",
-                      "3": "Core AI, data, or developer infrastructure company",
-                    },
-                    probabilities: { "0": 0, "1": 0, "2": 0.09, "3": 0.91 },
-                    confidence: 0.95,
-                  },
-                  soc2: { type: "noul", noul: 0.94 },
-                  missing_info: { type: "refusal" },
-                },
-              },
+              decisions: { answers },
             }),
           );
           return;
@@ -664,6 +671,51 @@ describe("heyalgo exa integration", () => {
     assert.notEqual(lateDiff.changed[0].beforeExcerpt, lateDiff.changed[0].afterExcerpt);
     assert.match(lateDiff.changed[0].afterExcerpt, /\$49\/mo/);
 
+    // Diff detects page text changes even when highlights are identical.
+    const textOnlyDiffIo = captureIo(env, {
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        assert.equal(body.contents?.text, true);
+        const pageText = body.contents?.snapshotAsOf ? "Starter plan is $29/mo." : "Starter plan is $49/mo.";
+        return new Response(
+          JSON.stringify({
+            requestId: "r_text_diff",
+            results: [
+              {
+                id: "https://example.com/pricing",
+                url: "https://example.com/pricing",
+                title: "Pricing",
+                highlights: ["Flexible plans for teams."],
+                text: pageText,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    assert.equal(await runCli(["exa", "diff", "pricing", "--as-of", "2026-12-01", "--json"], textOnlyDiffIo), 0);
+    const textDiff = JSON.parse(textOnlyDiffIo.readOut());
+    assert.equal(textDiff.summary.changedCount, 1);
+    assert.match(textDiff.changed[0].afterExcerpt, /\$49\/mo/);
+
+    // Decisions rejects empty or partial answer maps instead of succeeding silently.
+    const emptyAnswersIo = captureIo(env, {
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ requestId: "r_empty_ans", results: [], decisions: { answers: {} } }), { status: 200 }),
+    });
+    assert.equal(await runCli(["exa", "decide", "Stripe", "-q", "b2b:Is it B2B?"], emptyAnswersIo), 1);
+    assert.match(emptyAnswersIo.readErr(), /missing answer for requested question "b2b"/);
+
+    // Parse-time error honors --json=true and empty --type="" fails cleanly.
+    const jsonEqErrIo = captureIo(env);
+    assert.equal(await runCli(["exa", "search", "Exa", "--json=true", "--num"], jsonEqErrIo), 1);
+    assert.match(JSON.parse(jsonEqErrIo.readErr()).error, /Missing value for --num/);
+
+    const emptyTypeIo = captureIo(env);
+    assert.equal(await runCli(["exa", "search", "Exa", "--type="], emptyTypeIo), 1);
+    assert.match(emptyTypeIo.readErr(), /Invalid --type/);
+
     // Malformed eval case #2 after a valid case #1 fails preflight with ZERO outbound calls.
     const badCases = [
       { id: 123, mode: "search", query: "Exa" },
@@ -674,6 +726,8 @@ describe("heyalgo exa integration", () => {
       { id: "bad-snap-type", mode: "search", query: "Exa", snapshotDaysAgo: 10, type: "deep" },
       { id: "bad-op", mode: "decide", query: "Stripe", expectedDecisions: { is_b2b: { minProb: 0.7 } } },
       { id: "bad-rubric", mode: "decide", query: "Stripe", decisions: { questions: { q1: { type: "invalid", instructions: "x" } } } },
+      { id: "bad-choice-criteria", mode: "decide", query: "Stripe", decisions: { questions: { q1: { type: "choice", instructions: "Pick" } } } },
+      { id: "bad-score-criteria", mode: "decide", query: "Stripe", decisions: { questions: { q1: { type: "score", instructions: "Rate", criteria: ["only-one"] } } } },
       { id: "decide-snap", mode: "decide", query: "Stripe", snapshotAsOf: "2026-12-01" },
     ];
     for (const badCase of badCases) {
