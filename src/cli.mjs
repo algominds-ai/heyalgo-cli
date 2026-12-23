@@ -181,7 +181,7 @@ Usage:
   npx heyalgo exa diff <query> --as-of YYYY-MM-DD [options]
 
 Compares the top-N live results against the top-N stored results as of --as-of,
-grouping URLs into added, changed (title/highlight diff), removed, and unchanged.
+grouping URLs into added, changed (title and page-text/highlight diff), removed, and unchanged.
 
 Options:
   --as-of <YYYY-MM-DD>         Required UTC Snapshot date (today or earlier)

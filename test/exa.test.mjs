@@ -716,15 +716,69 @@ describe("heyalgo exa integration", () => {
     assert.equal(await runCli(["exa", "search", "Exa", "--type="], emptyTypeIo), 1);
     assert.match(emptyTypeIo.readErr(), /Invalid --type/);
 
+    // Decisions rejects wrong answer type, out-of-range probability, or unlisted choice option.
+    for (const badAnswer of [
+      { b2b: { type: "score", score: 1 } },
+      { b2b: { type: "noul", noul: 1.5 } },
+      { b2b: { type: "unknown" } },
+    ]) {
+      const badAnsIo = captureIo(env, {
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ requestId: "r_bad_ans", results: [], decisions: { answers: badAnswer } }), { status: 200 }),
+      });
+      assert.equal(await runCli(["exa", "decide", "Stripe", "-q", "b2b:Is it B2B?"], badAnsIo), 1);
+      assert.match(badAnsIo.readErr(), /Malformed Exa Decisions/);
+    }
+
+    // Malformed result entry (`results: [null]` or non-array highlights) fails only that eval case cleanly.
+    const badResSuite = join(tmp, "bad-result-entry.eval.json");
+    writeFileSync(
+      badResSuite,
+      JSON.stringify({
+        name: "Malformed Result Eval",
+        cases: [
+          { id: "bad-entry", mode: "search", query: "Exa" },
+          { id: "good-entry", mode: "search", query: "Exa" },
+        ],
+      }),
+    );
+    let evalCallNum = 0;
+    const badResEvalIo = captureIo(env, {
+      fetchImpl: async () => {
+        evalCallNum++;
+        if (evalCallNum === 1) {
+          return new Response(JSON.stringify({ requestId: "r1", results: [null] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            requestId: "r2",
+            costDollars: { total: 0.005 },
+            results: [{ id: "https://exa.ai/", url: "https://exa.ai/", title: "Exa", highlights: ["ok"] }],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    assert.equal(await runCli(["exa", "eval", badResSuite, "--json"], badResEvalIo), 1);
+    const badResReport = JSON.parse(badResEvalIo.readOut());
+    assert.equal(badResReport.passed, 1);
+    assert.equal(badResReport.failed, 1);
+    assert.equal(badResReport.totalCostDollars, null);
+
     // Malformed eval case #2 after a valid case #1 fails preflight with ZERO outbound calls.
     const badCases = [
       { id: 123, mode: "search", query: "Exa" },
+      { id: "misspelled-field", mode: "search", query: "Exa", expectedKeyword: ["search"] },
+      { id: "bad-mode-field", mode: "decide", query: "Stripe", category: "company" },
       { id: "bad-include", mode: "search", query: "Exa", includeDomains: "exa.ai" },
       { id: "bad-text-bool", mode: "search", query: "Exa", text: "false" },
       { id: "bad-domains", mode: "search", query: "Exa", expectedDomains: "exa.ai" },
       { id: "bad-num", mode: "search", query: "Exa", numResults: 0 },
       { id: "bad-snap-type", mode: "search", query: "Exa", snapshotDaysAgo: 10, type: "deep" },
       { id: "bad-op", mode: "decide", query: "Stripe", expectedDecisions: { is_b2b: { minProb: 0.7 } } },
+      { id: "bad-op-for-type", mode: "decide", query: "Stripe", expectedDecisions: { is_b2b: { minScore: 1 } } },
+      { id: "unknown-q-key", mode: "decide", query: "Stripe", expectedDecisions: { missing_q: { minNoul: 0.5 } } },
+      { id: "bad-choice-opt", mode: "decide", query: "Stripe", expectedDecisions: { operating_status: { choice: "ipo" } } },
       { id: "bad-rubric", mode: "decide", query: "Stripe", decisions: { questions: { q1: { type: "invalid", instructions: "x" } } } },
       { id: "bad-choice-criteria", mode: "decide", query: "Stripe", decisions: { questions: { q1: { type: "choice", instructions: "Pick" } } } },
       { id: "bad-score-criteria", mode: "decide", query: "Stripe", decisions: { questions: { q1: { type: "score", instructions: "Rate", criteria: ["only-one"] } } } },

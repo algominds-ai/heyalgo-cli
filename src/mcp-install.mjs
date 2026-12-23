@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -56,14 +56,21 @@ function configureCursorServer(serverName, entry, home = homedir()) {
     },
   };
 
-  const tmpFile = `${mcpFile}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  const targetFile = existsSync(mcpFile) ? realpathSync(mcpFile) : mcpFile;
+  const tmpFile = `${targetFile}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
-    mkdirSync(dirname(mcpFile), { recursive: true, mode: 0o700 });
+    mkdirSync(dirname(targetFile), { recursive: true, mode: 0o700 });
     writeFileSync(tmpFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     if (process.platform !== "win32") {
-      chmodSync(tmpFile, 0o600);
+      try {
+        chmodSync(tmpFile, 0o600);
+      } catch (err) {
+        if (!err || (err.code !== "EOPNOTSUPP" && err.code !== "ENOSYS")) {
+          throw err;
+        }
+      }
     }
-    renameSync(tmpFile, mcpFile);
+    renameSync(tmpFile, targetFile);
     return { client: "cursor", status: "configured", path: mcpFile };
   } catch (err) {
     try {

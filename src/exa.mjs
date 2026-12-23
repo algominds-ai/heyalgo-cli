@@ -8,6 +8,54 @@ const VALID_EVAL_MODES = new Set(["search", "decide", "contents"]);
 const VALID_DECISION_TYPES = new Set(["noul", "choice", "score"]);
 const VALID_DECISION_ASSERT_KEYS = new Set(["choice", "minNoul", "maxNoul", "minScore", "maxScore"]);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const EVAL_ALLOWED_KEYS = {
+  search: new Set([
+    "id", "mode", "query", "numResults", "type", "category",
+    "includeDomains", "excludeDomains", "snapshotAsOf", "snapshotDaysAgo",
+    "highlights", "text", "summary", "minResults", "expectedDomains", "expectedKeywords",
+  ]),
+  decide: new Set([
+    "id", "mode", "query", "domain", "numResults", "type",
+    "includeDomains", "excludeDomains", "decisions",
+    "minResults", "expectedDomains", "expectedKeywords", "expectedDecisions",
+  ]),
+  contents: new Set([
+    "id", "mode", "urls", "snapshotAsOf", "snapshotDaysAgo",
+    "highlights", "text", "summary", "minResults", "expectedDomains", "expectedKeywords",
+  ]),
+};
+
+function validateResultsArray(results, path) {
+  if (!Array.isArray(results)) {
+    throw new Error(`Malformed Exa API ${path} response: missing "results" array.`);
+  }
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    if (!isPlainObject(r)) {
+      throw new Error(`Malformed Exa API ${path} response: results[${i}] must be an object.`);
+    }
+    const idOrUrl = typeof r.url === "string" && r.url.trim()
+      ? r.url
+      : typeof r.id === "string" && r.id.trim()
+        ? r.id
+        : null;
+    if (!idOrUrl) {
+      throw new Error(`Malformed Exa API ${path} response: results[${i}] is missing "url" or "id".`);
+    }
+    if (r.highlights !== undefined && r.highlights !== null) {
+      if (!Array.isArray(r.highlights) || r.highlights.some((h) => typeof h !== "string")) {
+        throw new Error(`Malformed Exa API ${path} response: results[${i}].highlights must be a string array.`);
+      }
+    }
+    for (const field of ["title", "text", "summary"]) {
+      if (r[field] !== undefined && r[field] !== null && typeof r[field] !== "string") {
+        throw new Error(`Malformed Exa API ${path} response: results[${i}].${field} must be a string.`);
+      }
+    }
+  }
+  return results;
+}
+
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -321,15 +369,13 @@ export async function exaSearch(query, opts = {}, ctx = {}) {
     baseUrl,
     timeoutMs: ctx.timeoutMs ?? resolveTimeoutMs(ctx.env, defaultTimeout),
   });
-  if (!Array.isArray(data.results)) {
-    throw new Error('Malformed Exa API /search response: missing "results" array.');
-  }
+  const results = validateResultsArray(data.results, "/search");
   return {
     requestId,
     query: trimmed,
     type,
     snapshotAsOf: contents.snapshotAsOf ?? null,
-    results: data.results,
+    results,
     searchTime: data.searchTime ?? null,
     costDollars: data.costDollars ?? null,
     warnings: data.warnings ?? [],
@@ -380,13 +426,11 @@ export async function exaContents(urls, opts = {}, ctx = {}) {
   }
 
   const { data, requestId } = await exaRequest("/contents", payload, { ...ctx, baseUrl });
-  if (!Array.isArray(data.results)) {
-    throw new Error('Malformed Exa API /contents response: missing "results" array.');
-  }
+  const results = validateResultsArray(data.results, "/contents");
   return {
     requestId,
     snapshotAsOf: payload.snapshotAsOf ?? null,
-    results: data.results,
+    results,
     statuses: Array.isArray(data.statuses) ? data.statuses : [],
     searchTime: null,
     costDollars: data.costDollars ?? null,
@@ -567,9 +611,7 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
     ...ctx,
     timeoutMs: ctx.timeoutMs ?? resolveTimeoutMs(ctx.env, LONG_TIMEOUT_MS),
   });
-  if (!Array.isArray(data.results)) {
-    throw new Error('Malformed Exa API /search response: missing "results" array.');
-  }
+  const results = validateResultsArray(data.results, "/search");
   if (!isPlainObject(data.decisions?.answers)) {
     throw new Error('Malformed Exa Decisions response: missing "decisions.answers" object.');
   }
@@ -577,27 +619,34 @@ export async function exaDecide(query, opts = {}, ctx = {}) {
     if (!Object.hasOwn(data.decisions.answers, qKey)) {
       throw new Error(`Malformed Exa Decisions response: missing answer for requested question "${qKey}".`);
     }
+    const q = decisions.questions[qKey];
     const ans = data.decisions.answers[qKey];
     if (!isPlainObject(ans) || typeof ans.type !== "string") {
       throw new Error(`Malformed Exa Decisions answer for "${qKey}": expected object with "type".`);
     }
-    if (ans.type === "noul" && (typeof ans.noul !== "number" || !Number.isFinite(ans.noul))) {
-      throw new Error(`Malformed Exa Decisions noul answer for "${qKey}".`);
+    if (ans.type === "refusal") continue;
+    if (ans.type !== q.type) {
+      throw new Error(`Malformed Exa Decisions answer for "${qKey}": expected type "${q.type}", got "${ans.type}".`);
     }
-    if (ans.type === "choice" && (typeof ans.choice !== "string" || !ans.choice.trim())) {
-      throw new Error(`Malformed Exa Decisions choice answer for "${qKey}".`);
-    }
-    if (ans.type === "score" && (typeof ans.score !== "number" || !Number.isFinite(ans.score))) {
-      throw new Error(`Malformed Exa Decisions score answer for "${qKey}".`);
-    }
-    if (!["noul", "choice", "score", "refusal", "unknown"].includes(ans.type)) {
-      throw new Error(`Malformed Exa Decisions answer type "${ans.type}" for "${qKey}".`);
+    if (ans.type === "noul") {
+      if (typeof ans.noul !== "number" || !Number.isFinite(ans.noul) || ans.noul < 0 || ans.noul > 1) {
+        throw new Error(`Malformed Exa Decisions noul answer for "${qKey}": expected probability in [0, 1].`);
+      }
+    } else if (ans.type === "choice") {
+      if (typeof ans.choice !== "string" || !Object.hasOwn(q.criteria, ans.choice)) {
+        throw new Error(`Malformed Exa Decisions choice answer for "${qKey}": "${ans.choice}" is not in rubric criteria.`);
+      }
+    } else if (ans.type === "score") {
+      const maxLevel = q.criteria.length - 1;
+      if (typeof ans.score !== "number" || !Number.isFinite(ans.score) || ans.score < 0 || ans.score > maxLevel) {
+        throw new Error(`Malformed Exa Decisions score answer for "${qKey}": expected score in [0, ${maxLevel}].`);
+      }
     }
   }
   return {
     requestId,
     query: searchQuery,
-    results: data.results,
+    results,
     questions: Object.fromEntries(
       Object.entries(decisions.questions).map(([k, q]) => [k, q?.instructions || k]),
     ),
@@ -622,13 +671,26 @@ function normalizeText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-function extractComparisonContent(result) {
-  const raw = result?.text
-    ? result.text
-    : Array.isArray(result?.highlights) && result.highlights.length
-      ? result.highlights.join(" ... ")
-      : result?.summary || "";
-  return String(raw).replace(/\s+/g, " ").trim();
+function extractAlignedPairContent(snapItem, liveItem) {
+  const clean = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+  const snapText = clean(snapItem?.text);
+  const liveText = clean(liveItem?.text);
+  if (snapText && liveText) {
+    return { beforeFull: snapText, afterFull: liveText };
+  }
+  const snapHl = Array.isArray(snapItem?.highlights) && snapItem.highlights.length
+    ? clean(snapItem.highlights.join(" ... "))
+    : "";
+  const liveHl = Array.isArray(liveItem?.highlights) && liveItem.highlights.length
+    ? clean(liveItem.highlights.join(" ... "))
+    : "";
+  if (snapHl && liveHl) {
+    return { beforeFull: snapHl, afterFull: liveHl };
+  }
+  return {
+    beforeFull: snapText || snapHl || clean(snapItem?.summary),
+    afterFull: liveText || liveHl || clean(liveItem?.summary),
+  };
 }
 
 function formatDiffExcerpts(beforeFull, afterFull, maxLen = DIFF_EXCERPT_LEN) {
@@ -726,8 +788,7 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
         excerpt: extractExcerpt(liveItem, DIFF_EXCERPT_LEN),
       });
     } else {
-      const beforeFull = extractComparisonContent(snapItem);
-      const afterFull = extractComparisonContent(liveItem);
+      const { beforeFull, afterFull } = extractAlignedPairContent(snapItem, liveItem);
       const titleChanged = normalizeText(liveItem.title) !== normalizeText(snapItem.title);
       const excerptChanged = normalizeText(afterFull) !== normalizeText(beforeFull);
       if (titleChanged || excerptChanged) {
@@ -766,8 +827,8 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
   const liveCost = toFiniteCost(live.costDollars?.total);
   const snapCost = toFiniteCost(snapshot.costDollars?.total);
   const totalCostDollars =
-    liveCost !== null || snapCost !== null
-      ? Number(((liveCost ?? 0) + (snapCost ?? 0)).toFixed(6))
+    liveCost !== null && snapCost !== null
+      ? Number((liveCost + snapCost).toFixed(6))
       : null;
 
   return {
@@ -839,6 +900,12 @@ export function validateEvalSuite(suite, ctx = {}) {
     const mode = c.mode ?? "search";
     if (!VALID_EVAL_MODES.has(mode)) {
       throw new Error(`${label} has invalid mode "${mode}". Use: search, decide, or contents.`);
+    }
+    const allowedKeys = EVAL_ALLOWED_KEYS[mode];
+    for (const key of Object.keys(c)) {
+      if (!allowedKeys.has(key)) {
+        throw new Error(`${label} (mode: ${mode}) has unsupported field "${key}".`);
+      }
     }
     if (mode === "contents") {
       if (!Array.isArray(c.urls) || c.urls.length === 0) {
@@ -917,7 +984,14 @@ export function validateEvalSuite(suite, ctx = {}) {
       if (!isPlainObject(c.expectedDecisions) || Object.keys(c.expectedDecisions).length === 0) {
         throw new Error(`${label} expectedDecisions must be a non-empty object.`);
       }
+      const effectiveRubric = c.decisions ?? buildQualifyDecisions(c.query, c.domain);
       for (const [qKey, rule] of Object.entries(c.expectedDecisions)) {
+        if (!Object.hasOwn(effectiveRubric.questions, qKey)) {
+          throw new Error(
+            `${label} expectedDecisions["${qKey}"] does not match any question in the rubric (${Object.keys(effectiveRubric.questions).join(", ")}).`,
+          );
+        }
+        const qDef = effectiveRubric.questions[qKey];
         if (!isPlainObject(rule) || Object.keys(rule).length === 0) {
           throw new Error(`${label} expectedDecisions["${qKey}"] must be a non-empty rule object.`);
         }
@@ -927,9 +1001,22 @@ export function validateEvalSuite(suite, ctx = {}) {
               `${label} expectedDecisions["${qKey}"] has unsupported operator "${op}". Allowed: ${[...VALID_DECISION_ASSERT_KEYS].join(", ")}.`,
             );
           }
+          if (qDef.type === "noul" && op !== "minNoul" && op !== "maxNoul") {
+            throw new Error(`${label} expectedDecisions["${qKey}"] (noul) does not support "${op}".`);
+          }
+          if (qDef.type === "choice" && op !== "choice") {
+            throw new Error(`${label} expectedDecisions["${qKey}"] (choice) does not support "${op}".`);
+          }
+          if (qDef.type === "score" && op !== "minScore" && op !== "maxScore") {
+            throw new Error(`${label} expectedDecisions["${qKey}"] (score) does not support "${op}".`);
+          }
         }
-        if (rule.choice !== undefined && (typeof rule.choice !== "string" || !rule.choice.trim())) {
-          throw new Error(`${label} expectedDecisions["${qKey}"].choice must be a non-empty string.`);
+        if (rule.choice !== undefined) {
+          if (typeof rule.choice !== "string" || !Object.hasOwn(qDef.criteria, rule.choice)) {
+            throw new Error(
+              `${label} expectedDecisions["${qKey}"].choice "${rule.choice}" is not a valid option (${Object.keys(qDef.criteria).join(", ")}).`,
+            );
+          }
         }
         if (rule.minNoul !== undefined) {
           assertFiniteBound(rule.minNoul, `${label} expectedDecisions["${qKey}"].minNoul`, { min: 0, max: 1 });
@@ -940,11 +1027,12 @@ export function validateEvalSuite(suite, ctx = {}) {
         if (rule.minNoul !== undefined && rule.maxNoul !== undefined && rule.minNoul > rule.maxNoul) {
           throw new Error(`${label} expectedDecisions["${qKey}"] has minNoul > maxNoul.`);
         }
+        const maxScoreLevel = qDef.type === "score" ? qDef.criteria.length - 1 : Infinity;
         if (rule.minScore !== undefined) {
-          assertFiniteBound(rule.minScore, `${label} expectedDecisions["${qKey}"].minScore`, { min: 0 });
+          assertFiniteBound(rule.minScore, `${label} expectedDecisions["${qKey}"].minScore`, { min: 0, max: maxScoreLevel });
         }
         if (rule.maxScore !== undefined) {
-          assertFiniteBound(rule.maxScore, `${label} expectedDecisions["${qKey}"].maxScore`, { min: 0 });
+          assertFiniteBound(rule.maxScore, `${label} expectedDecisions["${qKey}"].maxScore`, { min: 0, max: maxScoreLevel });
         }
         if (rule.minScore !== undefined && rule.maxScore !== undefined && rule.minScore > rule.maxScore) {
           throw new Error(`${label} expectedDecisions["${qKey}"] has minScore > maxScore.`);
@@ -1046,7 +1134,7 @@ export async function runExaEval(suite, ctx = {}) {
       if (testCase.expectedDecisions && typeof testCase.expectedDecisions === "object") {
         const answers = response.answers ?? {};
         for (const [qKey, rule] of Object.entries(testCase.expectedDecisions)) {
-          const ans = answers[qKey];
+          const ans = Object.hasOwn(answers, qKey) ? answers[qKey] : undefined;
           if (!ans) {
             failures.push(`Missing decision answer for "${qKey}".`);
             continue;
@@ -1077,11 +1165,14 @@ export async function runExaEval(suite, ctx = {}) {
     }
 
     const latencyMs = Math.max(0, now() - started);
-    const results = response?.results ?? [];
-    const excerptChars = results.reduce(
-      (sum, r) => sum + ((r.highlights || []).join(" ").length || (r.text || "").length || (r.summary || "").length),
-      0,
-    );
+    const results = Array.isArray(response?.results) ? response.results : [];
+    const excerptChars = results.reduce((sum, r) => {
+      if (!isPlainObject(r)) return sum;
+      const hlLen = Array.isArray(r.highlights) ? r.highlights.join(" ").length : 0;
+      const textLen = typeof r.text === "string" ? r.text.length : 0;
+      const sumLen = typeof r.summary === "string" ? r.summary.length : 0;
+      return sum + (hlLen || textLen || sumLen);
+    }, 0);
     const costDollars = toFiniteCost(response?.costDollars?.total);
 
     caseResults.push({
@@ -1100,7 +1191,7 @@ export async function runExaEval(suite, ctx = {}) {
   const latencies = caseResults.map((c) => c.latencyMs).sort((a, b) => a - b);
   const passed = caseResults.filter((c) => c.passed).length;
   const failed = caseResults.length - passed;
-  const knownCosts = caseResults.filter((c) => c.costDollars !== null).map((c) => c.costDollars);
+  const allCostsKnown = caseResults.every((c) => c.costDollars !== null);
 
   return {
     suite: suite.name || "Exa Search & Signal Eval",
@@ -1111,8 +1202,8 @@ export async function runExaEval(suite, ctx = {}) {
     p50LatencyMs: percentile(latencies, 50),
     p95LatencyMs: percentile(latencies, 95),
     totalExcerptChars: caseResults.reduce((s, c) => s + c.excerptChars, 0),
-    totalCostDollars: knownCosts.length
-      ? Number(knownCosts.reduce((s, v) => s + v, 0).toFixed(6))
+    totalCostDollars: allCostsKnown
+      ? Number(caseResults.reduce((s, c) => s + c.costDollars, 0).toFixed(6))
       : null,
     cases: caseResults,
   };
