@@ -394,8 +394,10 @@ describe("heyalgo exa integration", () => {
     writeFileSync(join(cursorDir, "mcp.json"), JSON.stringify({ mcpServers: { keep: { url: "https://keep.test" } } }));
 
     const calls = [];
-    const fakeExec = (bin, args) => {
+    const seenOpts = [];
+    const fakeExec = (bin, args, opts) => {
       calls.push([bin, ...args]);
+      seenOpts.push(opts);
     };
 
     const url = buildExaMcpUrl(["web_search_exa", "web_search_advanced_exa"]);
@@ -408,21 +410,37 @@ describe("heyalgo exa integration", () => {
     assert.equal(written.mcpServers.exa.url, url);
     assert.equal(written.mcpServers.exa.headers["x-api-key"], "exa_key_123");
 
+    // Reinstalling without --with-key preserves an existing keyed Cursor entry instead of overwriting it.
+    const curReinstall = configureCursorExaMcp(url, null, fakeHome);
+    assert.equal(curReinstall.status, "skipped");
+    assert.match(curReinstall.note, /already configured/);
+    const afterReinstall = JSON.parse(readFileSync(join(cursorDir, "mcp.json"), "utf8"));
+    assert.equal(afterReinstall.mcpServers.exa.headers["x-api-key"], "exa_key_123");
+
     configureClaudeCodeExaMcp(url, null, fakeExec);
     configureCodexExaMcp(url, fakeExec);
-    // Non-destructive Exa install: never deletes an existing entry before add succeeds.
+    // Non-destructive Exa install captures stderr/stdout and never deletes an existing entry before add succeeds.
     assert.deepEqual(calls[0], ["claude", "mcp", "add", "--transport", "http", "--scope", "user", "exa", url]);
     assert.deepEqual(calls[1], ["codex", "mcp", "add", "exa", "--url", url]);
+    assert.deepEqual(seenOpts[0].stdio, ["ignore", "pipe", "pipe"]);
+    assert.deepEqual(seenOpts[1].stdio, ["ignore", "pipe", "pipe"]);
 
-    // Existing entry reported as "already exists" is preserved (skipped, exit 0) rather than destroyed.
+    // Existing entry reported on stderr (with generic execFileSync message) is skipped cleanly in JSON & text modes.
     const existsExec = () => {
-      throw new Error("MCP server exa already exists");
+      const err = new Error("Command failed: claude mcp add");
+      err.stderr = "Error: MCP server exa already exists";
+      throw err;
     };
-    const existsIo = captureIo({}, { home: join(tmp, "missing-home"), exec: existsExec });
+    const existsIo = captureIo({}, { home: fakeHome, exec: existsExec });
     assert.equal(await runCli(["exa", "mcp-install", "--json"], existsIo), 0);
     const existsRes = JSON.parse(existsIo.readOut());
-    assert.equal(existsRes.clients[0].status, "skipped");
+    assert.equal(existsRes.clients.every((c) => c.status === "skipped"), true);
     assert.match(existsRes.clients[0].note, /already configured/);
+
+    const existsTextIo = captureIo({}, { home: fakeHome, exec: existsExec });
+    assert.equal(await runCli(["exa", "mcp-install"], existsTextIo), 0);
+    assert.match(existsTextIo.readOut(), /already configured/);
+    assert.doesNotMatch(existsTextIo.readOut(), /not detected/);
 
     const cliIo = captureIo({}, { home: fakeHome, exec: fakeExec });
     assert.equal(await runCli(["exa", "mcp-install", "--json"], cliIo), 0);
@@ -843,17 +861,22 @@ describe("heyalgo exa integration", () => {
     assert.match(conflictIo.readErr(), /Duplicate question key "is_b2b"/);
     assert.equal(conflictCalls, 0);
 
-    // Upstream error echoing EXA_API_KEY is redacted before printing.
-    const redactIo = captureIo(
-      { EXA_API_KEY: "exa_super_secret_token", EXA_BASE_URL: baseUrl },
-      {
-        fetchImpl: async () =>
-          new Response(JSON.stringify({ error: "Rejected key exa_super_secret_token" }), { status: 401 }),
-      },
-    );
-    assert.equal(await runCli(["exa", "search", "Exa"], redactIo), 1);
-    assert.equal(redactIo.readErr().includes("exa_super_secret_token"), false);
-    assert.match(redactIo.readErr(), /\[REDACTED\]/);
+    // Upstream error echoing EXA_API_KEY in message, tag, or across the 240-char truncation boundary is redacted.
+    const secret = "exa_super_secret_token_9876543210";
+    for (const [status, bodyText] of [
+      [401, JSON.stringify({ error: `Rejected key ${secret}` })],
+      [400, JSON.stringify({ tag: secret, error: "Bad request" })],
+      [500, `${"x".repeat(230)}${secret}tail`],
+    ]) {
+      const redactIo = captureIo(
+        { EXA_API_KEY: secret, EXA_BASE_URL: baseUrl },
+        { fetchImpl: async () => new Response(bodyText, { status }) },
+      );
+      assert.equal(await runCli(["exa", "search", "Exa"], redactIo), 1);
+      assert.equal(redactIo.readErr().includes(secret), false);
+      assert.equal(redactIo.readErr().includes("exa_super_secret"), false);
+      assert.match(redactIo.readErr(), /\[REDACTED\]/);
+    }
 
     // Short flag boundary: `-q -h` fails with missing value and zero outbound requests.
     let shortBoundaryCalls = 0;

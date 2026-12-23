@@ -247,27 +247,28 @@ function redactSecret(text, secret) {
 }
 
 function formatExaError(path, status, body, rawText, secret = null) {
-  const tag = body?.tag || body?.error?.tag || "";
+  const safeRawText = redactSecret(rawText || "", secret);
+  const tag = redactSecret(body?.tag || body?.error?.tag || "", secret);
   const rawMessage =
     (typeof body?.error === "string" ? body.error : body?.error?.message) ||
     body?.message ||
-    rawText.slice(0, 240) ||
+    safeRawText.slice(0, 240) ||
     `HTTP ${status}`;
   const message = redactSecret(rawMessage, secret);
 
+  let formatted;
   if (status === 401) {
-    return `Exa API authentication failed (401): ${message}. Verify EXA_API_KEY at https://dashboard.exa.ai/api-keys.`;
+    formatted = `Exa API authentication failed (401): ${message}. Verify EXA_API_KEY at https://dashboard.exa.ai/api-keys.`;
+  } else if (status === 402) {
+    formatted = `Exa API credits exhausted or spending cap reached (402): ${message}. Check https://dashboard.exa.ai/billing.`;
+  } else if (status === 403 && (tag === "SNAPSHOT_NOT_ON_PLAN" || /snapshot/i.test(message))) {
+    formatted = `Exa Snapshot requires a Developer (pay-as-you-go), Growth, or Enterprise plan (403 ${tag || "SNAPSHOT_NOT_ON_PLAN"}).`;
+  } else if (status === 429) {
+    formatted = `Exa API rate limit reached (429): ${message}. Retry shortly.`;
+  } else {
+    formatted = `Exa API ${path} failed (${status}${tag ? ` ${tag}` : ""}): ${message}`;
   }
-  if (status === 402) {
-    return `Exa API credits exhausted or spending cap reached (402): ${message}. Check https://dashboard.exa.ai/billing.`;
-  }
-  if (status === 403 && (tag === "SNAPSHOT_NOT_ON_PLAN" || /snapshot/i.test(message))) {
-    return `Exa Snapshot requires a Developer (pay-as-you-go), Growth, or Enterprise plan (403 ${tag || "SNAPSHOT_NOT_ON_PLAN"}).`;
-  }
-  if (status === 429) {
-    return `Exa API rate limit reached (429): ${message}. Retry shortly.`;
-  }
-  return `Exa API ${path} failed (${status}${tag ? ` ${tag}` : ""}): ${message}`;
+  return redactSecret(formatted, secret);
 }
 
 export async function exaRequest(path, payload, ctx = {}) {
@@ -702,7 +703,7 @@ function extractAlignedPairContent(snapItem, liveItem) {
   const snapText = clean(snapItem?.text);
   const liveText = clean(liveItem?.text);
   if (snapText && liveText) {
-    return { beforeFull: snapText, afterFull: liveText };
+    return { comparable: true, beforeFull: snapText, afterFull: liveText };
   }
   const snapHl = Array.isArray(snapItem?.highlights) && snapItem.highlights.length
     ? clean(snapItem.highlights.join(" ... "))
@@ -711,11 +712,17 @@ function extractAlignedPairContent(snapItem, liveItem) {
     ? clean(liveItem.highlights.join(" ... "))
     : "";
   if (snapHl && liveHl) {
-    return { beforeFull: snapHl, afterFull: liveHl };
+    return { comparable: true, beforeFull: snapHl, afterFull: liveHl };
+  }
+  const snapSummary = clean(snapItem?.summary);
+  const liveSummary = clean(liveItem?.summary);
+  if (snapSummary && liveSummary) {
+    return { comparable: true, beforeFull: snapSummary, afterFull: liveSummary };
   }
   return {
-    beforeFull: snapText || snapHl || clean(snapItem?.summary),
-    afterFull: liveText || liveHl || clean(liveItem?.summary),
+    comparable: false,
+    beforeFull: snapText || snapHl || snapSummary,
+    afterFull: liveText || liveHl || liveSummary,
   };
 }
 
@@ -814,9 +821,9 @@ export async function exaDiff(target, opts = {}, ctx = {}) {
         excerpt: extractExcerpt(liveItem, DIFF_EXCERPT_LEN),
       });
     } else {
-      const { beforeFull, afterFull } = extractAlignedPairContent(snapItem, liveItem);
+      const { comparable, beforeFull, afterFull } = extractAlignedPairContent(snapItem, liveItem);
       const titleChanged = normalizeText(liveItem.title) !== normalizeText(snapItem.title);
-      const excerptChanged = normalizeText(afterFull) !== normalizeText(beforeFull);
+      const excerptChanged = comparable && normalizeText(afterFull) !== normalizeText(beforeFull);
       if (titleChanged || excerptChanged) {
         const { beforeExcerpt, afterExcerpt } = formatDiffExcerpts(beforeFull, afterFull, DIFF_EXCERPT_LEN);
         changed.push({

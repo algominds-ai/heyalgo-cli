@@ -1010,7 +1010,8 @@ async function cmdExa(positional, flags, io) {
       } else if (item.status === "error") {
         io.stdout.write(`  ! ${item.client}: ${item.reason}\n`);
       } else {
-        io.stdout.write(`  - Skipped ${item.client} (not detected)\n`);
+        const reason = item.note || "not detected";
+        io.stdout.write(`  - Skipped ${item.client} (${reason})\n`);
       }
     }
     return hasError ? 1 : 0;

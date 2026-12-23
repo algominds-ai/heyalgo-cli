@@ -20,14 +20,20 @@ function isMissingBinaryError(err) {
 }
 
 function sanitizeExecError(err, secret = null) {
-  let msg = err instanceof Error ? err.message : String(err || "Command failed");
+  const parts = [];
+  const stderr = err?.stderr?.toString?.() || "";
+  const stdout = err?.stdout?.toString?.() || "";
+  if (stderr.trim()) parts.push(stderr.trim());
+  else if (stdout.trim()) parts.push(stdout.trim());
+  else parts.push(err instanceof Error ? err.message : String(err || "Command failed"));
+  let msg = parts.join(" ");
   if (secret) {
     msg = msg.split(secret).join("[REDACTED]");
   }
   return msg.replace(/\s+/g, " ").trim().slice(0, 200);
 }
 
-function configureCursorServer(serverName, entry, home = homedir()) {
+function configureCursorServer(serverName, entry, home = homedir(), { preserveExisting = false } = {}) {
   const cursorDir = join(home, ".cursor");
   if (!existsSync(cursorDir)) return { client: "cursor", status: "skipped" };
 
@@ -46,6 +52,15 @@ function configureCursorServer(serverName, entry, home = homedir()) {
     } catch {
       return { client: "cursor", status: "error", reason: "Existing ~/.cursor/mcp.json is invalid JSON" };
     }
+  }
+
+  if (preserveExisting && config.mcpServers && Object.hasOwn(config.mcpServers, serverName)) {
+    return {
+      client: "cursor",
+      status: "skipped",
+      path: mcpFile,
+      note: `MCP server "${serverName}" is already configured in ${mcpFile}; edit or remove it manually to replace.`,
+    };
   }
 
   const next = {
@@ -83,7 +98,11 @@ function configureCursorServer(serverName, entry, home = homedir()) {
 }
 
 function isAlreadyExistsError(err) {
-  const text = `${err?.message || ""} ${err?.stderr?.toString?.() || ""}`;
+  const text = [
+    err?.stderr?.toString?.() || "",
+    err?.stdout?.toString?.() || "",
+    err?.message || "",
+  ].join(" ");
   return /already exists|duplicate/i.test(text);
 }
 
@@ -115,8 +134,12 @@ function configureClaudeCodeServer(
   const addArgs = ["mcp", "add", "--transport", "http", "--scope", "user", serverName, endpoint];
   if (header) addArgs.push("--header", header);
 
+  const execOpts = strictErrors
+    ? { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", timeout: 10_000 }
+    : { stdio: "ignore", timeout: 10_000 };
+
   try {
-    exec("claude", addArgs, { stdio: "ignore", timeout: 10_000 });
+    exec("claude", addArgs, execOpts);
     return { client: "claude-code", status: "configured" };
   } catch (err) {
     if (!strictErrors || isMissingBinaryError(err)) {
@@ -147,8 +170,12 @@ function configureCodexServer(
     }
   }
 
+  const execOpts = strictErrors
+    ? { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", timeout: 10_000 }
+    : { stdio: "ignore", timeout: 10_000 };
+
   try {
-    exec("codex", ["mcp", "add", serverName, "--url", endpoint], { stdio: "ignore", timeout: 10_000 });
+    exec("codex", ["mcp", "add", serverName, "--url", endpoint], execOpts);
     return note ? { client: "codex", status: "configured", note } : { client: "codex", status: "configured" };
   } catch (err) {
     if (!strictErrors || isMissingBinaryError(err)) {
@@ -227,7 +254,7 @@ export function buildExaMcpUrl(tools = DEFAULT_EXA_MCP_TOOLS) {
  */
 export function configureCursorExaMcp(endpoint, apiKey = null, home = homedir()) {
   const entry = apiKey ? { url: endpoint, headers: { "x-api-key": apiKey } } : { url: endpoint };
-  return configureCursorServer("exa", entry, home);
+  return configureCursorServer("exa", entry, home, { preserveExisting: true });
 }
 
 /**
