@@ -6,7 +6,7 @@ import { describe, test } from "node:test";
 import { runCli } from "../src/cli.mjs";
 import { codexDoctor, codexInit } from "../src/codex.mjs";
 import { analyzeSignals, callChatCompletionsJson, resolveAiApiMode } from "../src/openai.mjs";
-import { renderEvalHtml, renderEvalMarkdown, writeReportFile } from "../src/report.mjs";
+import { renderEvalHtml, renderEvalJUnit, renderEvalMarkdown, writeReportFile } from "../src/report.mjs";
 import { captureSentryException, scrubValue } from "../src/sentry.mjs";
 import { createSignalServer } from "../src/server.mjs";
 
@@ -343,6 +343,24 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
     }
   });
 
+  test("JUnit reports preserve counts, latency, failure text and judge scores with XML escaping", () => {
+    const xml = renderEvalJUnit({
+      suite: "Suite <&> \"' 🎉",
+      cases: [
+        { id: 'case "<&>\x00', passed: false, latencyMs: 125, failures: ["Failure <&> \"'\nnext\u0001"], judge: { overall: 87 } },
+        { id: "passing", passed: true, latencyMs: 375 },
+      ],
+    }, { generatedAt: "2026-12-24T00:00:00Z" });
+    assert.match(xml, /tests="2" failures="1" errors="0" time="0.500"/);
+    assert.match(xml, /name="Suite &lt;&amp;&gt; &quot;&#39; 🎉"/);
+    assert.match(xml, /name="case &quot;&lt;&amp;&gt;�" time="0.125"/);
+    assert.ok(xml.includes('<failure message="Failure &lt;&amp;&gt; &quot;&#39;&#10;next�">Failure &lt;&amp;&gt; &quot;&#39;&#10;next�</failure>'));
+    assert.ok(xml.includes("<system-out>LLM Judge score: 87/100</system-out>"));
+    assert.match(xml, /name="passing" time="0.375"/);
+    assert.equal((xml.match(/<failure /g) || []).length, 1);
+    assert.ok(!xml.includes("\x00") && !xml.includes("\u0001"));
+  });
+
   test("eval scorecards escape XSS/Markdown, and CLI writes --markdown and --html even when eval fails", async () => {
     const sampleReport = {
       suite: 'Eval <script>alert(1)</script> | Pipe ![img](https://evil.invalid/x) `code`',
@@ -385,21 +403,26 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
     try {
       const mdPath = join(tmp, "out", "scorecard.md");
       const htmlPath = join(tmp, "out", "scorecard.html");
+      const junitPath = join(tmp, "out", "scorecard.xml");
       const io = captureIo(
         { EXA_API_KEY: "exa_k" },
         async () => jsonResponse({ results: [] }),
       );
       // Fails deterministic minResults assertion, yet MUST still write both scorecards before exiting 1
-      const exitCode = await runCli(["exa", "eval", "--markdown", mdPath, "--html", htmlPath, "--json"], io);
+      const exitCode = await runCli(["exa", "eval", "--markdown", mdPath, "--html", htmlPath, "--junit", junitPath, "--json"], io);
       assert.equal(exitCode, 1);
       assert.ok(existsSync(mdPath));
       assert.ok(existsSync(htmlPath));
+      assert.ok(existsSync(junitPath));
+      assert.match(readFileSync(junitPath, "utf8"), /<failure message=/);
+      assert.equal(JSON.parse(io.readOut()).reports.junit, junitPath);
       assert.match(readFileSync(mdPath, "utf8"), /Case Breakdown/);
       assert.match(readFileSync(htmlPath, "utf8"), /<!doctype html>/);
 
       // Action-style --flag=value and bare -- positional suite path work end-to-end
       const customSuite = join(tmp, "suite.json");
       const actionMd = join(tmp, "action-scorecard.md");
+      const actionJUnit = join(tmp, "action-scorecard.xml");
       writeFileSync(
         customSuite,
         JSON.stringify({ name: "Action Suite", cases: [{ id: "a1", mode: "search", query: "exa", minResults: 1 }] }),
@@ -408,9 +431,10 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
         { EXA_API_KEY: "exa_k" },
         async () => jsonResponse({ results: [{ title: "Exa", url: "https://exa.ai/", highlights: ["ok"] }] }),
       );
-      const actionCode = await runCli(["exa", "eval", `--markdown=${actionMd}`, "--", customSuite], ioAction);
+      const actionCode = await runCli(["exa", "eval", `--markdown=${actionMd}`, `--junit=${actionJUnit}`, "--", customSuite], ioAction);
       assert.equal(actionCode, 0, ioAction.readErr());
       assert.ok(existsSync(actionMd));
+      assert.match(readFileSync(actionJUnit, "utf8"), /failures="0"/);
 
       // writeReportFile refuses existing symlink, dangling symlink, and symlinked parent directory
       const outside = join(tmp, "outside-target.txt");

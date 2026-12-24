@@ -38,6 +38,10 @@ inputs:
     description: "Optional path to write a standalone HTML scorecard"
     required: false
     default: ""
+  junit:
+    description: "Optional path to write a JUnit XML report"
+    required: false
+    default: ""
 
 outputs:
   exit-code:
@@ -49,6 +53,9 @@ outputs:
   html-path:
     description: "Generated HTML report path"
     value: ${{ inputs.html }}
+  junit-path:
+    description: "Generated JUnit XML report path"
+    value: ${{ inputs.junit }}
 
 runs:
   using: "composite"
@@ -71,6 +78,7 @@ runs:
         INPUT_PERSIST: ${{ inputs.persist }}
         INPUT_MARKDOWN: ${{ inputs.markdown }}
         INPUT_HTML: ${{ inputs.html }}
+        INPUT_JUNIT: ${{ inputs.junit }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -93,6 +101,7 @@ runs:
         if [ -n "$INPUT_PERSIST" ]; then args+=("--persist=$INPUT_PERSIST"); fi
         if [ -n "$tmp_md" ]; then args+=("--markdown=$tmp_md"); fi
         if [ -n "$INPUT_HTML" ]; then args+=("--html=$INPUT_HTML"); fi
+        if [ -n "$INPUT_JUNIT" ]; then args+=("--junit=$INPUT_JUNIT"); fi
         if [ -n "$INPUT_SUITE" ]; then args+=(-- "$INPUT_SUITE"); fi
         code=0
         node "$ACTION_PATH/bin/heyalgo.mjs" "${args[@]}" || code=$?
