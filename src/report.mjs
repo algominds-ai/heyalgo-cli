@@ -1,5 +1,7 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 function escapeMdCell(value) {
   return String(value ?? "")
@@ -146,12 +148,61 @@ export function renderEvalHtml(report, { generatedAt = new Date().toISOString() 
 </html>`;
 }
 
+function assertNoSymlinkPath(absPath) {
+  const checkLstat = (target) => {
+    let st;
+    try {
+      st = lstatSync(target);
+    } catch (err) {
+      if (err && typeof err === "object" && err.code === "ENOENT") return;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write report through symlink: ${absPath}`);
+    }
+  };
+
+  // Walk segments inside cwd or tmpdir to catch symlinked parent directories without tripping macOS /var -> /private/var.
+  const anchors = [resolve(process.cwd()), resolve(tmpdir())];
+  let walked = false;
+  for (const anchor of anchors) {
+    const rel = relative(anchor, absPath);
+    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+      let cur = anchor;
+      for (const seg of rel.split(/[\\/]+/).filter(Boolean)) {
+        cur = join(cur, seg);
+        checkLstat(cur);
+      }
+      walked = true;
+      break;
+    }
+  }
+  if (!walked) {
+    checkLstat(dirname(absPath));
+    checkLstat(absPath);
+  }
+}
+
 export function writeReportFile(rawPath, content) {
   if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
     throw new Error("Report output path must be a non-empty valid file path.");
   }
   const abs = resolve(rawPath.trim());
-  mkdirSync(dirname(abs), { recursive: true });
-  writeFileSync(abs, content, "utf8");
+  assertNoSymlinkPath(abs);
+  const parent = dirname(abs);
+  mkdirSync(parent, { recursive: true });
+  assertNoSymlinkPath(abs);
+  const tmpFile = join(parent, `.heyalgo-report-${process.pid}-${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmpFile, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
+    renameSync(tmpFile, abs);
+  } catch (err) {
+    try {
+      unlinkSync(tmpFile);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
   return abs;
 }

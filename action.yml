@@ -73,19 +73,35 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set +e
+        tmp_md=""
+        if [ -n "$INPUT_MARKDOWN" ]; then
+          tmp_base="${RUNNER_TEMP:-/tmp}"
+          tmp_md=$(mktemp "$tmp_base/heyalgo-scorecard-XXXXXX.md")
+          rm -f "$tmp_md"
+        fi
         args=(exa eval)
         if [ -n "$INPUT_JUDGE" ]; then args+=("--judge=$INPUT_JUDGE"); fi
         if [ -n "$INPUT_MODEL" ]; then args+=("--model=$INPUT_MODEL"); fi
         if [ -n "$INPUT_GATEWAY" ]; then args+=("--gateway=$INPUT_GATEWAY"); fi
         if [ -n "$INPUT_API" ]; then args+=("--api=$INPUT_API"); fi
         if [ -n "$INPUT_PERSIST" ]; then args+=("--persist=$INPUT_PERSIST"); fi
-        if [ -n "$INPUT_MARKDOWN" ]; then args+=("--markdown=$INPUT_MARKDOWN"); fi
+        if [ -n "$tmp_md" ]; then args+=("--markdown=$tmp_md"); fi
         if [ -n "$INPUT_HTML" ]; then args+=("--html=$INPUT_HTML"); fi
         if [ -n "$INPUT_SUITE" ]; then args+=(-- "$INPUT_SUITE"); fi
         node "$ACTION_PATH/bin/heyalgo.mjs" "${args[@]}"
         code=$?
-        echo "exit_code=$code" >> "$GITHUB_OUTPUT"
-        if [ -n "$INPUT_MARKDOWN" ] && [ -f "$INPUT_MARKDOWN" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          cat "$INPUT_MARKDOWN" >> "$GITHUB_STEP_SUMMARY"
+        if [ -n "$tmp_md" ] && [ -f "$tmp_md" ] && [ ! -L "$tmp_md" ]; then
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$tmp_md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          TMP_MD="$tmp_md" DEST_MD="$INPUT_MARKDOWN" ACTION_PATH="$ACTION_PATH" node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { pathToFileURL } from "node:url";
+            import { join } from "node:path";
+            const { writeReportFile } = await import(pathToFileURL(join(process.env.ACTION_PATH, "src/report.mjs")).href);
+            writeReportFile(process.env.DEST_MD, readFileSync(process.env.TMP_MD, "utf8"));
+          ' || code=1
         fi
+        if [ -n "$tmp_md" ]; then rm -f "$tmp_md"; fi
+        echo "exit_code=$code" >> "$GITHUB_OUTPUT"
         exit "$code"

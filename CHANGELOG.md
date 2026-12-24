@@ -7,7 +7,7 @@ All notable changes to `heyalgo-cli` are documented here.
 ### Added
 - **Native OpenAI Responses API (`/v1/responses`) with Strict JSON Schema Structured Outputs (`src/openai.mjs`)**:
   - `heyalgo signal analyze` and `heyalgo exa eval --judge openai` now default to `POST /v1/responses` with `text.format.type = "json_schema"`, `strict: true`, `store: false`, and explicit model-refusal handling.
-  - Added `--api <responses|chat>` flag (and `api` option on `POST /api/analyze`), preserving `/chat/completions` for `--gateway neon` and legacy OpenAI-compatible gateways.
+  - Added `--api <responses|chat>` flag (and `api` option on `POST /api/analyze`), preserving `/chat/completions` by default for `--gateway neon` and custom `OPENAI_BASE_URL` OpenAI-compatible gateways.
 - **OpenAI Codex CLI Integration (`src/codex.mjs`)**:
   - `heyalgo codex doctor` inspects Codex CLI availability, `~/.codex/config.toml` MCP wiring, local `AGENTS.md`, and stack env flags without printing secrets.
   - `heyalgo codex init [--with-workflow] [--force]` non-destructively scaffolds `AGENTS.md`, `.codex/eval-suite.json`, and an optional step-scoped GitHub Actions workflow.

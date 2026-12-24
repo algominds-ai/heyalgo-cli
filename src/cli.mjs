@@ -1142,7 +1142,7 @@ const isValidSearchCacheEntry = (v) =>
     const resolvedGateway = flags.gateway || (judgeMode === "neon" ? "neon" : "openai");
     let resolvedApi = null;
     if (judgeMode) {
-      resolvedApi = resolveAiApiMode(flags.api, resolvedGateway);
+      resolvedApi = resolveAiApiMode(flags.api, resolvedGateway, io.env);
       resolveAiProviderConfig(resolvedGateway, io.env);
     }
     const markdownPath = flags.markdown !== undefined ? String(flags.markdown).trim() : null;
@@ -1341,7 +1341,7 @@ async function cmdSignal(positional, flags, io) {
   }
   const gateway = flags.gateway || "openai";
   // Validate API mode, provider, cache, and Neon persistence up front before spending Exa credits.
-  const resolvedApi = resolveAiApiMode(flags.api, gateway);
+  const resolvedApi = resolveAiApiMode(flags.api, gateway, io.env);
   resolveAiProviderConfig(gateway, io.env);
   if (flags.cache === true) {
     requireUpstashRedisConfig(io.env);
@@ -1891,8 +1891,12 @@ export async function runCli(
     return 1;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const isRuntimeJsError = error instanceof SyntaxError || error instanceof TypeError || error instanceof RangeError;
+    const isEnvConfigError = /^Invalid (?:OPENAI_BASE_URL|NEON_DATABASE_URL|NEON_AI_GATEWAY_URL|UPSTASH_|HEYALGO_SENTRY_DSN)\b/i.test(message);
     const isUserInputError =
-      /^(?:Usage:|Invalid|Missing|Unknown|Unsupported|Unexpected|Flags?\b|Eval suite|Not signed in|Second argument|Refusing to write|Report output path)/i.test(
+      !isRuntimeJsError &&
+      !isEnvConfigError &&
+      /^(?:Usage:|Invalid --|Invalid boolean|Invalid date|Missing required|Missing value|Unknown (?:command|exa|signal|codex|cache|db|or unsupported)|Unsupported --|Unexpected argument|Flags?\b|Eval suite|Not signed in|Second argument|Refusing to write|Report output path)/i.test(
         message,
       );
     if (!isUserInputError) {

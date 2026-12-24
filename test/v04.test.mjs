@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { runCli } from "../src/cli.mjs";
 import { codexDoctor, codexInit } from "../src/codex.mjs";
-import { analyzeSignals, resolveAiApiMode } from "../src/openai.mjs";
-import { renderEvalHtml, renderEvalMarkdown } from "../src/report.mjs";
+import { analyzeSignals, callChatCompletionsJson, resolveAiApiMode } from "../src/openai.mjs";
+import { renderEvalHtml, renderEvalMarkdown, writeReportFile } from "../src/report.mjs";
 import { captureSentryException, scrubValue } from "../src/sentry.mjs";
 import { createSignalServer } from "../src/server.mjs";
 
@@ -32,12 +32,40 @@ function jsonResponse(body, status = 200) {
 }
 
 describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening", () => {
-  test("resolveAiApiMode defaults to responses for openai, chat for neon, and rejects invalid modes", () => {
-    assert.equal(resolveAiApiMode(undefined, "openai"), "responses");
-    assert.equal(resolveAiApiMode(undefined, "neon"), "chat");
-    assert.equal(resolveAiApiMode("chat", "openai"), "chat");
-    assert.equal(resolveAiApiMode("responses", "neon"), "responses");
-    assert.throws(() => resolveAiApiMode("legacy", "openai"), /Invalid --api/);
+  test("resolveAiApiMode defaults to responses for openai, chat for neon or custom OPENAI_BASE_URL, and rejects invalid modes", () => {
+    assert.equal(resolveAiApiMode(undefined, "openai", {}), "responses");
+    assert.equal(resolveAiApiMode(undefined, "openai", { OPENAI_BASE_URL: "https://proxy.example.com/v1" }), "chat");
+    assert.equal(resolveAiApiMode("responses", "openai", { OPENAI_BASE_URL: "https://proxy.example.com/v1" }), "responses");
+    assert.equal(resolveAiApiMode(undefined, "neon", {}), "chat");
+    assert.equal(resolveAiApiMode("chat", "openai", {}), "chat");
+    assert.equal(resolveAiApiMode("responses", "neon", {}), "responses");
+    assert.throws(() => resolveAiApiMode("legacy", "openai", {}), /Invalid --api/);
+  });
+
+  test("callChatCompletionsJson preserves full multi-turn messages array verbatim", async () => {
+    const turns = [
+      { role: "system", content: "You are helpful." },
+      { role: "user", content: "Turn 1" },
+      { role: "assistant", content: "Reply 1" },
+      { role: "user", content: "Turn 2" },
+    ];
+    let sentMessages = null;
+    const res = await callChatCompletionsJson(
+      { messages: turns, model: "gpt-4.1-mini" },
+      {
+        env: { OPENAI_API_KEY: "fixture-openai-key" },
+        fetchImpl: async (url, init) => {
+          assert.equal(url, "https://api.openai.com/v1/chat/completions");
+          sentMessages = JSON.parse(init.body).messages;
+          return jsonResponse({
+            model: "gpt-4.1-mini",
+            choices: [{ message: { content: JSON.stringify({ ok: true }) } }],
+          });
+        },
+      },
+    );
+    assert.deepEqual(sentMessages, turns);
+    assert.deepEqual(res.data, { ok: true });
   });
 
   test("analyzeSignals parses nested output[].content[] Responses API payload, handles refusals, and checks grounding past index 10", async () => {
@@ -90,45 +118,77 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
     assert.equal(nestedRes.signals.length, 1);
     assert.equal(nestedRes.confidence, 0.94);
 
-    // Incomplete Responses API output throws clear truncation error
+    // Incomplete, failed, and refused Responses API outputs redact echoed credentials before throwing
+    const syntheticEchoKey = ["fixture", "echo", "cred", "99887766"].join("-");
     await assert.rejects(
       () =>
         analyzeSignals(
           { query: "truncated", evidence: [{ title: "Doc", url: "https://acme.dev/doc", excerpt: "text" }] },
           {
-            env: { OPENAI_API_KEY: "fixture-openai-key" },
+            env: { OPENAI_API_KEY: syntheticEchoKey },
             fetchImpl: async () =>
               jsonResponse({
                 model: "gpt-4.1-mini",
                 status: "incomplete",
-                incomplete_details: { reason: "max_output_tokens" },
+                incomplete_details: { reason: `max_output_tokens for ${syntheticEchoKey}` },
                 output_text: '{"summary":"cut',
               }),
           },
         ),
-      /incomplete output \(max_output_tokens\)/,
+      (err) => {
+        assert.match(err.message, /incomplete output \(max_output_tokens/);
+        assert.ok(!err.message.includes(syntheticEchoKey));
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
     );
 
-    // Explicit model refusal surfaces clean error
+    await assert.rejects(
+      () =>
+        analyzeSignals(
+          { query: "failed", evidence: [{ title: "Doc", url: "https://acme.dev/doc", excerpt: "text" }] },
+          {
+            env: { OPENAI_API_KEY: syntheticEchoKey },
+            fetchImpl: async () =>
+              jsonResponse({
+                model: "gpt-4.1-mini",
+                status: "failed",
+                error: { message: `backend error with ${syntheticEchoKey}` },
+              }),
+          },
+        ),
+      (err) => {
+        assert.match(err.message, /failed status/);
+        assert.ok(!err.message.includes(syntheticEchoKey));
+        return true;
+      },
+    );
+
+    // Explicit model refusal surfaces clean redacted error
     await assert.rejects(
       () =>
         analyzeSignals(
           { query: "restricted", evidence: [{ title: "Doc", url: "https://acme.dev/doc", excerpt: "text" }] },
           {
-            env: { OPENAI_API_KEY: "fixture-openai-key" },
+            env: { OPENAI_API_KEY: syntheticEchoKey },
             fetchImpl: async () =>
               jsonResponse({
                 model: "gpt-4.1-mini",
                 output: [
                   {
                     type: "message",
-                    content: [{ type: "refusal", refusal: "Cannot fulfill this request." }],
+                    content: [{ type: "refusal", refusal: `Cannot fulfill for ${syntheticEchoKey}` }],
                   },
                 ],
               }),
           },
         ),
-      /Model refused structured output request/,
+      (err) => {
+        assert.match(err.message, /Model refused structured output request/);
+        assert.ok(!err.message.includes(syntheticEchoKey));
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
     );
 
     // Full-array grounding check catches fabricated URL at index 11 (> 10)
@@ -328,6 +388,45 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
       assert.ok(existsSync(htmlPath));
       assert.match(readFileSync(mdPath, "utf8"), /Case Breakdown/);
       assert.match(readFileSync(htmlPath, "utf8"), /<!doctype html>/);
+
+      // Action-style --flag=value and bare -- positional suite path work end-to-end
+      const customSuite = join(tmp, "suite.json");
+      const actionMd = join(tmp, "action-scorecard.md");
+      writeFileSync(
+        customSuite,
+        JSON.stringify({ name: "Action Suite", cases: [{ id: "a1", mode: "search", query: "exa", minResults: 1 }] }),
+      );
+      const ioAction = captureIo(
+        { EXA_API_KEY: "exa_k" },
+        async () => jsonResponse({ results: [{ title: "Exa", url: "https://exa.ai/", highlights: ["ok"] }] }),
+      );
+      const actionCode = await runCli(["exa", "eval", `--markdown=${actionMd}`, "--", customSuite], ioAction);
+      assert.equal(actionCode, 0, ioAction.readErr());
+      assert.ok(existsSync(actionMd));
+
+      // writeReportFile refuses existing symlink, dangling symlink, and symlinked parent directory
+      const outside = join(tmp, "outside-target.txt");
+      writeFileSync(outside, "DO_NOT_TOUCH");
+      const existingLink = join(tmp, "existing-link.md");
+      symlinkSync(outside, existingLink);
+      assert.throws(() => writeReportFile(existingLink, "pwned"), /Refusing to write report through symlink/);
+      assert.equal(readFileSync(outside, "utf8"), "DO_NOT_TOUCH");
+
+      const danglingTarget = join(tmp, "dangling-target.txt");
+      const danglingLink = join(tmp, "dangling-link.md");
+      symlinkSync(danglingTarget, danglingLink);
+      assert.throws(() => writeReportFile(danglingLink, "pwned"), /Refusing to write report through symlink/);
+      assert.equal(existsSync(danglingTarget), false);
+
+      const outsideDir = join(tmp, "outside-dir");
+      mkdirSync(outsideDir, { recursive: true });
+      const linkedDir = join(tmp, "linked-dir");
+      symlinkSync(outsideDir, linkedDir);
+      assert.throws(
+        () => writeReportFile(join(linkedDir, "nested.md"), "pwned"),
+        /Refusing to write report through symlink/,
+      );
+      assert.equal(existsSync(join(outsideDir, "nested.md")), false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -366,12 +465,18 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
     let sentryCalls = 0;
     await captureSentryException(
       new Error("boom"),
-      { nested: { deep: [`token ${syntheticKey}`] } },
+      {
+        nested: { deep: [`token ${syntheticKey}`] },
+        credentials: [{ value: "opaque-nested-cred" }],
+        cookies: ["opaque-session-cookie"],
+      },
       {
         env,
         fetchImpl: async (_url, init) => {
           sentryCalls++;
           assert.ok(!init.body.includes(syntheticKey));
+          assert.ok(!init.body.includes("opaque-nested-cred"));
+          assert.ok(!init.body.includes("opaque-session-cookie"));
           return new Response("{}", { status: 200 });
         },
       },

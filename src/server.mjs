@@ -341,7 +341,7 @@ export function createSignalServer({ version = "0.4.0" } = {}, ctx = {}) {
         if (path === "/api/analyze") {
           let resolvedApi;
           try {
-            resolvedApi = resolveAiApiMode(body.api, body.gateway || "openai");
+            resolvedApi = resolveAiApiMode(body.api, body.gateway || "openai", env);
           } catch (err) {
             err.statusCode = 400;
             throw err;

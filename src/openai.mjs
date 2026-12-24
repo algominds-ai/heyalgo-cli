@@ -50,13 +50,22 @@ export const EVAL_JUDGE_JSON_SCHEMA = {
 function redactKey(text, apiKey) {
   let out = String(text ?? "");
   if (apiKey) out = out.split(apiKey).join("[REDACTED]");
-  return out.replace(/sk-[A-Za-z0-9_-]{12,}/g, "[REDACTED_OPENAI_KEY]");
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]");
+  out = out.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, "[REDACTED_POSTGRES_URL]");
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED_OPENAI_KEY]");
+  out = out.replace(/\bhey_mcp_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_HEYALGO_KEY]");
+  return out;
 }
 
-export function resolveAiApiMode(api, gateway = "openai") {
+export function resolveAiApiMode(api, gateway = "openai", env = process.env) {
   const gw = String(gateway || "openai").trim().toLowerCase();
   if (api === undefined || api === null || String(api).trim() === "") {
-    return gw === "openai" ? "responses" : "chat";
+    if (gw !== "openai") return "chat";
+    const customBase = env?.OPENAI_BASE_URL?.trim()?.replace(/\/+$/, "");
+    if (customBase && customBase !== DEFAULT_OPENAI_BASE_URL) {
+      return "chat";
+    }
+    return "responses";
   }
   const mode = String(api).trim().toLowerCase();
   if (mode !== "responses" && mode !== "chat") {
@@ -97,13 +106,19 @@ export function resolveAiProviderConfig(gateway = "openai", env = process.env) {
   };
 }
 
-function extractResponsesApiOutput(parsed) {
+function extractResponsesApiOutput(parsed, apiKey = "") {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Responses API returned a malformed JSON envelope.");
   }
+  if (parsed.status === "failed" || parsed.status === "cancelled") {
+    const rawReason = parsed.error?.message || parsed.error?.code || parsed.status;
+    const safeReason = redactKey(rawReason, apiKey).slice(0, 160);
+    throw new Error(`Responses API returned ${parsed.status} status: ${safeReason}`);
+  }
   if (parsed.status === "incomplete") {
-    const reason = parsed.incomplete_details?.reason || "truncated";
-    throw new Error(`Responses API returned an incomplete output (${reason}).`);
+    const rawReason = parsed.incomplete_details?.reason || "truncated";
+    const safeReason = redactKey(rawReason, apiKey).slice(0, 160);
+    throw new Error(`Responses API returned an incomplete output (${safeReason}).`);
   }
   if (typeof parsed.output_text === "string" && parsed.output_text.trim()) {
     return parsed.output_text;
@@ -113,7 +128,8 @@ function extractResponsesApiOutput(parsed) {
     const parts = Array.isArray(item?.content) ? item.content : [];
     for (const part of parts) {
       if (part?.type === "refusal" && typeof part.refusal === "string") {
-        throw new Error(`Model refused structured output request: ${part.refusal.slice(0, 160)}`);
+        const safeRefusal = redactKey(part.refusal, apiKey).slice(0, 160);
+        throw new Error(`Model refused structured output request: ${safeRefusal}`);
       }
       if (typeof part?.text === "string" && part.text.trim()) {
         return part.text;
@@ -124,17 +140,23 @@ function extractResponsesApiOutput(parsed) {
 }
 
 export async function callStructuredJson(
-  { instructions, input, schemaName, schema, model = DEFAULT_OPENAI_MODEL, gateway = "openai", api },
+  { instructions, input, messages, schemaName, schema, model = DEFAULT_OPENAI_MODEL, gateway = "openai", api },
   ctx = {},
 ) {
   const cfg = resolveAiProviderConfig(gateway, ctx.env);
-  const apiMode = resolveAiApiMode(api, cfg.provider);
+  const apiMode = resolveAiApiMode(api, cfg.provider, ctx.env);
   const fetchImpl = ctx.fetchImpl || globalThis.fetch;
   const timeoutMs = ctx.timeoutMs || DEFAULT_TIMEOUT_MS;
   const chosenModel = typeof model === "string" && model.trim() ? model.trim() : DEFAULT_OPENAI_MODEL;
 
   const isResponses = apiMode === "responses";
   const endpoint = isResponses ? `${cfg.baseUrl}/responses` : `${cfg.baseUrl}/chat/completions`;
+  const chatMessages = Array.isArray(messages) && messages.length > 0
+    ? messages
+    : [
+        { role: "system", content: instructions },
+        { role: "user", content: input },
+      ];
   const requestBody = isResponses
     ? {
         model: chosenModel,
@@ -154,10 +176,7 @@ export async function callStructuredJson(
         model: chosenModel,
         temperature: 0.2,
         response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: instructions },
-          { role: "user", content: input },
-        ],
+        messages: chatMessages,
       };
 
   const started = Date.now();
@@ -191,11 +210,14 @@ export async function callStructuredJson(
   if (!res.ok) {
     const rawDetail = parsed?.error?.message || parsed?.message || raw || `HTTP ${res.status}`;
     const safeDetail = redactKey(rawDetail, cfg.apiKey).slice(0, 200);
-    throw new Error(`${cfg.provider} API error (${res.status}): ${safeDetail}`);
+    const hint = isResponses && res.status === 404
+      ? " (pass --api chat if this gateway only supports /chat/completions)"
+      : "";
+    throw new Error(`${cfg.provider} API error (${res.status}): ${safeDetail}${hint}`);
   }
 
   const content = isResponses
-    ? extractResponsesApiOutput(parsed)
+    ? extractResponsesApiOutput(parsed, cfg.apiKey)
     : parsed?.choices?.[0]?.message?.content;
 
   if (typeof content !== "string" || !content.trim()) {
@@ -220,10 +242,8 @@ export async function callStructuredJson(
 }
 
 export async function callChatCompletionsJson({ messages, model = DEFAULT_OPENAI_MODEL, gateway = "openai" }, ctx = {}) {
-  const sys = (Array.isArray(messages) ? messages : []).find((m) => m.role === "system")?.content || "";
-  const usr = (Array.isArray(messages) ? messages : []).find((m) => m.role === "user")?.content || "";
   return callStructuredJson(
-    { instructions: sys, input: usr, schemaName: "json_output", schema: {}, model, gateway, api: "chat" },
+    { messages: Array.isArray(messages) ? messages : [], model, gateway, api: "chat" },
     ctx,
   );
 }
@@ -259,7 +279,7 @@ export async function analyzeSignals(
   if (typeof query !== "string" || !query.trim()) {
     throw new Error("Signal analysis query is required.");
   }
-  const resolvedApi = resolveAiApiMode(api, gateway);
+  const resolvedApi = resolveAiApiMode(api, gateway, ctx.env);
   const compactEvidence = (Array.isArray(evidence) ? evidence : [])
     .filter((item) => typeof item?.url === "string" && item.url.trim().length > 0)
     .slice(0, 12)

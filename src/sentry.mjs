@@ -84,7 +84,7 @@ export function scrubValue(value, env = process.env, seen = new WeakSet(), depth
     seen.add(value);
     const out = {};
     for (const [k, v] of Object.entries(value).slice(0, MAX_SCRUB_KEYS)) {
-      if (typeof v === "string" && SENSITIVE_FIELD_NAME_RE.test(k)) {
+      if (SENSITIVE_FIELD_NAME_RE.test(k) && v !== null && v !== undefined) {
         out[k] = "[REDACTED]";
       } else {
         out[k] = scrubValue(v, env, seen, depth + 1);
