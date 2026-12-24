@@ -74,6 +74,7 @@ function parseRateLimitHeaders(headers) {
   const remainingRaw = headers.get("x-ratelimit-remaining");
   const limitRaw = headers.get("x-ratelimit-limit");
   const resetRaw = headers.get("x-ratelimit-reset");
+  const resourceRaw = headers.get("x-ratelimit-resource");
   if (remainingRaw === null && limitRaw === null) return null;
   const remaining = remainingRaw !== null ? Number(remainingRaw) : null;
   const limit = limitRaw !== null ? Number(limitRaw) : null;
@@ -81,6 +82,7 @@ function parseRateLimitHeaders(headers) {
     ? new Date(Number(resetRaw) * 1000).toISOString()
     : null;
   return {
+    resource: resourceRaw ? String(resourceRaw).trim().toLowerCase() : null,
     remaining: Number.isFinite(remaining) ? remaining : null,
     limit: Number.isFinite(limit) ? limit : null,
     resetAt,
@@ -90,6 +92,9 @@ function parseRateLimitHeaders(headers) {
 export function mergeRateLimit(current, next) {
   if (!next) return current || null;
   if (!current) return next;
+  if (current.resource && next.resource && current.resource !== next.resource) {
+    return next;
+  }
   const curReset = current.resetAt ? Date.parse(current.resetAt) : NaN;
   const nextReset = next.resetAt ? Date.parse(next.resetAt) : NaN;
   if (Number.isFinite(curReset) && Number.isFinite(nextReset)) {
@@ -229,7 +234,10 @@ async function githubFetch(url, init, { fetchImpl, token, timeoutMs, sleepImpl, 
         throw err;
       }
       if (res.status === 401) {
-        const err = new Error("GitHub API authentication failed (401). Check your GITHUB_TOKEN or GH_TOKEN.");
+        const msg = token
+          ? "GitHub API authentication failed (401). Check your GITHUB_TOKEN or GH_TOKEN."
+          : "GitHub API requires authentication (401) for /stargazers. Set GITHUB_TOKEN (e.g. GITHUB_TOKEN=$(gh auth token)) or rerun with --source forks or --source issues.";
+        const err = new Error(msg);
         err.code = "UNAUTHORIZED";
         err.status = 401;
         err.rateLimit = rateLimit;
@@ -305,7 +313,7 @@ async function hydrateRestProfiles(collected, { hydrate, net, rateLimit, reserve
   let latestRateLimit = rateLimit;
 
   const toHydrateCount = Math.min(collected.length, hydrate);
-  if (collected.length > toHydrateCount) {
+  if (hydrate > 0 && collected.length > toHydrateCount) {
     warnings.push(
       `Hydrated ${toHydrateCount}/${collected.length} profiles (--hydrate ${hydrate}, max ${MAX_HYDRATE}).`,
     );
@@ -475,10 +483,16 @@ async function fetchPublicActivity({ repo, source, limit, since, hydrate, net, r
         if (err?.rateLimit) {
           latestRateLimit = mergeRateLimit(latestRateLimit, err.rateLimit);
         }
-        if (err?.code === "RATE_LIMITED" && collected.length > 0) {
+        if (err?.code === "RATE_LIMITED") {
           partial = true;
           partialReason = err.message;
           stopFetching = true;
+          break;
+        }
+        if (source === "auto" && err?.code !== "UNAUTHORIZED" && err?.code !== "NOT_FOUND") {
+          warnings.push(`Skipped remaining ${ep.kind}s after error: ${err instanceof Error ? err.message : String(err)}`);
+          partial = true;
+          if (!partialReason) partialReason = err instanceof Error ? err.message : String(err);
           break;
         }
         throw err;
@@ -599,6 +613,14 @@ export async function fetchStargazers(
 
       rateLimit = mergeRateLimit(rateLimit, resp.rateLimit);
       if (Array.isArray(resp.data?.errors) && resp.data.errors.length > 0) {
+        const rateErr = resp.data.errors.find(
+          (e) => e?.type === "RATE_LIMITED" || /rate limit/i.test(String(e?.message || "")),
+        );
+        if (rateErr) {
+          partial = true;
+          partialReason = `GitHub GraphQL rate limit hit: ${redactTokens(rateErr.message || "RATE_LIMITED", [token]).slice(0, 160)}`;
+          break;
+        }
         const msg = redactTokens(resp.data.errors[0]?.message || "GraphQL error", [token]).slice(0, 180);
         throw new Error(`GitHub GraphQL error: ${msg}`);
       }
@@ -639,6 +661,7 @@ export async function fetchStargazers(
       const restrictedNote =
         `GitHub restricts stargazer lists to repository maintainers (repo has ${totalStars.toLocaleString("en-US")} stars, 0 returned).`;
       if (source === "auto") {
+        // REST endpoints use GitHub's `core` quota bucket, independent from the `graphql` bucket.
         const fallback = await fetchPublicActivity({
           repo,
           source: "auto",
@@ -646,7 +669,7 @@ export async function fetchStargazers(
           since,
           hydrate,
           net,
-          rateLimit,
+          rateLimit: null,
           reserve,
         });
         return {
@@ -659,6 +682,10 @@ export async function fetchStargazers(
         };
       }
       warnings.push(`${restrictedNote} Run with --source forks or --source issues for public repos you do not maintain.`);
+    }
+
+    if (!sawAnyEdge && totalStars === 0) {
+      warnings.push("Repository currently has 0 stars. Try --source forks or --source issues to inspect contributor signals.");
     }
 
     return {

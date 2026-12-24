@@ -860,4 +860,96 @@ describe("heyalgo stars — GitHub GraphQL/REST fetching, rate limits, Slack, an
     assert.equal(forkScored.starredAt, null);
     assert.equal(forkScored.activityAt, "2026-12-24T05:00:00Z");
   });
+
+  test("GraphQL-to-REST fallback isolates rate-limit buckets, GraphQL 200 RATE_LIMITED keeps partial results, and issues 410 preserves forks", async () => {
+    // 1. Different x-ratelimit-resource buckets never compare across each other
+    const cross = mergeRateLimit(
+      { resource: "graphql", remaining: 4999, limit: 5000, resetAt: "2026-12-24T15:00:00.000Z" },
+      { resource: "core", remaining: 4, limit: 60, resetAt: "2026-12-24T14:00:00.000Z" },
+    );
+    assert.equal(cross.resource, "core");
+    assert.equal(cross.remaining, 4);
+
+    // 2. GraphQL fallback with later resetAt does NOT mask REST reserve, and issues 410 keeps forks
+    let hydratedUsers = 0;
+    const fallbackRes = await fetchStargazers(
+      { repo: "other/no-issues", limit: 5, hydrate: 5 },
+      {
+        env: { GITHUB_TOKEN: "fixture_tok_bucket" },
+        rateLimitReserve: 5,
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s === "https://api.github.com/graphql") {
+            return jsonResponse(
+              {
+                data: {
+                  repository: {
+                    stargazerCount: 100,
+                    stargazers: { pageInfo: { hasNextPage: false, endCursor: null }, edges: [] },
+                  },
+                },
+              },
+              200,
+              {
+                "x-ratelimit-resource": "graphql",
+                "x-ratelimit-remaining": "4990",
+                "x-ratelimit-limit": "5000",
+                "x-ratelimit-reset": "1900000000", // later than REST reset!
+              },
+            );
+          }
+          if (s.includes("/forks?")) {
+            return jsonResponse(
+              [{ created_at: "2026-12-24T01:00:00Z", owner: { login: "fork-owner", type: "User" } }],
+              200,
+              {
+                "x-ratelimit-resource": "core",
+                "x-ratelimit-remaining": "5", // right at reserve!
+                "x-ratelimit-limit": "5000",
+                "x-ratelimit-reset": "1800000000",
+              },
+            );
+          }
+          if (s.includes("/users/")) {
+            hydratedUsers++;
+            return jsonResponse({ login: "fork-owner" });
+          }
+          return jsonResponse({ message: "Issues are disabled for this repo" }, 410);
+        },
+      },
+    );
+    assert.equal(hydratedUsers, 0, "REST reserve must NOT be bypassed by GraphQL rateLimit");
+    assert.equal(fallbackRes.partial, true);
+    assert.equal(fallbackRes.profiles.length, 1);
+    assert.equal(fallbackRes.rateLimit.remaining, 5);
+
+    // 3. GraphQL HTTP 200 errors: [{ type: "RATE_LIMITED" }] preserves already-collected page 1 stargazers
+    let pageCalls = 0;
+    const gqlPartial = await fetchStargazers(
+      { repo: "me/repo", limit: 5 },
+      {
+        env: { GITHUB_TOKEN: "fixture_tok_gql200" },
+        fetchImpl: async () => {
+          pageCalls++;
+          if (pageCalls === 1) {
+            return jsonResponse({
+              data: {
+                repository: {
+                  stargazerCount: 10,
+                  stargazers: {
+                    pageInfo: { hasNextPage: true, endCursor: "c1" },
+                    edges: [{ starredAt: "2026-12-24T01:00:00Z", node: { __typename: "User", login: "star1" } }],
+                  },
+                },
+              },
+            });
+          }
+          return jsonResponse({ errors: [{ type: "RATE_LIMITED", message: "API rate limit already exceeded" }] }, 200);
+        },
+      },
+    );
+    assert.equal(gqlPartial.partial, true);
+    assert.equal(gqlPartial.profiles.length, 1);
+    assert.equal(gqlPartial.profiles[0].login, "star1");
+  });
 });
