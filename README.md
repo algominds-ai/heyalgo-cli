@@ -1,7 +1,7 @@
 # HeyAlgo CLI (`heyalgo`)
 
 [![CI](https://github.com/algominds-ai/heyalgo-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/algominds-ai/heyalgo-cli/actions/workflows/ci.yml)
-[![Release v0.2.0](https://img.shields.io/github/v/release/algominds-ai/heyalgo-cli?style=flat-square&color=2563eb)](https://github.com/algominds-ai/heyalgo-cli/releases/tag/v0.2.0)
+[![Release v0.3.0](https://img.shields.io/github/v/release/algominds-ai/heyalgo-cli?style=flat-square&color=2563eb)](https://github.com/algominds-ai/heyalgo-cli/releases/tag/v0.3.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](./LICENSE)
 [![Node >=20](https://img.shields.io/badge/Node-%3E%3D20-339933?style=flat-square)](./package.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0ea5e9?style=flat-square)](./package.json)
@@ -63,7 +63,40 @@ npx --yes github:algominds-ai/heyalgo-cli exa mcp-install
 
 *(Or clone locally: `git clone https://github.com/algominds-ai/heyalgo-cli && cd heyalgo-cli && npm link`, then run `heyalgo exa ...` directly.)*
 
-See [`evals/exa-search-signals.eval.json`](./evals/exa-search-signals.eval.json) for the default eval fixture, [`templates/exa-mcp.json`](./templates/exa-mcp.json) for a combined Exa + HeyAlgo MCP config, and [`CHANGELOG.md`](./CHANGELOG.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) for releases and contribution guidelines.
+See [`evals/exa-search-signals.eval.json`](./evals/exa-search-signals.eval.json) for the default eval fixture, [`templates/exa-mcp.json`](./templates/exa-mcp.json) for a combined Exa + HeyAlgo MCP config, [`sql/neon-schema.sql`](./sql/neon-schema.sql) for the Neon Postgres schema, and [`CHANGELOG.md`](./CHANGELOG.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) for releases and community standards.
+
+## Open-Source AI Agent Stack (v0.3.0 — Zero Runtime Dependencies)
+
+Every integration below uses Node 20+ built-in `fetch` / `node:http` / `node:crypto` with **0 external npm dependencies**, strict secret scrubbing, and BYOK environment variables:
+
+- **OpenAI & Codex (`src/openai.mjs`)**: evidence-grounded buying-signal synthesis (`heyalgo signal analyze <query>`) and LLM-as-Judge grading on `heyalgo exa eval --judge openai` (compatible with `--gateway neon` for Neon AI Gateway).
+- **Upstash Redis & Vector (`src/upstash.mjs`)**: REST response caching (`--cache`, `--cache-ttl 3600`) for Exa search/snapshot queries plus semantic signal indexing (`heyalgo cache status|get|set|del|vector-upsert|vector-query`).
+- **Neon Serverless Postgres (`src/neon.mjs` + `sql/neon-schema.sql`)**: zero-driver HTTP SQL persistence (`heyalgo db init`, `heyalgo db history`, and `--persist neon` on `exa diff`, `exa decide`, `exa eval`, and `signal analyze`).
+- **Sentry Opt-In Error Reporting (`src/sentry.mjs`)**: strictly disabled by default; set `HEYALGO_SENTRY_DSN` to emit scrubbed error envelopes from CI/worker runs.
+- **Self-Hosted Railway Signal Worker (`src/server.mjs` + `Dockerfile` + `railway.json`)**: deploy a 1-click Railway worker (`heyalgo serve`) with `/health`, live dark-mode status dashboard at `/`, and fail-closed Bearer-authenticated `POST /api/search`, `/api/diff`, and `/api/analyze` routes.
+
+```bash
+# Check configured stack integrations safely (booleans only, never prints secrets)
+npx --yes github:algominds-ai/heyalgo-cli doctor
+
+# OpenAI signal synthesis grounded in Upstash-cached Exa search, persisted to Neon Postgres
+npx --yes github:algominds-ai/heyalgo-cli signal analyze "Series A dev tools hiring" \
+  --cache --persist neon --model gpt-4.1-mini
+
+# Run Exa evals with OpenAI LLM-as-Judge grading and save run metrics to Neon Postgres
+npx --yes github:algominds-ai/heyalgo-cli exa eval --judge openai --persist neon
+
+# Initialize Neon Postgres tables & inspect run history
+npx --yes github:algominds-ai/heyalgo-cli db init
+npx --yes github:algominds-ai/heyalgo-cli db history --table evals --limit 5
+
+# Upstash Redis & Vector diagnostics
+npx --yes github:algominds-ai/heyalgo-cli cache status
+npx --yes github:algominds-ai/heyalgo-cli cache vector-upsert --id sig-1 --data "Acme raised $18M Series A"
+
+# Self-host on Railway / Docker (requires HEYALGO_SERVER_TOKEN for POST /api/*)
+docker build -t heyalgo-worker . && docker run -p 8080:8080 -e EXA_API_KEY -e HEYALGO_SERVER_TOKEN heyalgo-worker
+```
 
 ## Quick Start (Hosted HeyAlgo MCP)
 
@@ -88,6 +121,11 @@ Prefer direct remote MCP without installing a CLI? Connect your MCP client to `h
 | `npx heyalgo exa diff <query> --as-of DATE` | Compare live search vs. Exa Snapshot to detect launches, pricing & doc changes |
 | `npx heyalgo exa eval [suite.json]` | Run reproducible Exa Search, Decisions & Snapshot quality/latency evals |
 | `npx heyalgo exa mcp-install` | Auto-configure Exa hosted MCP (`https://mcp.exa.ai/mcp`) in Claude Code, Codex & Cursor |
+| `npx heyalgo signal analyze <query>` | OpenAI / Neon AI Gateway buying-signal synthesis grounded in Exa search (`--cache`, `--persist neon`) |
+| `npx heyalgo cache <subcommand>` | Upstash Redis REST cache (`status`, `get`, `set`, `del`) & Upstash Vector (`vector-upsert`, `vector-query`) |
+| `npx heyalgo db <init\|history>` | Neon Serverless Postgres HTTP SQL migrations & persisted run history (`snapshots`, `evals`, `decisions`) |
+| `npx heyalgo doctor [--json]` | Inspect Node version & configured stack integrations without printing secrets |
+| `npx heyalgo serve [--port 8080]` | Self-hosted Railway-ready Signal Worker HTTP API & status dashboard |
 | `npx heyalgo login` | Human-in-the-loop claim ceremony + auto-configure HeyAlgo MCP |
 | `npx heyalgo check <domain> [--json]` | Free live MX/SPF/DMARC/DKIM outbound deliverability audit (no login) |
 | `npx heyalgo play [slug] [--segment saas]` | Browse or inspect curated & community signal playbooks (no login) |

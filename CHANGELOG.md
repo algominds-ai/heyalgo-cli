@@ -2,6 +2,19 @@
 
 All notable changes to `heyalgo-cli` are documented here.
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- **Zero-Dependency Open-Source AI Agent Stack Integrations** (Node 20+ built-ins only, `0` npm runtime dependencies, strictly BYOK / opt-in):
+  - **OpenAI & Codex (`src/openai.mjs`)**: `heyalgo signal analyze <query>` for evidence-grounded B2B buying-signal synthesis + `--judge openai` LLM-as-Judge scoring on `heyalgo exa eval` (also supports `--gateway neon` for Neon AI Gateway).
+  - **Upstash Redis & Vector (`src/upstash.mjs`)**: `heyalgo cache status|get|set|del|vector-upsert|vector-query` plus `--cache` / `--cache-ttl` on `exa search`, `exa snapshot`, and `signal analyze` for sub-30ms SHA-256 keyed REST caching and semantic signal indexing.
+  - **Neon Serverless Postgres & AI Gateway (`src/neon.mjs` + `sql/neon-schema.sql`)**: `heyalgo db init` & `heyalgo db history` over Neon's official HTTP SQL API plus `--persist neon` on `exa diff`, `exa decide`, `exa eval`, and `signal analyze`.
+  - **Opt-In Sentry Envelope Reporting (`src/sentry.mjs`)**: strictly opt-in via `HEYALGO_SENTRY_DSN` with automatic secret/connection-string scrubbing before transmit.
+  - **Self-Hosted Railway Signal Worker (`src/server.mjs` + `Dockerfile` + `railway.json`)**: `heyalgo serve` with `/health`, interactive dark-mode status dashboard at `/`, and fail-closed Bearer-authenticated `POST /api/search`, `/api/diff`, `/api/analyze` routes.
+  - **Runtime Diagnostics (`heyalgo doctor`)**: safe local stack readiness check (booleans only, never prints secrets).
+- **Community & Governance**: added `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1) and `AGENTS.md` for OpenAI Codex, Claude Code, Antigravity, and Cursor contributors.
+- **Test Coverage**: added `test/stack.test.mjs` covering Upstash, Neon, OpenAI/Neon AI Gateway, Sentry secret redaction, fail-closed Railway worker HTTP routes, and CLI integration paths.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

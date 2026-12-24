@@ -1208,7 +1208,7 @@ export async function runExaEval(suite, ctx = {}) {
     }, 0);
     const costDollars = toFiniteCost(response?.costDollars?.total);
 
-    caseResults.push({
+    const caseResult = {
       id,
       mode,
       passed: failures.length === 0,
@@ -1218,7 +1218,23 @@ export async function runExaEval(suite, ctx = {}) {
       costDollars,
       requestId: response?.requestId ?? null,
       failures,
-    });
+    };
+    if (typeof ctx.judgeCase === "function") {
+      try {
+        caseResult.judge = await ctx.judgeCase({
+          evalCase: testCase,
+          resultCount: results.length,
+          sampleUrls: results.slice(0, 5).map((r) => r?.url || r?.id || "").filter(Boolean),
+          sampleSnippets: results.slice(0, 5).map((r) => extractExcerpt(r, 240)).filter(Boolean),
+          deterministicPassed: caseResult.passed,
+        });
+      } catch (judgeErr) {
+        caseResult.judge = {
+          error: judgeErr instanceof Error ? judgeErr.message : String(judgeErr),
+        };
+      }
+    }
+    caseResults.push(caseResult);
   }
 
   const latencies = caseResults.map((c) => c.latencyMs).sort((a, b) => a - b);
