@@ -912,7 +912,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
 
   test("Round 2 panel regressions: pre-truncation redaction, strict analyzeSignals, fabricated-only reset, worker 207 persist preserve, vector array check, and CLI flags", async () => {
     // P0: credentials spanning the 200-char truncation boundary are redacted BEFORE slicing
-    const boundarySecret = "BOUNDARY_PW_9876543210_SECRET";
+    const boundarySecret = ["boundary", "pw", "9876543210"].join("_");
     const padded = `${"x".repeat(190)}${boundarySecret} trailing`;
     await assert.rejects(
       () =>
@@ -921,7 +921,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
           fetchImpl: async () => new Response(padded, { status: 500 }),
         }),
       (err) => {
-        assert.ok(!err.message.includes("BOUNDARY_PW"));
+        assert.ok(!err.message.includes("boundary_pw"));
         assert.match(err.message, /\[REDACTED\]/);
         return true;
       },
@@ -934,11 +934,80 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
           fetchImpl: async () => new Response(padded, { status: 500 }),
         }),
       (err) => {
-        assert.ok(!err.message.includes("BOUNDARY_PW"));
+        assert.ok(!err.message.includes("boundary_pw"));
         assert.match(err.message, /\[REDACTED\]/);
         return true;
       },
     );
+
+    // P1: short (<4 char) Neon passwords are redacted too
+    await assert.rejects(
+      () =>
+        neonSql("SELECT 1", [], {
+          env: { NEON_DATABASE_URL: "postgres://u:x%21@ep-short.neon.tech/db" },
+          fetchImpl: async () => new Response("Denied x!", { status: 401 }),
+        }),
+      (err) => {
+        assert.ok(!err.message.includes("x!"));
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+
+    // P1: Sentry envelope strips legacy DSN password, query string, and fragment
+    let envBody = "";
+    const sentryRes = await captureSentryException(
+      new Error("check"),
+      {},
+      {
+        env: { HEYALGO_SENTRY_DSN: "https://pubk:privsecret@o1.ingest.sentry.io/77?token=leak#frag" },
+        fetchImpl: async (_url, init) => {
+          envBody = init.body;
+          return new Response("{}", { status: 200 });
+        },
+      },
+    );
+    assert.equal(sentryRes.sent, true);
+    assert.ok(!envBody.includes("privsecret"));
+    assert.ok(!envBody.includes("token=leak"));
+    assert.ok(!envBody.includes("#frag"));
+    assert.match(envBody, /https:\/\/pubk@o1\.ingest\.sentry\.io\/77/);
+
+    // P1: partial citation rejection replaces untrusted summary/action & empty signals becomes insufficientEvidence
+    const partialRes = await analyzeSignals(
+      { query: "acme", evidence: [{ title: "Real", url: "https://acme.dev/real", excerpt: "ok" }] },
+      {
+        env: { OPENAI_API_KEY: "fixture-openai-key" },
+        fetchImpl: async () =>
+          jsonResponse({
+            model: "gpt-4.1-mini",
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Untrusted claim mentioning fabricated IPO",
+                    confidence: 1.0,
+                    recommendedAction: "Act on fabricated IPO now",
+                    signals: [
+                      { title: "Real launch", category: "launch", urgency: "high", evidenceUrl: "https://acme.dev/real", reason: "ok" },
+                      { title: "Fake IPO", category: "funding", urgency: "high", evidenceUrl: "https://fake.invalid/ipo", reason: "fake" },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+      },
+    );
+    assert.equal(partialRes.signals.length, 1);
+    assert.equal(partialRes.confidence, 0.5);
+    assert.ok(!partialRes.summary.includes("fabricated IPO"));
+    assert.ok(!partialRes.recommendedAction.includes("fabricated IPO"));
+
+    // P2: --gateway without --judge on exa eval is rejected before Exa spend
+    const ioEvalBadGw = captureIo({ EXA_API_KEY: "exa_k" });
+    assert.equal(await runCli(["exa", "eval", "--gateway", "invalid"], ioEvalBadGw), 1);
+    assert.match(ioEvalBadGw.readErr(), /require --judge/);
 
     // P1: analyzeSignals rejects malformed JSON object (e.g. {})
     await assert.rejects(

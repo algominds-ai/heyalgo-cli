@@ -239,7 +239,7 @@ export async function analyzeSignals(
     });
   }
 
-  if (rawSignals.length > 0 && signals.length === 0) {
+  if (signals.length === 0) {
     return {
       query: query.trim(),
       asOf: asOf || null,
@@ -249,11 +249,32 @@ export async function analyzeSignals(
       usage: completion.usage,
       evidenceCount: compactEvidence.length,
       insufficientEvidence: true,
-      discardedUnverifiedSignals,
-      summary: "Insufficient grounded evidence: model returned no signals citing supplied evidence URLs.",
+      ...(discardedUnverifiedSignals > 0 ? { discardedUnverifiedSignals } : {}),
+      summary: "Insufficient grounded evidence: no verified signals citing supplied evidence URLs were found.",
       confidence: 0,
       recommendedAction: "Inspect retrieved search evidence directly or refine query filters.",
       signals: [],
+    };
+  }
+
+  const baseConfidence = clampNumber(payload.confidence, 0, 1, 0);
+  if (discardedUnverifiedSignals > 0) {
+    const retainedRatio = rawSignals.length > 0 ? signals.length / rawSignals.length : 1;
+    const verifiedTitles = signals.map((s) => s.title).join("; ");
+    const primary = signals[0];
+    return {
+      query: query.trim(),
+      asOf: asOf || null,
+      provider: completion.provider,
+      model: completion.model,
+      latencyMs: completion.latencyMs,
+      usage: completion.usage,
+      evidenceCount: compactEvidence.length,
+      discardedUnverifiedSignals,
+      summary: `Verified signals (${signals.length}/${rawSignals.length} cited supplied URLs): ${verifiedTitles}.`,
+      confidence: Number((baseConfidence * retainedRatio).toFixed(3)),
+      recommendedAction: `Follow up on verified signal "${primary.title}" (${primary.evidenceUrl}).`,
+      signals,
     };
   }
 
@@ -265,9 +286,8 @@ export async function analyzeSignals(
     latencyMs: completion.latencyMs,
     usage: completion.usage,
     evidenceCount: compactEvidence.length,
-    ...(discardedUnverifiedSignals > 0 ? { discardedUnverifiedSignals } : {}),
     summary: payload.summary,
-    confidence: Number(clampNumber(payload.confidence, 0, 1, 0).toFixed(3)),
+    confidence: Number(baseConfidence.toFixed(3)),
     recommendedAction: payload.recommendedAction,
     signals,
   };

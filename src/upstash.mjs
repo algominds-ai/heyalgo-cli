@@ -204,6 +204,8 @@ export async function upstashDel(key, ctx = {}) {
   return upstashRedisCommand(["DEL", key.trim()], ctx);
 }
 
+const CACHE_BEST_EFFORT_TIMEOUT_MS = 3_000;
+
 export async function withUpstashCache(
   { namespace, payload, ttlSeconds = DEFAULT_CACHE_TTL_SECONDS, compute, validate = null },
   ctx = {},
@@ -212,14 +214,23 @@ export async function withUpstashCache(
   requireUpstashRedisConfig(ctx.env);
   const validatedTtl = parseCacheTtl(ttlSeconds);
   const key = buildCacheKey(namespace, payload);
+  const cacheCtx = { ...ctx, timeoutMs: ctx.timeoutMs ?? CACHE_BEST_EFFORT_TIMEOUT_MS };
+  const nowMs = Date.now();
   let cacheError = null;
   try {
-    const cachedRaw = await upstashGet(key, ctx);
+    const cachedRaw = await upstashGet(key, cacheCtx);
     if (typeof cachedRaw === "string" && cachedRaw.length > 0) {
       try {
         const parsed = JSON.parse(cachedRaw);
-        if (typeof validate !== "function" || validate(parsed)) {
-          return { hit: true, key, value: parsed };
+        let candidate = parsed;
+        let fresh = true;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.__heyalgoCacheV === 1) {
+          const ageMs = nowMs - Number(parsed.cachedAt ?? 0);
+          fresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= validatedTtl * 1000;
+          candidate = parsed.data;
+        }
+        if (fresh && (typeof validate !== "function" || validate(candidate))) {
+          return { hit: true, key, value: candidate };
         }
       } catch {
         // Corrupt cache entry: recompute and overwrite.
@@ -231,7 +242,8 @@ export async function withUpstashCache(
   const value = await compute();
   if (!cacheError) {
     try {
-      await upstashSet(key, value, validatedTtl, ctx);
+      const wrapped = { __heyalgoCacheV: 1, cachedAt: Date.now(), data: value };
+      await upstashSet(key, wrapped, validatedTtl, cacheCtx);
     } catch (err) {
       cacheError = err instanceof Error ? err.message : String(err);
     }

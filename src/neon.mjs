@@ -54,11 +54,11 @@ const HISTORY_QUERIES = {
 function redactConnectionString(text, connectionString, password) {
   let out = String(text ?? "");
   if (connectionString) out = out.split(connectionString).join("[REDACTED_NEON_URL]");
-  if (password && password.length >= 4) {
+  if (password && password.length > 0) {
     out = out.split(password).join("[REDACTED]");
     try {
       const decoded = decodeURIComponent(password);
-      if (decoded && decoded !== password && decoded.length >= 4) {
+      if (decoded && decoded !== password) {
         out = out.split(decoded).join("[REDACTED]");
       }
     } catch {
@@ -229,8 +229,12 @@ export async function neonSaveEvalRun(report, ctx = {}) {
       Number(report?.passed ?? 0),
       Number(report?.failed ?? 0),
       Number(report?.passRate ?? 0),
-      report?.p50LatencyMs ?? null,
-      report?.p95LatencyMs ?? null,
+      typeof report?.p50LatencyMs === "number" && Number.isFinite(report.p50LatencyMs)
+        ? Math.round(report.p50LatencyMs)
+        : null,
+      typeof report?.p95LatencyMs === "number" && Number.isFinite(report.p95LatencyMs)
+        ? Math.round(report.p95LatencyMs)
+        : null,
       report?.judge?.model ?? null,
       report?.judge?.avgScore ?? null,
       JSON.stringify(report ?? {}),

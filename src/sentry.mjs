@@ -25,9 +25,10 @@ export function parseSentryDsn(rawDsn) {
     throw new Error("Invalid HEYALGO_SENTRY_DSN: missing numeric project ID.");
   }
   const pathPrefix = segments.length ? `/${segments.join("/")}` : "";
+  const publicDsn = `${parsed.protocol}//${publicKey}@${parsed.host}${pathPrefix}/${projectId}`;
   const envelopeUrl = `${parsed.protocol}//${parsed.host}${pathPrefix}/api/${projectId}/envelope/`;
   return {
-    dsn: parsed.toString(),
+    dsn: publicDsn,
     publicKey,
     host: parsed.host,
     projectId,

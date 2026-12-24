@@ -981,6 +981,7 @@ const isValidSearchCacheEntry = (v) =>
         );
         persisted = { provider: "neon", id: saved.id };
       } catch (persistErr) {
+        await captureSentryException(persistErr, { command: "exa decide", stage: "neon_persist" }, { env: io.env, fetchImpl: io.fetchImpl, release: `heyalgo-cli@${PKG_VERSION}` });
         persisted = { provider: "neon", error: persistErr instanceof Error ? persistErr.message : String(persistErr) };
       }
     }
@@ -1038,6 +1039,7 @@ const isValidSearchCacheEntry = (v) =>
         );
         persisted = { provider: "neon", id: saved.id };
       } catch (persistErr) {
+        await captureSentryException(persistErr, { command: "exa diff", stage: "neon_persist" }, { env: io.env, fetchImpl: io.fetchImpl, release: `heyalgo-cli@${PKG_VERSION}` });
         persisted = { provider: "neon", error: persistErr instanceof Error ? persistErr.message : String(persistErr) };
       }
     }
@@ -1111,6 +1113,9 @@ const isValidSearchCacheEntry = (v) =>
     if (flags.judge !== undefined && judgeMode !== "openai" && judgeMode !== "neon") {
       throw new Error(`Unsupported --judge "${flags.judge}". Use "openai" or "neon".`);
     }
+    if (!judgeMode && (flags.model !== undefined || flags.gateway !== undefined)) {
+      throw new Error("Flags --model and --gateway require --judge <openai|neon> on `heyalgo exa eval`.");
+    }
     const resolvedGateway = flags.gateway || (judgeMode === "neon" ? "neon" : "openai");
     if (judgeMode) {
       resolveAiProviderConfig(resolvedGateway, io.env);
@@ -1152,6 +1157,7 @@ const isValidSearchCacheEntry = (v) =>
         const saved = await neonSaveEvalRun(report, ctx);
         report.persisted = { provider: "neon", id: saved.id };
       } catch (persistErr) {
+        await captureSentryException(persistErr, { command: "exa eval", stage: "neon_persist" }, { env: io.env, fetchImpl: io.fetchImpl, release: `heyalgo-cli@${PKG_VERSION}` });
         report.persisted = {
           provider: "neon",
           error: persistErr instanceof Error ? persistErr.message : String(persistErr),
@@ -1356,6 +1362,7 @@ async function cmdSignal(positional, flags, io) {
       );
       persisted = { provider: "neon", id: saved.id };
     } catch (persistErr) {
+      await captureSentryException(persistErr, { command: "signal analyze", stage: "neon_persist" }, { env: io.env, fetchImpl: io.fetchImpl, release: `heyalgo-cli@${PKG_VERSION}` });
       persisted = {
         provider: "neon",
         error: persistErr instanceof Error ? persistErr.message : String(persistErr),
