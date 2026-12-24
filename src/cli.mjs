@@ -25,6 +25,28 @@ import {
   resolveExaApiKey,
   runExaEval,
 } from "./exa.mjs";
+import {
+  neonInitSchema,
+  neonQueryHistory,
+  neonSaveDecision,
+  neonSaveEvalRun,
+  neonSaveSnapshot,
+} from "./neon.mjs";
+import { analyzeSignals, DEFAULT_OPENAI_MODEL, judgeEvalCase } from "./openai.mjs";
+import { captureSentryException } from "./sentry.mjs";
+import { createSignalServer, inspectIntegrationStatus } from "./server.mjs";
+import {
+  DEFAULT_CACHE_TTL_SECONDS,
+  parseCacheTtl,
+  upstashDel,
+  upstashGet,
+  upstashPing,
+  upstashSet,
+  upstashVectorInfo,
+  upstashVectorQuery,
+  upstashVectorUpsert,
+  withUpstashCache,
+} from "./upstash.mjs";
 
 const DEFAULT_EVAL_SUITE_URL = new URL("../evals/exa-search-signals.eval.json", import.meta.url);
 
@@ -61,6 +83,7 @@ const BOOLEAN_FLAGS = new Set([
   "text",
   "summary",
   "with-key",
+  "cache",
 ]);
 const VALUE_FLAGS = new Set([
   "num",
@@ -81,27 +104,66 @@ const VALUE_FLAGS = new Set([
   "client",
   "tier",
   "workspace",
+  "cache-ttl",
+  "persist",
+  "judge",
+  "model",
+  "gateway",
+  "ttl",
+  "id",
+  "data",
+  "metadata",
+  "top-k",
+  "table",
+  "limit",
+  "port",
+  "host",
 ]);
 const REPEATABLE_FLAGS = new Set(["question"]);
 
 const EXA_SUBCOMMAND_FLAGS = {
   search: new Set([
     "num", "type", "category", "domains", "exclude-domains",
-    "since", "until", "as-of", "highlights", "text", "summary", "json", "help", "h",
+    "since", "until", "as-of", "highlights", "text", "summary",
+    "cache", "cache-ttl", "json", "help", "h",
   ]),
   contents: new Set(["as-of", "highlights", "text", "summary", "json", "help", "h"]),
   snapshot: new Set([
     "as-of", "num", "type", "category", "domains", "exclude-domains",
-    "highlights", "text", "summary", "json", "help", "h",
+    "highlights", "text", "summary", "cache", "cache-ttl", "json", "help", "h",
   ]),
   decide: new Set([
     "num", "type", "domain", "prompt", "question", "decisions-file",
-    "preset", "domains", "exclude-domains", "json", "help", "h",
+    "preset", "domains", "exclude-domains", "persist", "json", "help", "h",
   ]),
-  diff: new Set(["as-of", "num", "type", "domains", "exclude-domains", "json", "help", "h"]),
-  eval: new Set(["json", "help", "h"]),
+  diff: new Set(["as-of", "num", "type", "domains", "exclude-domains", "persist", "json", "help", "h"]),
+  eval: new Set(["judge", "model", "gateway", "persist", "json", "help", "h"]),
   "mcp-install": new Set(["tools", "with-key", "json", "help", "h"]),
 };
+
+const SIGNAL_SUBCOMMAND_FLAGS = {
+  analyze: new Set([
+    "num", "type", "as-of", "domains", "exclude-domains",
+    "model", "gateway", "cache", "cache-ttl", "persist", "json", "help", "h",
+  ]),
+};
+
+const CACHE_SUBCOMMAND_FLAGS = {
+  status: new Set(["json", "help", "h"]),
+  get: new Set(["json", "help", "h"]),
+  set: new Set(["ttl", "json", "help", "h"]),
+  del: new Set(["json", "help", "h"]),
+  "vector-upsert": new Set(["id", "data", "metadata", "json", "help", "h"]),
+  "vector-query": new Set(["top-k", "json", "help", "h"]),
+};
+
+const DB_SUBCOMMAND_FLAGS = {
+  init: new Set(["json", "help", "h"]),
+  history: new Set(["table", "limit", "json", "help", "h"]),
+};
+
+const DOCTOR_FLAGS = new Set(["json", "help", "h"]);
+const SERVE_FLAGS = new Set(["port", "host", "help", "h"]);
 
 const EXA_SUBCOMMAND_HELP = {
   search: `heyalgo exa search — Live AI web search powered by Exa (requires EXA_API_KEY)
@@ -338,10 +400,15 @@ export function parseFlags(argv) {
 }
 
 function printHelp(out = process.stdout) {
-  out.write(`heyalgo — Official HeyAlgo CLI, Exa AI Search Tools & MCP Installer
+  out.write(`heyalgo — Official HeyAlgo CLI, Open-Source AI Agent Stack & MCP Installer
 
 Usage:
   npx heyalgo exa <subcommand>       Native Exa Search, Contents, Snapshot, Decisions & Evals (BYOK, no login)
+  npx heyalgo signal analyze <q>     OpenAI / Neon AI Gateway buying-signal synthesis grounded in Exa search
+  npx heyalgo cache <subcommand>     Upstash Redis REST caching & Upstash Vector semantic signal store
+  npx heyalgo db <init|history>      Neon Serverless Postgres HTTP SQL schema & run history
+  npx heyalgo doctor [--json]        Inspect local runtime & configured OSS stack integrations (no secrets)
+  npx heyalgo serve [--port 8080]    Run self-hosted Railway-ready Signal Worker HTTP API & status dashboard
   npx heyalgo check <domain>         Audit any domain's MX/SPF/DMARC/DKIM free (no login)
   npx heyalgo play [slug]            Browse or inspect signal outbound playbooks (no login)
   npx heyalgo login                  Connect your HeyAlgo account & auto-install MCP
@@ -351,10 +418,13 @@ Usage:
   npx heyalgo call <tool> [json]     Invoke any HeyAlgo MCP tool directly
   npx heyalgo logout                 Remove stored local credentials
 
-Run \`npx heyalgo exa --help\` for all Exa AI web search, Snapshot, Decisions, diff, eval, and MCP commands.
+Run \`npx heyalgo exa --help\`, \`signal --help\`, \`cache --help\`, \`db --help\`, or \`serve --help\` for details.
 
 Options:
   --json                 Machine-readable JSON output (ideal for AI agents)
+  --cache                Cache Exa search/snapshot results in Upstash Redis (requires UPSTASH_REDIS_REST_*)
+  --persist neon         Persist diff, decision, eval, or signal runs into Neon Postgres (NEON_DATABASE_URL)
+  --judge openai         Add OpenAI / Neon AI Gateway LLM-as-Judge scoring to \`exa eval\`
   --segment <name>       Filter playbooks by segment (saas, agency, recruiting)
   --client <name>        Agent name shown during login (default: "HeyAlgo CLI")
   --tier <planId>        Plan ID for upgrade (default: team-20000 for $50/mo)
@@ -781,31 +851,47 @@ async function cmdExa(positional, flags, io) {
     if (sub === "snapshot" && !asOf) {
       throw new Error("Missing required --as-of YYYY-MM-DD flag for `heyalgo exa snapshot`.");
     }
-    const res = await exaSearch(
-      query,
-      {
-        numResults: flags.num,
-        type: flags.type,
-        category: flags.category,
-        includeDomains: parseCsvList(flags.domains, "--domains"),
-        excludeDomains: parseCsvList(flags["exclude-domains"], "--exclude-domains"),
-        startPublishedDate: flags.since,
-        endPublishedDate: flags.until,
-        snapshotAsOf: asOf,
-        highlights: flags.highlights,
-        text: flags.text === true,
-        summary: flags.summary === true,
-      },
-      ctx,
-    );
+    const searchOpts = {
+      numResults: flags.num,
+      type: flags.type,
+      category: flags.category,
+      includeDomains: parseCsvList(flags.domains, "--domains"),
+      excludeDomains: parseCsvList(flags["exclude-domains"], "--exclude-domains"),
+      startPublishedDate: flags.since,
+      endPublishedDate: flags.until,
+      snapshotAsOf: asOf,
+      highlights: flags.highlights,
+      text: flags.text === true,
+      summary: flags.summary === true,
+    };
+    let res;
+    let cacheMeta = null;
+    if (flags.cache === true) {
+      const ttlSeconds = parseCacheTtl(flags["cache-ttl"], DEFAULT_CACHE_TTL_SECONDS);
+      const cached = await withUpstashCache(
+        {
+          namespace: `exa:${sub}`,
+          payload: { query, ...searchOpts },
+          ttlSeconds,
+          compute: () => exaSearch(query, searchOpts, ctx),
+        },
+        ctx,
+      );
+      res = cached.value;
+      cacheMeta = { provider: "upstash", hit: cached.hit, key: cached.key, ttlSeconds };
+    } else {
+      res = await exaSearch(query, searchOpts, ctx);
+    }
     if (flags.json) {
-      io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      const payload = cacheMeta ? { ...res, cache: cacheMeta } : res;
+      io.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
       return 0;
     }
     const label = res.snapshotAsOf
       ? `Exa Snapshot (${res.snapshotAsOf}): ${res.query}`
       : `Exa Search (${res.type}): ${res.query}`;
-    writeSearchResultsText(io.stdout, res, label, { fullText: flags.text === true });
+    const cacheTag = cacheMeta ? ` [Upstash cache: ${cacheMeta.hit ? "HIT" : "MISS"}]` : "";
+    writeSearchResultsText(io.stdout, res, `${label}${cacheTag}`, { fullText: flags.text === true });
     return 0;
   }
 
@@ -862,13 +948,25 @@ async function cmdExa(positional, flags, io) {
       },
       ctx,
     );
+    let persisted = null;
+    if (flags.persist !== undefined) {
+      if (String(flags.persist).trim().toLowerCase() !== "neon") {
+        throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+      }
+      const saved = await neonSaveDecision(
+        { query: res.query, domain: flags.domain || null, answers: res.answers, payload: res },
+        ctx,
+      );
+      persisted = { provider: "neon", id: saved.id };
+    }
     if (flags.json) {
-      io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      io.stdout.write(`${JSON.stringify(persisted ? { ...res, persisted } : res, null, 2)}\n`);
       return 0;
     }
     io.stdout.write(`\nExa Decisions: ${res.query}\n`);
     const cost = res.costDollars?.total != null ? ` · $${res.costDollars.total}` : "";
-    io.stdout.write(`Sources: ${res.results.length}${cost}\n\n`);
+    const persistTag = persisted ? ` · saved to Neon (#${persisted.id ?? "ok"})` : "";
+    io.stdout.write(`Sources: ${res.results.length}${cost}${persistTag}\n\n`);
     for (const [k, ans] of Object.entries(res.answers)) {
       const labelNote = /^q\d+$/.test(k) && res.questions?.[k] ? `  # ${res.questions[k]}` : "";
       io.stdout.write(`${formatDecisionAnswer(k, ans)}${labelNote}\n`);
@@ -895,13 +993,25 @@ async function cmdExa(positional, flags, io) {
       },
       ctx,
     );
+    let persisted = null;
+    if (flags.persist !== undefined) {
+      if (String(flags.persist).trim().toLowerCase() !== "neon") {
+        throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+      }
+      const saved = await neonSaveSnapshot(
+        { kind: "diff", query: res.query, asOf: res.asOf, summary: res.summary, payload: res },
+        ctx,
+      );
+      persisted = { provider: "neon", id: saved.id };
+    }
     if (flags.json) {
-      io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      io.stdout.write(`${JSON.stringify(persisted ? { ...res, persisted } : res, null, 2)}\n`);
       return 0;
     }
     io.stdout.write(`\nExa Temporal Diff: "${res.query}" (live vs. ${res.asOf})\n`);
+    const persistTag = persisted ? ` · saved to Neon (#${persisted.id ?? "ok"})` : "";
     io.stdout.write(
-      `Summary: +${res.summary.addedCount} added · ~${res.summary.changedCount} changed · -${res.summary.removedCount} removed · =${res.summary.unchangedCount} unchanged\n\n`,
+      `Summary: +${res.summary.addedCount} added · ~${res.summary.changedCount} changed · -${res.summary.removedCount} removed · =${res.summary.unchangedCount} unchanged${persistTag}\n\n`,
     );
     if (res.added.length) {
       io.stdout.write("Added since snapshot:\n");
@@ -955,22 +1065,64 @@ async function cmdExa(positional, flags, io) {
       }
       throw new Error(`Could not load eval suite: ${err instanceof Error ? err.message : String(err)}`);
     }
-    const report = await runExaEval(suite, ctx);
+    const judgeMode = flags.judge !== undefined ? String(flags.judge).trim().toLowerCase() : null;
+    if (judgeMode && judgeMode !== "openai" && judgeMode !== "neon") {
+      throw new Error(`Unsupported --judge "${flags.judge}". Use "openai" or "neon".`);
+    }
+    const evalCtx = judgeMode
+      ? {
+          ...ctx,
+          judgeCase: (info) =>
+            judgeEvalCase(
+              {
+                ...info,
+                model: flags.model || DEFAULT_OPENAI_MODEL,
+                gateway: flags.gateway || (judgeMode === "neon" ? "neon" : "openai"),
+              },
+              ctx,
+            ),
+        }
+      : ctx;
+    const report = await runExaEval(suite, evalCtx);
+    if (judgeMode) {
+      const scores = report.cases.map((c) => c.judge?.overall).filter((n) => typeof n === "number");
+      const avgScore = scores.length
+        ? Number((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1))
+        : null;
+      report.judge = {
+        provider: flags.gateway || (judgeMode === "neon" ? "neon" : "openai"),
+        model: flags.model || DEFAULT_OPENAI_MODEL,
+        avgScore,
+      };
+    }
+    if (flags.persist !== undefined) {
+      if (String(flags.persist).trim().toLowerCase() !== "neon") {
+        throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+      }
+      const saved = await neonSaveEvalRun(report, ctx);
+      report.persisted = { provider: "neon", id: saved.id };
+    }
     if (flags.json) {
       io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
       return report.failed === 0 ? 0 : 1;
     }
     io.stdout.write(`\n${report.suite}\n`);
     const costText = report.totalCostDollars !== null ? ` · $${report.totalCostDollars}` : "";
+    const judgeText = report.judge?.avgScore != null ? ` · LLM Judge ${report.judge.avgScore}/100 (${report.judge.model})` : "";
+    const persistText = report.persisted ? ` · saved to Neon (#${report.persisted.id ?? "ok"})` : "";
     io.stdout.write(
-      `Pass: ${report.passed}/${report.totalCases} (${Math.round(report.passRate * 100)}%) · p50 ${report.p50LatencyMs}ms · p95 ${report.p95LatencyMs}ms${costText}\n\n`,
+      `Pass: ${report.passed}/${report.totalCases} (${Math.round(report.passRate * 100)}%) · p50 ${report.p50LatencyMs}ms · p95 ${report.p95LatencyMs}ms${costText}${judgeText}${persistText}\n\n`,
     );
     for (const c of report.cases) {
       const badge = c.passed ? "PASS" : "FAIL";
       const resultWord = c.resultCount === 1 ? "result" : "results";
+      const jSuffix = c.judge ? ` · judge ${c.judge.overall}/100` : "";
       io.stdout.write(
-        `  [${badge}] ${c.id.padEnd(28)} (${c.mode}, ${c.resultCount} ${resultWord}, ${c.latencyMs}ms)\n`,
+        `  [${badge}] ${c.id.padEnd(28)} (${c.mode}, ${c.resultCount} ${resultWord}, ${c.latencyMs}ms${jSuffix})\n`,
       );
+      if (c.judge?.rationale) {
+        io.stdout.write(`         judge: ${c.judge.rationale}\n`);
+      }
       for (const fail of c.failures) {
         io.stdout.write(`         - ${fail}\n`);
       }
@@ -1020,6 +1172,357 @@ async function cmdExa(positional, flags, io) {
   throw new Error(`Unhandled exa subcommand: "${sub}".`);
 }
 
+function printSignalHelp(out = process.stdout) {
+  out.write(`heyalgo signal — OpenAI & Neon AI Gateway buying-signal synthesis grounded in Exa search
+
+Usage:
+  npx heyalgo signal analyze <query> [options]
+
+Options:
+  -n, --num <1-100>            Exa evidence results (default: 5)
+  --type <mode>                Exa search mode (default: auto)
+  --as-of <YYYY-MM-DD>         Pin evidence search to an Exa Snapshot date
+  --domains <a.com,b.com>      Restrict evidence domains
+  --exclude-domains <x.com>    Exclude domains
+  --model <name>               Model ID (default: ${DEFAULT_OPENAI_MODEL})
+  --gateway <openai|neon>      Inference provider (default: openai; "neon" uses Neon AI Gateway)
+  --cache                      Cache Exa search evidence in Upstash Redis
+  --cache-ttl <seconds>        Upstash Redis TTL in seconds (default: ${DEFAULT_CACHE_TTL_SECONDS})
+  --persist neon               Persist synthesized signal snapshot to Neon Postgres
+  --json                       Machine-readable JSON output
+`);
+}
+
+async function cmdSignal(positional, flags, io) {
+  const [sub, ...rest] = positional;
+  if (!sub || sub === "help" || flags.help || flags.h) {
+    printSignalHelp(io.stdout);
+    return 0;
+  }
+  if (!Object.hasOwn(SIGNAL_SUBCOMMAND_FLAGS, sub)) {
+    throw new Error(`Unknown signal subcommand: "${sub}". Valid: analyze. Run \`npx heyalgo signal --help\`.`);
+  }
+  assertAllowedFlags(flags, SIGNAL_SUBCOMMAND_FLAGS[sub], `heyalgo signal ${sub}`);
+
+  const query = rest.join(" ").trim();
+  if (!query) {
+    throw new Error("Usage: npx heyalgo signal analyze <query> [--model gpt-4.1-mini] [--gateway openai|neon] [--json]");
+  }
+  const ctx = { env: io.env, fetchImpl: io.fetchImpl, todayUtc: io.todayUtc };
+  const searchOpts = {
+    numResults: flags.num ?? 5,
+    type: flags.type,
+    snapshotAsOf: flags["as-of"],
+    includeDomains: parseCsvList(flags.domains, "--domains"),
+    excludeDomains: parseCsvList(flags["exclude-domains"], "--exclude-domains"),
+  };
+
+  let searchRes;
+  let cacheMeta = null;
+  if (flags.cache === true) {
+    const ttlSeconds = parseCacheTtl(flags["cache-ttl"], DEFAULT_CACHE_TTL_SECONDS);
+    const cached = await withUpstashCache(
+      {
+        namespace: "signal:evidence",
+        payload: { query, ...searchOpts },
+        ttlSeconds,
+        compute: () => exaSearch(query, searchOpts, ctx),
+      },
+      ctx,
+    );
+    searchRes = cached.value;
+    cacheMeta = { provider: "upstash", hit: cached.hit, key: cached.key, ttlSeconds };
+  } else {
+    searchRes = await exaSearch(query, searchOpts, ctx);
+  }
+
+  const analysis = await analyzeSignals(
+    {
+      query,
+      asOf: flags["as-of"] || null,
+      evidence: searchRes.results || [],
+      model: flags.model || DEFAULT_OPENAI_MODEL,
+      gateway: flags.gateway || "openai",
+    },
+    ctx,
+  );
+
+  let persisted = null;
+  if (flags.persist !== undefined) {
+    if (String(flags.persist).trim().toLowerCase() !== "neon") {
+      throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+    }
+    const saved = await neonSaveSnapshot(
+      {
+        kind: "signal_analysis",
+        query: analysis.query,
+        asOf: analysis.asOf,
+        summary: { confidence: analysis.confidence, signalCount: analysis.signals.length },
+        payload: analysis,
+      },
+      ctx,
+    );
+    persisted = { provider: "neon", id: saved.id };
+  }
+
+  const finalPayload = {
+    ...analysis,
+    ...(cacheMeta ? { cache: cacheMeta } : {}),
+    ...(persisted ? { persisted } : {}),
+  };
+
+  if (flags.json) {
+    io.stdout.write(`${JSON.stringify(finalPayload, null, 2)}\n`);
+    return 0;
+  }
+
+  io.stdout.write(`\nSignal Analysis (${analysis.provider}/${analysis.model}, ${analysis.latencyMs}ms)\n`);
+  io.stdout.write(`Summary: ${analysis.summary || "(none)"} (confidence ${Math.round(analysis.confidence * 100)}%)\n`);
+  if (analysis.recommendedAction) {
+    io.stdout.write(`Action:  ${analysis.recommendedAction}\n`);
+  }
+  if (cacheMeta) io.stdout.write(`Cache:   Upstash ${cacheMeta.hit ? "HIT" : "MISS"}\n`);
+  if (persisted) io.stdout.write(`Neon:    Saved snapshot #${persisted.id ?? "ok"}\n`);
+  if (analysis.signals.length) {
+    io.stdout.write("\nSignals:\n");
+    for (const s of analysis.signals) {
+      io.stdout.write(`  - [${s.urgency.toUpperCase()} / ${s.category}] ${s.title}\n`);
+      if (s.reason) io.stdout.write(`    ${s.reason}\n`);
+      if (s.evidenceUrl) io.stdout.write(`    ${s.evidenceUrl}\n`);
+    }
+  }
+  return 0;
+}
+
+function printCacheHelp(out = process.stdout) {
+  out.write(`heyalgo cache — Zero-dependency Upstash Redis & Upstash Vector REST commands
+
+Requires UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (and UPSTASH_VECTOR_REST_* for vector commands).
+
+Usage:
+  npx heyalgo cache status [--json]
+  npx heyalgo cache get <key> [--json]
+  npx heyalgo cache set <key> <value> [--ttl 3600] [--json]
+  npx heyalgo cache del <key> [--json]
+  npx heyalgo cache vector-upsert --id <id> --data <text> [--metadata '{"company":"Acme"}'] [--json]
+  npx heyalgo cache vector-query <query> [--top-k 5] [--json]
+`);
+}
+
+async function cmdCache(positional, flags, io) {
+  const [sub, ...rest] = positional;
+  if (!sub || sub === "help" || flags.help || flags.h) {
+    printCacheHelp(io.stdout);
+    return 0;
+  }
+  if (!Object.hasOwn(CACHE_SUBCOMMAND_FLAGS, sub)) {
+    throw new Error(`Unknown cache subcommand: "${sub}". Run \`npx heyalgo cache --help\`.`);
+  }
+  assertAllowedFlags(flags, CACHE_SUBCOMMAND_FLAGS[sub], `heyalgo cache ${sub}`);
+  const ctx = { env: io.env, fetchImpl: io.fetchImpl };
+
+  if (sub === "status") {
+    const redis = await upstashPing(ctx);
+    let vector = null;
+    if (io.env?.UPSTASH_VECTOR_REST_URL && io.env?.UPSTASH_VECTOR_REST_TOKEN) {
+      vector = await upstashVectorInfo(ctx);
+    }
+    const payload = { redis, vector };
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      return redis.ok ? 0 : 1;
+    }
+    io.stdout.write(`Upstash Redis:  ${redis.ok ? "OK" : "FAIL"} (${redis.result}, ${redis.latencyMs}ms)\n`);
+    if (vector) {
+      io.stdout.write(`Upstash Vector: OK (${vector.latencyMs}ms)\n`);
+    } else {
+      io.stdout.write("Upstash Vector: not configured (optional)\n");
+    }
+    return redis.ok ? 0 : 1;
+  }
+
+  if (sub === "get") {
+    const key = rest[0];
+    const value = await upstashGet(key, ctx);
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify({ key, value }, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write(value === null ? "(nil)\n" : `${value}\n`);
+    return 0;
+  }
+
+  if (sub === "set") {
+    const [key, ...valParts] = rest;
+    const value = valParts.join(" ");
+    if (!key || !value) {
+      throw new Error("Usage: npx heyalgo cache set <key> <value> [--ttl 3600]");
+    }
+    const ttl = parseCacheTtl(flags.ttl, DEFAULT_CACHE_TTL_SECONDS);
+    const result = await upstashSet(key, value, ttl, ctx);
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify({ key, ttl, result }, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write(`OK (${key}, ttl ${ttl}s)\n`);
+    return 0;
+  }
+
+  if (sub === "del") {
+    const key = rest[0];
+    const deleted = await upstashDel(key, ctx);
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify({ key, deleted }, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write(`Deleted: ${deleted}\n`);
+    return 0;
+  }
+
+  if (sub === "vector-upsert") {
+    let metadata = {};
+    if (flags.metadata !== undefined) {
+      try {
+        metadata = JSON.parse(String(flags.metadata));
+      } catch {
+        throw new Error("Invalid --metadata JSON.");
+      }
+    }
+    const res = await upstashVectorUpsert({ id: flags.id, data: flags.data, metadata }, ctx);
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write(`Upserted vector "${res.id}" (${res.result})\n`);
+    return 0;
+  }
+
+  if (sub === "vector-query") {
+    const queryText = rest.join(" ").trim();
+    const res = await upstashVectorQuery(queryText, { topK: flags["top-k"] ?? 5 }, ctx);
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write(`\nUpstash Vector matches (${res.matches.length}):\n`);
+    for (const m of res.matches) {
+      io.stdout.write(`  - ${m.id} (score ${typeof m.score === "number" ? m.score.toFixed(3) : "?"})\n`);
+      if (m.data) io.stdout.write(`    ${String(m.data).slice(0, 200)}\n`);
+    }
+    return 0;
+  }
+
+  throw new Error(`Unhandled cache subcommand: "${sub}".`);
+}
+
+function printDbHelp(out = process.stdout) {
+  out.write(`heyalgo db — Zero-dependency Neon Serverless Postgres HTTP SQL commands
+
+Requires NEON_DATABASE_URL (https://neon.com).
+
+Usage:
+  npx heyalgo db init [--json]
+  npx heyalgo db history [--table snapshots|evals|decisions] [--limit 10] [--json]
+`);
+}
+
+async function cmdDb(positional, flags, io) {
+  const [sub] = positional;
+  if (!sub || sub === "help" || flags.help || flags.h) {
+    printDbHelp(io.stdout);
+    return 0;
+  }
+  if (!Object.hasOwn(DB_SUBCOMMAND_FLAGS, sub)) {
+    throw new Error(`Unknown db subcommand: "${sub}". Valid: init, history.`);
+  }
+  assertAllowedFlags(flags, DB_SUBCOMMAND_FLAGS[sub], `heyalgo db ${sub}`);
+  const ctx = { env: io.env, fetchImpl: io.fetchImpl };
+
+  if (sub === "init") {
+    const res = await neonInitSchema(ctx);
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write(`Neon Postgres schema ready on ${res.host}/${res.database} (${res.latencyMs}ms)\n`);
+    io.stdout.write(`Tables: ${res.tables.join(", ")}\n`);
+    return 0;
+  }
+
+  if (sub === "history") {
+    const res = await neonQueryHistory({ table: flags.table || "snapshots", limit: flags.limit ?? 10 }, ctx);
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write(`\nNeon ${res.table} (${res.count} row(s)):\n`);
+    for (const row of res.rows) {
+      io.stdout.write(`  - #${row.id ?? "?"} ${row.query || row.suite || "(record)"} (${row.created_at || ""})\n`);
+    }
+    return 0;
+  }
+
+  throw new Error(`Unhandled db subcommand: "${sub}".`);
+}
+
+async function cmdDoctor(flags, io) {
+  if (flags.help || flags.h) {
+    io.stdout.write("Usage: npx heyalgo doctor [--json]\nInspect Node runtime and configured OSS stack integrations (never prints secrets).\n");
+    return 0;
+  }
+  assertAllowedFlags(flags, DOCTOR_FLAGS, "heyalgo doctor");
+  const integrations = inspectIntegrationStatus(io.env);
+  const report = {
+    version: PKG_VERSION,
+    node: process.version,
+    dependencies: 0,
+    integrations,
+  };
+  if (flags.json) {
+    io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return 0;
+  }
+  io.stdout.write(`\nHeyAlgo CLI v${report.version} (Node ${report.node}, 0 runtime dependencies)\n\n`);
+  for (const [k, ok] of Object.entries(integrations)) {
+    io.stdout.write(`  [${ok ? "OK" : "--"}] ${k}\n`);
+  }
+  return 0;
+}
+
+async function cmdServe(flags, io) {
+  if (flags.help || flags.h) {
+    io.stdout.write(
+      `Usage: npx heyalgo serve [--port 8080] [--host 0.0.0.0]\nRun self-hosted Railway-ready Signal Worker HTTP server.\nSet HEYALGO_SERVER_TOKEN to enable authenticated POST /api/* endpoints.\n`,
+    );
+    return 0;
+  }
+  assertAllowedFlags(flags, SERVE_FLAGS, "heyalgo serve");
+  const rawPort = flags.port ?? io.env?.PORT ?? "8080";
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid --port "${rawPort}". Expected integer 0..65535.`);
+  }
+  const host = String(flags.host ?? io.env?.HOST ?? "0.0.0.0").trim();
+  const server = createSignalServer({ version: PKG_VERSION }, { env: io.env, fetchImpl: io.fetchImpl });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, resolve);
+  });
+  const addr = server.address();
+  const boundPort = typeof addr === "object" && addr ? addr.port : port;
+  io.stdout.write(`HeyAlgo Signal Worker v${PKG_VERSION} listening on http://${host}:${boundPort}\n`);
+  if (typeof io.onServerReady === "function") {
+    io.onServerReady(server, boundPort);
+    return 0;
+  }
+  await new Promise((resolve) => {
+    const shutdown = () => server.close(() => resolve());
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+  return 0;
+}
+
 export async function runCli(
   argv,
   io = { stdout: process.stdout, stderr: process.stderr, env: process.env },
@@ -1042,13 +1545,19 @@ export async function runCli(
     return 0;
   }
 
-  if (!command || command === "help" || (command !== "exa" && (flags.help || flags.h))) {
+  const SUBCOMMAND_HELP_OWNERS = new Set(["exa", "signal", "cache", "db", "doctor", "serve"]);
+  if (!command || command === "help" || (!SUBCOMMAND_HELP_OWNERS.has(command) && (flags.help || flags.h))) {
     printHelp(io.stdout);
     return 0;
   }
 
   try {
     if (command === "exa") return await cmdExa(rest, flags, io);
+    if (command === "signal") return await cmdSignal(rest, flags, io);
+    if (command === "cache") return await cmdCache(rest, flags, io);
+    if (command === "db") return await cmdDb(rest, flags, io);
+    if (command === "doctor") return await cmdDoctor(flags, io);
+    if (command === "serve") return await cmdServe(flags, io);
     if (command === "login") return await cmdLogin(flags, io);
     if (command === "check") return await cmdCheck(rest, flags, io);
     if (command === "play") return await cmdPlay(rest, flags, io);
@@ -1066,6 +1575,11 @@ export async function runCli(
     return 1;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    await captureSentryException(
+      error,
+      { command },
+      { env: io.env, fetchImpl: io.fetchImpl, release: `heyalgo-cli@${PKG_VERSION}` },
+    );
     io.stderr.write(flags.json ? `${JSON.stringify({ error: message })}\n` : `Error: ${message}\n`);
     return 1;
   }
