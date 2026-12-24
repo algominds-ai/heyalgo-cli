@@ -240,6 +240,15 @@ export function writeReportFile(rawPath, content) {
   return abs;
 }
 
+function lstatOrNull(target) {
+  try {
+    return lstatSync(target);
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
 export function writeWorkspaceReportFile(workspaceDir, rawPath, content) {
   if (typeof rawPath !== "string" || !rawPath.trim()) {
     throw new Error("report-path must be a non-empty workspace path.");
@@ -253,9 +262,21 @@ export function writeWorkspaceReportFile(workspaceDir, rawPath, content) {
   if (!relDest || relDest === "." || relDest === ".." || relDest.startsWith(`..${sep}`) || isAbsolute(relDest)) {
     throw new Error("report-path must resolve inside GITHUB_WORKSPACE.");
   }
-  // Walk upward to the deepest existing parent and verify no symlink escapes the workspace root.
+  // Check target directly via lstat (catches dangling symlinks too).
+  const destStat = lstatOrNull(absDest);
+  if (destStat?.isSymbolicLink()) {
+    throw new Error("Refusing to overwrite symlink at report-path.");
+  }
+  // Walk upward to the deepest existing parent using lstat so dangling parent symlinks are caught too.
   let probe = dirname(absDest);
-  while (!existsSync(probe)) {
+  while (true) {
+    const st = lstatOrNull(probe);
+    if (st) {
+      if (st.isSymbolicLink()) {
+        throw new Error("report-path parent directory escapes GITHUB_WORKSPACE via symlink.");
+      }
+      break;
+    }
     const parent = dirname(probe);
     if (parent === probe) break;
     probe = parent;
@@ -264,9 +285,6 @@ export function writeWorkspaceReportFile(workspaceDir, rawPath, content) {
   const probeRel = relative(workspaceRoot, realProbe);
   if (probeRel === ".." || probeRel.startsWith(`..${sep}`) || isAbsolute(probeRel)) {
     throw new Error("report-path parent directory escapes GITHUB_WORKSPACE via symlink.");
-  }
-  if (existsSync(absDest) && lstatSync(absDest).isSymbolicLink()) {
-    throw new Error("Refusing to overwrite symlink at report-path.");
   }
   writeReportFile(absDest, content);
   return { absPath: absDest, relPath: relDest };

@@ -217,6 +217,14 @@ async function githubFetch(url, init, { fetchImpl, token, timeoutMs, sleepImpl, 
         ? Math.min(parsedSeconds * 1000, maxRetryDelayMs)
         : Math.min(2_000, maxRetryDelayMs);
       await sleepImpl(waitMs);
+      // Recheck shared budget/stop signal after sleeping so concurrent quota exhaustion stops the retry.
+      if (typeof canRetry === "function" && !canRetry(null)) {
+        const err = new Error(`GitHub API rate limit hit (${res.status}): aborted delayed retry after shared quota reached reserve.`);
+        err.code = "RATE_LIMITED";
+        err.status = res.status;
+        err.rateLimit = rateLimit;
+        throw err;
+      }
       continue;
     }
 
@@ -339,11 +347,6 @@ async function hydrateRestProfiles(collected, { hydrate, net, rateLimit, reserve
   let latestRateLimit = rateLimit;
 
   const toHydrateCount = Math.min(collected.length, hydrate);
-  if (hydrate > 0 && collected.length > toHydrateCount) {
-    warnings.push(
-      `Hydrated ${toHydrateCount}/${collected.length} profiles (--hydrate ${hydrate}, max ${MAX_HYDRATE}).`,
-    );
-  }
 
   const hydratedProfiles = new Array(collected.length);
   for (let i = 0; i < collected.length; i++) {
@@ -376,6 +379,7 @@ async function hydrateRestProfiles(collected, { hydrate, net, rateLimit, reserve
             reserve,
             canRetry: (rl) => {
               if (rl) latestRateLimit = mergeRateLimit(latestRateLimit, rl);
+              if (stopHydrating) return false;
               if (typeof latestRateLimit?.remaining !== "number") return true;
               // Require strictly > reserve even after accounting for all currently active requests.
               return latestRateLimit.remaining - active.size > reserve;
@@ -477,6 +481,11 @@ async function hydrateRestProfiles(collected, { hydrate, net, rateLimit, reserve
       `Profile hydration failed for ${failedHydrations}/${toHydrateCount} user(s) (succeeded: ${hydratedSuccessCount}); affected profiles scored from partial metadata.`,
     );
   }
+  if (hydrate > 0 && collected.length > toHydrateCount) {
+    warnings.push(
+      `Hydrated ${hydratedSuccessCount}/${collected.length} profiles (--hydrate cap ${hydrate}, max ${MAX_HYDRATE}).`,
+    );
+  }
 
   return {
     profiles: hydratedProfiles,
@@ -515,6 +524,8 @@ async function fetchPublicActivity({ repo, source, limit, since, hydrate, net, r
 
   let stopFetching = false;
   let hitRateLimit = false;
+  let hitScanCap = false;
+  let scanCapReason = null;
   let succeededEndpoints = 0;
   let firstNonRateLimitError = null;
   for (const ep of endpoints) {
@@ -532,6 +543,12 @@ async function fetchPublicActivity({ repo, source, limit, since, hydrate, net, r
       let resp;
       try {
         resp = await githubFetch(ep.buildUrl(page, perPage), { method: "GET", headers: restHeaders }, net);
+        latestRateLimit = mergeRateLimit(latestRateLimit, resp.rateLimit);
+        if (!Array.isArray(resp.data)) {
+          const shapeErr = new Error(`GitHub ${ep.kind}s endpoint returned non-array JSON.`);
+          shapeErr.code = "INVALID_RESPONSE";
+          throw shapeErr;
+        }
       } catch (err) {
         if (err?.rateLimit) {
           latestRateLimit = mergeRateLimit(latestRateLimit, err.rateLimit);
@@ -556,18 +573,6 @@ async function fetchPublicActivity({ repo, source, limit, since, hydrate, net, r
           break;
         }
         throw err;
-      }
-      latestRateLimit = mergeRateLimit(latestRateLimit, resp.rateLimit);
-      if (!Array.isArray(resp.data)) {
-        const shapeErr = new Error(`GitHub ${ep.kind}s endpoint returned non-array JSON.`);
-        shapeErr.code = "INVALID_RESPONSE";
-        if (source === "auto" && (succeededEndpoints > 0 || epSucceeded)) {
-          warnings.push(`Skipped remaining ${ep.kind}s after malformed response.`);
-          partial = true;
-          if (!partialReason) partialReason = shapeErr.message;
-          break;
-        }
-        throw shapeErr;
       }
       if (!epSucceeded) {
         epSucceeded = true;
@@ -603,10 +608,16 @@ async function fetchPublicActivity({ repo, source, limit, since, hydrate, net, r
       if (page === MAX_COMMUNITY_PAGES && collected.length < limit) {
         const capMsg = `Reached ${MAX_COMMUNITY_PAGES}-page community activity scan cap for ${ep.kind}s before filling --limit ${limit}.`;
         warnings.push(capMsg);
-        partial = true;
-        if (!partialReason) partialReason = capMsg;
+        hitScanCap = true;
+        if (!scanCapReason) scanCapReason = capMsg;
       }
     }
+  }
+
+  // Only mark scan cap as partial if total collected profiles still fell short of --limit.
+  if (hitScanCap && collected.length < limit) {
+    partial = true;
+    if (!partialReason) partialReason = scanCapReason;
   }
 
   // If every community endpoint failed with a non-rate-limit error, propagate the error instead of masking an outage.
@@ -858,8 +869,12 @@ export async function fetchStargazers(
   const rawLastPage = parseLastPageFromLink(firstResp.res.headers?.get?.("link"));
   const lastPage = Math.min(rawLastPage, 400);
 
-  if (rawLastPage >= 400) {
-    warnings.push("Unauthenticated GitHub REST stargazer pagination caps at page 400 (40,000 stars); set GITHUB_TOKEN for GraphQL newest-first access.");
+  if (rawLastPage > 400) {
+    const capMsg =
+      "Unauthenticated GitHub REST stargazer pagination caps at page 400 (40,000 stars); newer stargazers beyond page 400 were omitted. Set GITHUB_TOKEN for GraphQL newest-first access.";
+    warnings.push(capMsg);
+    partial = true;
+    partialReason = capMsg;
   }
 
   const collected = [];
@@ -914,8 +929,10 @@ export async function fetchStargazers(
           break;
         }
       }
+      const login = entry?.user?.login || "";
+      if (!login) continue;
       collected.push({
-        login: entry?.user?.login || "",
+        login,
         type: entry?.user?.type || "User",
         starredAt,
         signalSource: "stargazer",

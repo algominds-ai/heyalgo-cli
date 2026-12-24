@@ -195,7 +195,7 @@ export function redactTokens(input, secrets = []) {
     }
   }
   out = out.replace(/https:\/\/hooks\.slack\.com\/services\/[^\s"'`]+/gi, "[REDACTED_SLACK_WEBHOOK]");
-  out = out.replace(/[a-z][a-z0-9+.-]*:\/\/[^/\s"'`@]+:[^/\s"'`@]*@[^\s"'`]+/gi, "[REDACTED_CONNECTION_URL]");
+  out = out.replace(/[a-z][a-z0-9+.-]*:\/\/[^/\s"'`@]+@[^\s"'`]+/gi, "[REDACTED_CONNECTION_URL]");
   out = out.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b/g, "[REDACTED_GITHUB_TOKEN]");
   out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "[REDACTED_GITHUB_TOKEN]");
   out = out.replace(/\bhey_mcp_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_TOKEN]");

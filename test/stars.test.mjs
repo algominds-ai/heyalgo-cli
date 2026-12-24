@@ -1203,4 +1203,113 @@ describe("heyalgo stars — GitHub GraphQL/REST fetching, rate limits, Slack, an
     assert.equal(capped.partial, true);
     assert.match(capped.partialReason || "", /10-page community activity scan cap/);
   });
+
+  test("Round 5 regressions: delayed hydration retry aborts when peer exhausts quota, REST >400 cap marks partial, and token-only userinfo URLs redact cleanly", async () => {
+    // 1. Concurrent hydration: request A hits 429 and sleeps; request B drops remaining to reserve; A must NOT fire a 2nd request
+    let userACalls = 0;
+    let releaseSleep;
+    const sleepPromise = new Promise((r) => { releaseSleep = r; });
+    const concurrentRetry = await fetchStargazers(
+      { repo: "a/b", source: "forks", limit: 2, hydrate: 2 },
+      {
+        env: {},
+        rateLimitReserve: 5,
+        maxRetryDelayMs: 50,
+        sleepImpl: async () => sleepPromise,
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s.includes("/forks?")) {
+            return jsonResponse(
+              [
+                { created_at: "2026-12-24T02:00:00Z", owner: { login: "userA", type: "User" } },
+                { created_at: "2026-12-24T01:00:00Z", owner: { login: "userB", type: "User" } },
+              ],
+              200,
+              { "x-ratelimit-remaining": "10", "x-ratelimit-limit": "60", "x-ratelimit-reset": "1800000000" },
+            );
+          }
+          if (s.endsWith("/users/userA")) {
+            userACalls++;
+            return jsonResponse(
+              { message: "secondary rate limit" },
+              429,
+              { "retry-after": "1", "x-ratelimit-remaining": "9", "x-ratelimit-limit": "60", "x-ratelimit-reset": "1800000000" },
+            );
+          }
+          if (s.endsWith("/users/userB")) {
+            // Peer response hits rate-limit reserve while userA is sleeping, then wakes userA!
+            const resp = jsonResponse(
+              { login: "userB", name: "User B" },
+              200,
+              { "x-ratelimit-remaining": "5", "x-ratelimit-limit": "60", "x-ratelimit-reset": "1800000000" },
+            );
+            queueMicrotask(() => releaseSleep());
+            return resp;
+          }
+          return jsonResponse({}, 404);
+        },
+      },
+    );
+    assert.equal(userACalls, 1, "delayed hydration retry must abort when peer exhausted quota during sleep");
+    assert.equal(concurrentRetry.partial, true);
+
+    // 2. REST lastPage > 400 marks report partial even when --since yields 0 matches on page 400
+    const truncated = await fetchStargazers(
+      { repo: "huge/repo", source: "stargazers", since: "24h", limit: 10, hydrate: 0 },
+      {
+        env: {},
+        nowMs: Date.UTC(2026, 11, 24, 12, 0, 0),
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s.includes("page=1")) {
+            return jsonResponse(
+              [{ starred_at: "2020-01-01T00:00:00Z", user: { login: "old1", type: "User" } }],
+              200,
+              { link: '<https://api.github.com/repos/huge/repo/stargazers?per_page=100&page=650>; rel="last"' },
+            );
+          }
+          return jsonResponse([
+            { starred_at: "2025-01-01T00:00:00Z", user: { login: "mid-star", type: "User" } },
+            { starred_at: "2025-01-02T00:00:00Z", user: null },
+          ]);
+        },
+      },
+    );
+    assert.equal(truncated.partial, true, "REST lastPage > 400 must mark report partial");
+    assert.equal(truncated.profiles.length, 0);
+    assert.match(truncated.partialReason || "", /page 400/);
+
+    // 3. Token-only userinfo URLs (opaque & percent-encoded, no colon) are redacted across every renderer
+    const opaqueUrl = ["https://", "opaqueAccessToken98765", "@example.org/private"].join("");
+    const encodedUrl = ["https://", "tok%2Fsecret%3D1", "@internal-host/api"].join("");
+    const scored = scoreStargazer({
+      login: "userinfo-user",
+      name: `Pat ${opaqueUrl}`,
+      bio: `Founder ${encodedUrl}`,
+      starredAt: "2026-12-24T01:00:00Z",
+    });
+    const rep = buildStarsReport({
+      fetchResult: {
+        repo: { owner: "a", repo: "b", fullName: "a/b", url: "https://github.com/a/b" },
+        mode: "graphql",
+        totalStars: 1,
+        since: null,
+        partial: false,
+        partialReason: null,
+        rateLimit: null,
+        warnings: [],
+        profiles: [scored],
+      },
+      scoredStargazers: [scored],
+    });
+    for (const out of [
+      JSON.stringify(rep),
+      renderStarsMarkdown(rep),
+      renderStarsTable(rep),
+      JSON.stringify(buildSlackDigestPayload(rep)),
+    ]) {
+      assert.ok(!out.includes("opaqueAccessToken98765"), "token-only userinfo URL must be redacted");
+      assert.ok(!out.includes("tok%2Fsecret%3D1"), "percent-encoded userinfo URL must be redacted");
+    }
+  });
 });
