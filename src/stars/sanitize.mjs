@@ -100,9 +100,8 @@ export function parseSinceWindow(raw, nowMs = Date.now()) {
   throw new Error(`Invalid --since "${cleanText(text, 40)}". Expected e.g. "24h", "7d", or "YYYY-MM-DD".`);
 }
 
-export function cleanText(value, maxLength = 160) {
-  if (value === null || value === undefined) return "";
-  const cleaned = String(value)
+function stripUnsafeWithoutTruncating(value) {
+  return String(value)
     .replace(ANSI_OSC_RE, "")
     .replace(ANSI_CSI_RE, "")
     .replace(BIDI_RE, "")
@@ -111,15 +110,23 @@ export function cleanText(value, maxLength = 160) {
     .normalize("NFC")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function cleanText(value, maxLength = 160) {
+  if (value === null || value === undefined) return "";
+  const cleaned = stripUnsafeWithoutTruncating(value);
   if (cleaned.length <= maxLength) return cleaned;
   return `${cleaned.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
 }
 
 export function sanitizeProfileText(value, maxLength = 160) {
   if (value === null || value === undefined) return "";
-  // Redact embedded emails and tokens BEFORE truncating so partial secrets cannot leak.
-  const redacted = redactTokens(String(value)).replace(EMAIL_RE, "[REDACTED_EMAIL]");
-  return cleanText(redacted, maxLength);
+  // Strip ANSI/control/bidi FIRST (without truncating) so invisible chars cannot split
+  // an email or token past redaction, then redact, then truncate.
+  const normalized = stripUnsafeWithoutTruncating(value);
+  const redacted = redactTokens(normalized).replace(EMAIL_RE, "[REDACTED_EMAIL]");
+  if (redacted.length <= maxLength) return redacted;
+  return `${redacted.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
 }
 
 export function safeHost(rawUrl) {

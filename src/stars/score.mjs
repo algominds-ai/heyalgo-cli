@@ -196,8 +196,10 @@ export function sortScoredStargazers(items) {
     if (b.score !== a.score) return b.score - a.score;
     const aIso = a.activityAt || a.starredAt;
     const bIso = b.activityAt || b.starredAt;
-    const aTime = aIso ? Date.parse(aIso) : 0;
-    const bTime = bIso ? Date.parse(bIso) : 0;
+    const aParsed = aIso ? Date.parse(aIso) : NaN;
+    const bParsed = bIso ? Date.parse(bIso) : NaN;
+    const aTime = Number.isFinite(aParsed) ? aParsed : 0;
+    const bTime = Number.isFinite(bParsed) ? bParsed : 0;
     if (bTime !== aTime) return bTime - aTime;
     return a.login.localeCompare(b.login);
   });

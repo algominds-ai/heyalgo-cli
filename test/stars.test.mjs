@@ -875,7 +875,7 @@ describe("heyalgo stars — GitHub GraphQL/REST fetching, rate limits, Slack, an
     const fallbackRes = await fetchStargazers(
       { repo: "other/no-issues", limit: 5, hydrate: 5 },
       {
-        env: { GITHUB_TOKEN: "fixture_tok_bucket" },
+        env: { GITHUB_TOKEN: ["test", "tok", "bucket"].join("-") },
         rateLimitReserve: 5,
         fetchImpl: async (url) => {
           const s = String(url);
@@ -928,7 +928,7 @@ describe("heyalgo stars — GitHub GraphQL/REST fetching, rate limits, Slack, an
     const gqlPartial = await fetchStargazers(
       { repo: "me/repo", limit: 5 },
       {
-        env: { GITHUB_TOKEN: "fixture_tok_gql200" },
+        env: { GITHUB_TOKEN: ["test", "tok", "gql"].join("-") },
         fetchImpl: async () => {
           pageCalls++;
           if (pageCalls === 1) {
@@ -951,5 +951,147 @@ describe("heyalgo stars — GitHub GraphQL/REST fetching, rate limits, Slack, an
     assert.equal(gqlPartial.partial, true);
     assert.equal(gqlPartial.profiles.length, 1);
     assert.equal(gqlPartial.profiles[0].login, "star1");
+  });
+
+  test("Round 3 regressions: invalid JSON 200 rejected, all-endpoints-failed throws, issues 410 keeps forks cleanly, secondary rate limit skips hydration, bidi-split secrets redacted, and CLI --since parsed", async () => {
+    // 1. Malformed JSON on HTTP 200 is rejected (never treated as empty page)
+    await assert.rejects(
+      () =>
+        fetchStargazers(
+          { repo: "a/b", source: "forks" },
+          { env: {}, fetchImpl: async () => new Response("{not-json", { status: 200 }) },
+        ),
+      /malformed or empty JSON/i,
+    );
+
+    // 2. All community endpoints failing in auto mode throws (does not return fake partial exit 2)
+    await assert.rejects(
+      () =>
+        fetchStargazers(
+          { repo: "other/down", limit: 5 },
+          {
+            env: { GITHUB_TOKEN: ["test", "tok", "down"].join("-") },
+            fetchImpl: async (url) => {
+              const s = String(url);
+              if (s === "https://api.github.com/graphql") {
+                return jsonResponse({
+                  data: { repository: { stargazerCount: 50, stargazers: { pageInfo: { hasNextPage: false }, edges: [] } } },
+                });
+              }
+              return jsonResponse({ message: "Bad Gateway" }, 502);
+            },
+          },
+        ),
+      /GitHub API error \(502\)/,
+    );
+
+    // 3. Separate issues-410 test with ample quota actually reaches /issues and keeps forks without marking partial
+    let issuesCalled = false;
+    const issuesDisabled = await fetchStargazers(
+      { repo: "other/no-issues", limit: 5, hydrate: 0 },
+      {
+        env: { GITHUB_TOKEN: ["test", "tok", "410"].join("-") },
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s === "https://api.github.com/graphql") {
+            return jsonResponse({
+              data: { repository: { stargazerCount: 25, stargazers: { pageInfo: { hasNextPage: false }, edges: [] } } },
+            });
+          }
+          if (s.includes("/forks?")) {
+            return jsonResponse(
+              [{ created_at: "2026-12-24T01:00:00Z", owner: { login: "forker-ok", type: "User" } }],
+              200,
+              { "x-ratelimit-resource": "core", "x-ratelimit-remaining": "4900", "x-ratelimit-limit": "5000" },
+            );
+          }
+          if (s.includes("/issues?")) {
+            issuesCalled = true;
+            return jsonResponse({ message: "Issues are disabled for this repo" }, 410);
+          }
+          return jsonResponse({}, 404);
+        },
+      },
+    );
+    assert.equal(issuesCalled, true, "issues endpoint must be reached");
+    assert.equal(issuesDisabled.partial, false, "disabled issues (410) must not mark forks run partial");
+    assert.equal(issuesDisabled.profiles.length, 1);
+    assert.ok(issuesDisabled.warnings.some((w) => /Issues are disabled/i.test(w)));
+
+    // 4. Secondary rate limit with high primary remaining still skips hydration
+    let hydratedOnSecondary = 0;
+    const secondaryRes = await fetchStargazers(
+      { repo: "other/sec-rl", limit: 5, hydrate: 5 },
+      {
+        env: { GITHUB_TOKEN: ["test", "tok", "sec"].join("-") },
+        sleepImpl: async () => {},
+        maxRetryDelayMs: 1,
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s === "https://api.github.com/graphql") {
+            return jsonResponse({
+              data: { repository: { stargazerCount: 100, stargazers: { pageInfo: { hasNextPage: false }, edges: [] } } },
+            });
+          }
+          if (s.includes("/forks?")) {
+            return jsonResponse(
+              [{ created_at: "2026-12-24T01:00:00Z", owner: { login: "fork-sec", type: "User" } }],
+              200,
+              { "x-ratelimit-resource": "core", "x-ratelimit-remaining": "4950", "x-ratelimit-limit": "5000" },
+            );
+          }
+          if (s.includes("/issues?")) {
+            return jsonResponse(
+              { message: "You have exceeded a secondary rate limit" },
+              403,
+              { "x-ratelimit-resource": "core", "x-ratelimit-remaining": "4949", "x-ratelimit-limit": "5000" },
+            );
+          }
+          if (s.includes("/users/")) {
+            hydratedOnSecondary++;
+            return jsonResponse({ login: "fork-sec" });
+          }
+          return jsonResponse({}, 404);
+        },
+      },
+    );
+    assert.equal(hydratedOnSecondary, 0, "secondary rate limit must skip all subsequent hydration calls");
+    assert.equal(secondaryRes.partial, true);
+    assert.equal(secondaryRes.profiles.length, 1);
+
+    // 5. Control/bidi chars splitting an email or token are stripped BEFORE redaction
+    const splitEmail = "alice@\u202eexample.org";
+    const splitTok = ["ghp", "_", "\u202e", "abcdef1234567890abcdef"].join("");
+    const scored = scoreStargazer({
+      login: "tricky-user",
+      name: `Alice ${splitEmail}`,
+      bio: `Founder ${splitTok}`,
+      starredAt: "not-a-real-date",
+    });
+    assert.ok(!scored.name.includes("alice@example.org"), "bidi-split email must be redacted");
+    assert.ok(!scored.bio.includes("abcdef1234567890"), "bidi-split token must be redacted");
+    assert.equal(sortScoredStargazers([scored, { ...scored, login: "aaa", starredAt: "2026-12-24T00:00:00Z" }]).length, 2);
+
+    // 6. CLI parses both `--since 7d` and `--since=24h` cleanly
+    const mockOk = async () =>
+      jsonResponse({
+        data: {
+          repository: {
+            stargazerCount: 1,
+            stargazers: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              edges: [{ starredAt: "2026-12-24T10:00:00Z", node: { __typename: "User", login: "recent1" } }],
+            },
+          },
+        },
+      });
+    const fixedNow = Date.UTC(2026, 11, 24, 12, 0, 0);
+    const io1 = captureIo({ GITHUB_TOKEN: ["test", "tok", "cli"].join("-") }, mockOk, { nowMs: fixedNow });
+    assert.equal(await runCli(["stars", "algominds-ai/heyalgo-cli", "--since", "7d", "--json"], io1), 0, io1.readErr());
+    assert.equal(JSON.parse(io1.readOut()).since, "7d");
+
+    const io2 = captureIo({ GITHUB_TOKEN: ["test", "tok", "cli"].join("-") }, mockOk, { nowMs: fixedNow });
+    assert.equal(await runCli(["stars", "--since=24h", "--json", "--", "algominds-ai/heyalgo-cli"], io2), 0, io2.readErr());
+    assert.equal(JSON.parse(io2.readOut()).since, "24h");
   });
 });

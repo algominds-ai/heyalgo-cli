@@ -132,10 +132,15 @@ export function renderStarsTable(report) {
 
   if (!report.stargazers.length) {
     if (report.partial && report.summary.fetched === 0) {
-      const resetNote = resetStr ? ` (resets ${resetStr})` : "";
-      lines.push(
-        `0 profiles fetched due to GitHub API rate limit${resetNote}. Set GITHUB_TOKEN (e.g. GITHUB_TOKEN=$(gh auth token)) for 5,000 req/hr access.`,
-      );
+      const isRateLimit = /rate[- ]?limit/i.test(String(report.partialReason || ""));
+      if (isRateLimit) {
+        const resetNote = resetStr ? ` (resets ${resetStr})` : "";
+        lines.push(
+          `0 profiles fetched due to GitHub API rate limit${resetNote}. Set GITHUB_TOKEN (e.g. GITHUB_TOKEN=$(gh auth token)) for 5,000 req/hr access.`,
+        );
+      } else {
+        lines.push(`0 profiles fetched due to an upstream GitHub API error (${cleanText(report.partialReason || "partial failure", 180)}).`);
+      }
     } else {
       lines.push(`No ${src.emptyLabel} matched the current filters.`);
     }
@@ -204,8 +209,11 @@ export function renderStarsMarkdown(report) {
   }
 
   if (!report.stargazers.length) {
+    const isRateLimit = /rate[- ]?limit/i.test(String(report.partialReason || ""));
     const emptyText = report.partial && report.summary.fetched === 0
-      ? "*(0 fetched due to GitHub rate limit; set GITHUB_TOKEN)*"
+      ? isRateLimit
+        ? "*(0 fetched due to GitHub rate limit; set GITHUB_TOKEN)*"
+        : "*(0 fetched due to upstream GitHub API failure)*"
       : `*(no matching ${src.emptyLabel})*`;
     lines.push(
       src.isStargazerMode
