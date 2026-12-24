@@ -189,10 +189,11 @@ export function createSignalServer({ version = "0.4.0" } = {}, ctx = {}) {
       return;
     }
     const path = reqUrl.pathname;
-    const expectedToken = env?.HEYALGO_SERVER_TOKEN?.trim() || "";
-    const isAuthenticated = Boolean(expectedToken && verifyBearerToken(req.headers.authorization, expectedToken));
 
     try {
+      const expectedToken = env?.HEYALGO_SERVER_TOKEN?.trim() || "";
+      const isAuthenticated = Boolean(expectedToken && verifyBearerToken(req.headers.authorization, expectedToken));
+
       if (req.method === "GET" && path === "/health") {
         const showIntegrations = !hideHealthDetails || isAuthenticated;
         sendJson(res, 200, {

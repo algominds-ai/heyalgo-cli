@@ -125,13 +125,14 @@ function extractResponsesApiOutput(parsed, apiKey = "") {
   }
   const output = Array.isArray(parsed.output) ? parsed.output : [];
   for (const item of output) {
+    if (item?.type && item.type !== "message") continue;
     const parts = Array.isArray(item?.content) ? item.content : [];
     for (const part of parts) {
       if (part?.type === "refusal" && typeof part.refusal === "string") {
         const safeRefusal = redactKey(part.refusal, apiKey).slice(0, 160);
         throw new Error(`Model refused structured output request: ${safeRefusal}`);
       }
-      if (typeof part?.text === "string" && part.text.trim()) {
+      if (part?.type === "output_text" && typeof part?.text === "string" && part.text.trim()) {
         return part.text;
       }
     }

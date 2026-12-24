@@ -1,12 +1,21 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 function escapeMdCell(value) {
   return String(value ?? "")
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(/\\/g, "\\\\")
+    .replace(/([|`[\]<>!])/g, "\\$1")
+    .trim();
+}
+
+function escapeMdInlineCode(value) {
+  return String(value ?? "")
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(/`/g, "'")
     .replace(/\|/g, "\\|")
-    .replace(/\r?\n/g, " ")
     .trim();
 }
 
@@ -31,13 +40,13 @@ export function renderEvalMarkdown(report, { generatedAt = new Date().toISOStrin
   const lines = [
     `# ${escapeMdCell(report?.suite || "HeyAlgo Eval Scorecard")}`,
     "",
-    `Generated: \`${escapeMdCell(generatedAt)}\``,
+    `Generated: \`${escapeMdInlineCode(generatedAt)}\``,
     "",
     "| Metric | Value |",
     "|---|---|",
     `| Pass Rate | **${report?.passed ?? 0}/${report?.totalCases ?? 0} (${passPct}%)** |`,
     `| Latency (p50 / p95) | \`${report?.p50LatencyMs ?? 0}ms\` / \`${report?.p95LatencyMs ?? 0}ms\` |`,
-    `| Exa Cost | \`${escapeMdCell(costStr)}\` |`,
+    `| Exa Cost | \`${escapeMdInlineCode(costStr)}\` |`,
     `| LLM Judge | ${escapeMdCell(judgeStr)} |`,
     "",
     "## Case Breakdown",
@@ -58,7 +67,7 @@ export function renderEvalMarkdown(report, { generatedAt = new Date().toISOStrin
     if (c.judge?.error) notesParts.push(`Judge error: ${c.judge.error}`);
     if (Array.isArray(c.failures) && c.failures.length) notesParts.push(c.failures.join("; "));
     lines.push(
-      `| \`${escapeMdCell(c.id)}\` | \`${escapeMdCell(c.mode)}\` | **${status}** | ${c.resultCount ?? 0} | ${c.latencyMs ?? 0}ms | ${escapeMdCell(judgeCell)} | ${escapeMdCell(notesParts.join(" · ") || "ok")} |`,
+      `| \`${escapeMdInlineCode(c.id)}\` | \`${escapeMdInlineCode(c.mode)}\` | **${status}** | ${c.resultCount ?? 0} | ${c.latencyMs ?? 0}ms | ${escapeMdCell(judgeCell)} | ${escapeMdCell(notesParts.join(" · ") || "ok")} |`,
     );
   }
   lines.push("");
@@ -148,8 +157,17 @@ export function renderEvalHtml(report, { generatedAt = new Date().toISOString() 
 </html>`;
 }
 
+const DARWIN_OS_SYMLINKS = new Set(["/var", "/tmp", "/etc"]);
+
+function isWithinAnchor(rel) {
+  return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 function assertNoSymlinkPath(absPath) {
-  const checkLstat = (target) => {
+  const checkLstat = (target, allowDarwinRoot = false) => {
+    if (allowDarwinRoot && process.platform === "darwin" && DARWIN_OS_SYMLINKS.has(target)) {
+      return;
+    }
     let st;
     try {
       st = lstatSync(target);
@@ -162,24 +180,27 @@ function assertNoSymlinkPath(absPath) {
     }
   };
 
-  // Walk segments inside cwd or tmpdir to catch symlinked parent directories without tripping macOS /var -> /private/var.
+  // Prefer walking inside cwd or tmpdir so OS-level parent symlinks above those roots don't false-positive.
   const anchors = [resolve(process.cwd()), resolve(tmpdir())];
-  let walked = false;
   for (const anchor of anchors) {
     const rel = relative(anchor, absPath);
-    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+    if (isWithinAnchor(rel)) {
       let cur = anchor;
-      for (const seg of rel.split(/[\\/]+/).filter(Boolean)) {
+      for (const seg of rel.split(sep).filter(Boolean)) {
         cur = join(cur, seg);
-        checkLstat(cur);
+        checkLstat(cur, false);
       }
-      walked = true;
-      break;
+      return;
     }
   }
-  if (!walked) {
-    checkLstat(dirname(absPath));
-    checkLstat(absPath);
+
+  // Outside cwd/tmpdir, walk every ancestor segment from filesystem root to target.
+  const { root } = parse(absPath);
+  const relFromRoot = relative(root, absPath);
+  let cur = root;
+  for (const seg of relFromRoot.split(sep).filter(Boolean)) {
+    cur = join(cur, seg);
+    checkLstat(cur, true);
   }
 }
 

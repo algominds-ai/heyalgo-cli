@@ -88,6 +88,10 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
             model: "gpt-4.1-mini",
             output: [
               {
+                type: "reasoning",
+                content: [{ type: "reasoning_text", text: "Internal chain of thought (not JSON)" }],
+              },
+              {
                 type: "message",
                 content: [
                   {
@@ -341,7 +345,7 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
 
   test("eval scorecards escape XSS/Markdown, and CLI writes --markdown and --html even when eval fails", async () => {
     const sampleReport = {
-      suite: 'Eval <script>alert(1)</script> | Pipe',
+      suite: 'Eval <script>alert(1)</script> | Pipe ![img](https://evil.invalid/x) `code`',
       totalCases: 1,
       passed: 0,
       failed: 1,
@@ -358,14 +362,18 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
           resultCount: 0,
           latencyMs: 120,
           failures: ["Expected >= 1 result <img onerror=alert(1)>"],
-          judge: { overall: 85, relevance: 85, freshness: 85, actionability: 85, rationale: "Line 1\nLine 2 | pipe" },
+          judge: { overall: 85, relevance: 85, freshness: 85, actionability: 85, rationale: "Line 1\rLine 2 | [link](https://evil.invalid)" },
         },
       ],
     };
 
     const md = renderEvalMarkdown(sampleReport, { generatedAt: "2026-12-24T00:00:00Z" });
     assert.match(md, /\\\| Pipe/);
+    assert.match(md, /\\!\\\[img\\\]/);
+    assert.match(md, /\\<script\\>/);
+    assert.match(md, /\\\[link\\\]/);
     assert.match(md, /gpt-4\.1-mini via responses/);
+    assert.ok(!md.includes("\r"));
     assert.ok(!md.includes("Line 1\nLine 2"));
 
     const html = renderEvalHtml(sampleReport, { generatedAt: "2026-12-24T00:00:00Z" });
@@ -419,14 +427,20 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
       assert.equal(existsSync(danglingTarget), false);
 
       const outsideDir = join(tmp, "outside-dir");
-      mkdirSync(outsideDir, { recursive: true });
-      const linkedDir = join(tmp, "linked-dir");
+      mkdirSync(join(outsideDir, "deep"), { recursive: true });
+      const linkedDir = join(tmp, "..reports", "linked-dir");
+      mkdirSync(join(tmp, "..reports"), { recursive: true });
       symlinkSync(outsideDir, linkedDir);
       assert.throws(
-        () => writeReportFile(join(linkedDir, "nested.md"), "pwned"),
+        () => writeReportFile(join(linkedDir, "deep", "nested.md"), "pwned"),
         /Refusing to write report through symlink/,
       );
-      assert.equal(existsSync(join(outsideDir, "nested.md")), false);
+      assert.equal(existsSync(join(outsideDir, "deep", "nested.md")), false);
+
+      // Legitimate dot-prefixed directory without symlinks works cleanly
+      const dotDirReport = join(tmp, "..reports", "real-sub", "ok.md");
+      writeReportFile(dotDirReport, "# ok\n");
+      assert.equal(readFileSync(dotDirReport, "utf8"), "# ok\n");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -441,12 +455,18 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
 
     const cyclic = { ok: true };
     cyclic.self = cyclic;
+    const sharedDag = { tag: "shared-node" };
+    const nestedErr = new Error(`boom ${syntheticKey}`);
+    nestedErr.name = `CustomErr_${syntheticKey}`;
     const scrubbed = scrubValue(
       {
         nested: {
           list: [`leak ${syntheticKey}`, { token: "raw-bearer-tok", openaiApiKey: "raw-camel-key", userToken: "raw-user-tok", ok: true }],
           dbUrl: "postgresql://u:pw@host/db",
+          err: nestedErr,
         },
+        sharedA: sharedDag,
+        sharedB: sharedDag,
         cyclic,
       },
       env,
@@ -460,6 +480,9 @@ describe("v0.4.0 OpenAI Responses API, Codex helpers, scorecards, and hardening"
     assert.equal(scrubbed.nested.list[1].openaiApiKey, "[REDACTED]");
     assert.equal(scrubbed.nested.list[1].userToken, "[REDACTED]");
     assert.equal(scrubbed.nested.list[1].ok, true);
+    assert.match(scrubbed.nested.err.name, /REDACTED/);
+    assert.deepEqual(scrubbed.sharedA, { tag: "shared-node" });
+    assert.deepEqual(scrubbed.sharedB, { tag: "shared-node" });
     assert.equal(scrubbed.cyclic.self, "[Circular]");
 
     let sentryCalls = 0;
