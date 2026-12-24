@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { runCli } from "../src/cli.mjs";
-import { fetchStargazers, parseLastPageFromLink } from "../src/stars/github.mjs";
+import { writeWorkspaceReportFile } from "../src/report.mjs";
+import { fetchStargazers, mergeRateLimit, parseLastPageFromLink } from "../src/stars/github.mjs";
 import { buildStarsReport, renderStarsMarkdown, renderStarsTable } from "../src/stars/render.mjs";
-import { cleanText, mdEscape, parseGitHubRepo, parseSinceWindow, redactTokens, safeHost, slackEscape } from "../src/stars/sanitize.mjs";
+import { cleanText, mdEscape, parseGitHubRepo, parseSinceWindow, redactTokens, safeHost, sanitizeProfileText, slackEscape, slackPlainText } from "../src/stars/sanitize.mjs";
 import { SCORING_VERSION, scoreStargazer, sortScoredStargazers } from "../src/stars/score.mjs";
 import { buildSlackDigestPayload, postSlackDigest, validateSlackWebhook } from "../src/stars/slack.mjs";
 
@@ -515,5 +516,348 @@ describe("heyalgo stars — GitHub GraphQL/REST fetching, rate limits, Slack, an
     assert.equal(pkg.dependencies, undefined, "heyalgo-cli must keep 0 runtime dependencies");
     assert.ok(pkg.files.includes("actions"));
     assert.ok(pkg.files.includes("templates"));
+  });
+
+  test("parseGitHubRepo stateless control-char check rejects back-to-back long then short control inputs", () => {
+    assert.throws(() => parseGitHubRepo("a".repeat(50) + "\n/repo"), /Invalid repository/);
+    assert.throws(() => parseGitHubRepo("a\nb/c"), /Invalid repository/);
+    assert.throws(() => parseGitHubRepo("a/b\x00"), /Invalid repository/);
+  });
+
+  test("quiet --since window returns empty GraphQL result without triggering restricted-stargazers fallback", async () => {
+    const fixedNow = Date.UTC(2026, 11, 24, 12, 0, 0);
+    const seenUrls = [];
+    const result = await fetchStargazers(
+      { repo: "algominds-ai/heyalgo-cli", since: "24h", limit: 10 },
+      {
+        env: { GITHUB_TOKEN: "fixture_tok_quiet" },
+        nowMs: fixedNow,
+        fetchImpl: async (url) => {
+          seenUrls.push(String(url));
+          return jsonResponse({
+            data: {
+              repository: {
+                stargazerCount: 200,
+                stargazers: {
+                  pageInfo: { hasNextPage: true, endCursor: "c1" },
+                  edges: [
+                    {
+                      starredAt: "2026-12-01T00:00:00Z", // older than 24h
+                      node: { __typename: "User", login: "old-star" },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        },
+      },
+    );
+    assert.equal(result.mode, "graphql");
+    assert.equal(result.profiles.length, 0);
+    assert.equal(result.warnings.length, 0);
+    assert.deepEqual(seenUrls, ["https://api.github.com/graphql"]);
+  });
+
+  test("community fallback preserves collected forks on secondary rate limit, paginates, and renders source-aware Markdown/Slack/table", async () => {
+    const fixedNow = Date.UTC(2026, 11, 24, 12, 0, 0);
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (s === "https://api.github.com/graphql") {
+        return jsonResponse({
+          data: {
+            repository: {
+              stargazerCount: 500,
+              stargazers: { pageInfo: { hasNextPage: false, endCursor: null }, edges: [] },
+            },
+          },
+        });
+      }
+      if (s.includes("/forks?")) {
+        return jsonResponse(
+          [{ created_at: "2026-12-24T05:00:00Z", owner: { login: "fork-exec", type: "User" } }],
+          200,
+          { "x-ratelimit-remaining": "40", "x-ratelimit-limit": "60" },
+        );
+      }
+      if (s.includes("/issues?")) {
+        return jsonResponse(
+          { message: "API rate limit exceeded" },
+          403,
+          { "x-ratelimit-remaining": "0", "x-ratelimit-limit": "60" },
+        );
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const io = captureIo({ GITHUB_TOKEN: "fixture_tok_rl" }, mockFetch, {
+      nowMs: fixedNow,
+      sleepImpl: async () => {},
+      maxRetryDelayMs: 1,
+    });
+    const code = await runCli(["stars", "other/repo", "--limit", "5", "--hydrate", "0", "--json"], io);
+    assert.equal(code, 2, "must retain fork results and exit 2 on rate-limited issues fallback");
+    const parsed = JSON.parse(io.readOut());
+    assert.equal(parsed.mode, "rest-community");
+    assert.equal(parsed.partial, true);
+    assert.equal(parsed.stargazers.length, 1);
+    assert.equal(parsed.stargazers[0].login, "fork-exec");
+    assert.equal(parsed.stargazers[0].signalSource, "fork");
+
+    // Source-aware Table, Markdown, and Slack output never mislabels community fallback as stargazers
+    const table = renderStarsTable(parsed);
+    assert.match(table, /GitHub Community Signal Monitor/);
+    assert.match(table, /via fork/);
+    const md = renderStarsMarkdown(parsed);
+    assert.match(md, /GitHub Community Signal Report/);
+    assert.match(md, /Ranked Community Contributors/);
+    assert.match(md, /\| Score \| Tier \| Source \| Handle \|/);
+    assert.match(md, /restricts stargazer lists/i);
+    const slack = buildSlackDigestPayload(parsed);
+    assert.match(slack.text, /GitHub Community Signals/);
+    assert.match(JSON.stringify(slack.blocks), /community contributor\(s\)/);
+    assert.match(JSON.stringify(slack.blocks), /\[fork\]/);
+    assert.match(JSON.stringify(slack.blocks), /restricts stargazer lists/i);
+
+    // Community pagination fetches page 2 when page 1 has duplicates / fewer unique actors than limit
+    let pageCalls = 0;
+    const paged = await fetchStargazers(
+      { repo: "other/repo", source: "forks", limit: 3, hydrate: 0 },
+      {
+        env: {},
+        nowMs: fixedNow,
+        fetchImpl: async (url) => {
+          pageCalls++;
+          const u = String(url);
+          if (u.includes("page=1")) {
+            return jsonResponse([
+              { created_at: "2026-12-24T05:00:00Z", owner: { login: "dup", type: "User" } },
+              { created_at: "2026-12-24T04:00:00Z", owner: { login: "dup", type: "User" } },
+              { created_at: "2026-12-24T03:00:00Z", owner: { login: "u2", type: "User" } },
+            ]);
+          }
+          if (u.includes("page=2")) {
+            return jsonResponse([
+              { created_at: "2026-12-24T02:00:00Z", owner: { login: "u3", type: "User" } },
+            ]);
+          }
+          return jsonResponse([]);
+        },
+      },
+    );
+    assert.equal(pageCalls, 2);
+    assert.deepEqual(paged.profiles.map((p) => p.login), ["dup", "u2", "u3"]);
+  });
+
+  test("HTTP 403 permission error is not mislabelled as rate limit, and hydration 500/timeout marks report partial with warning", async () => {
+    await assert.rejects(
+      () =>
+        fetchStargazers(
+          { repo: "org/private", source: "stargazers" },
+          {
+            env: { GITHUB_TOKEN: "fixture_tok_perm" },
+            fetchImpl: async () =>
+              jsonResponse(
+                { message: "Resource not accessible by integration" },
+                403,
+                { "x-ratelimit-remaining": "4999", "x-ratelimit-limit": "5000" },
+              ),
+          },
+        ),
+      (err) => {
+        assert.equal(err.code, "FORBIDDEN");
+        assert.match(err.message, /access denied \(403\)/i);
+        return true;
+      },
+    );
+
+    const res500 = await fetchStargazers(
+      { repo: "a/b", source: "forks", limit: 2, hydrate: 2 },
+      {
+        env: {},
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s.includes("/forks?")) {
+            return jsonResponse([
+              { created_at: "2026-12-24T01:00:00Z", owner: { login: "okuser", type: "User" } },
+              { created_at: "2026-12-24T00:30:00Z", owner: { login: "failuser", type: "User" } },
+            ]);
+          }
+          if (s.endsWith("/users/okuser")) {
+            return jsonResponse({ login: "okuser", name: "Ok User", company: "@ok" });
+          }
+          if (s.endsWith("/users/failuser")) {
+            return jsonResponse({ message: "Internal Server Error" }, 500);
+          }
+          return jsonResponse({}, 404);
+        },
+      },
+    );
+    assert.equal(res500.partial, true);
+    assert.ok(res500.warnings.some((w) => /Profile hydration failed for 1\/2/.test(w)));
+  });
+
+  test("out-of-order concurrent hydration merges rate limits monotonically and never crosses reserve", async () => {
+    const merged = mergeRateLimit(
+      { remaining: 6, limit: 60, resetAt: "2026-12-24T13:00:00.000Z" },
+      { remaining: 9, limit: 60, resetAt: "2026-12-24T13:00:00.000Z" },
+    );
+    assert.equal(merged.remaining, 6);
+
+    let hydratedRequests = 0;
+    let serverRemaining = 10; // reserve = 5 -> max 5 hydration requests allowed!
+    const result = await fetchStargazers(
+      { repo: "a/b", source: "forks", limit: 8, hydrate: 8 },
+      {
+        env: {},
+        rateLimitReserve: 5,
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s.includes("/forks?")) {
+            return jsonResponse(
+              Array.from({ length: 8 }, (_, i) => ({
+                created_at: `2026-12-24T0${i}:00:00Z`,
+                owner: { login: `user${i}`, type: "User" },
+              })),
+              200,
+              { "x-ratelimit-remaining": String(serverRemaining), "x-ratelimit-limit": "60", "x-ratelimit-reset": "1800000000" },
+            );
+          }
+          hydratedRequests++;
+          const myRemaining = --serverRemaining;
+          // Deliberately return earlier responses slower so higher remaining arrives AFTER lower remaining
+          const delayMs = myRemaining === 9 ? 25 : 2;
+          await new Promise((r) => setTimeout(r, delayMs));
+          return jsonResponse(
+            { login: s.split("/").pop(), name: "Test" },
+            200,
+            { "x-ratelimit-remaining": String(myRemaining), "x-ratelimit-limit": "60", "x-ratelimit-reset": "1800000000" },
+          );
+        },
+      },
+    );
+    assert.equal(hydratedRequests, 5, "must stop strictly at reserve=5 even under concurrent out-of-order responses");
+    assert.equal(serverRemaining, 5);
+    assert.equal(result.partial, true);
+    assert.equal(result.rateLimit.remaining, 5);
+  });
+
+  test("free-form profile fields redact embedded emails and secrets across JSON, Markdown, table, and Slack, and plain_text keeps ampersands clean", () => {
+    const fakeGh = ["ghp", "abcdef1234567890abcdef"].join("_");
+    const fakeHook = ["https://hooks.slack.com/services/T1111/B2222", "SecretToken9999"].join("/");
+    const scored = scoreStargazer({
+      login: "leaky-user",
+      name: "Alice & Bob <alice@secret-corp.example>",
+      company: `@acme ${fakeGh}`,
+      bio: `Co-Founder & CTO · email me at ceo@secret-corp.example or ${fakeHook}`,
+      location: "NYC",
+      websiteUrl: "https://acme.dev",
+      followers: 100,
+      createdAt: "2020-01-01T00:00:00Z",
+      starredAt: "2026-12-24T01:00:00Z",
+    });
+
+    const report = buildStarsReport({
+      fetchResult: {
+        repo: { owner: "a", repo: "b", fullName: "a/b", url: "https://github.com/a/b" },
+        mode: "graphql",
+        totalStars: 1,
+        since: null,
+        partial: false,
+        partialReason: null,
+        rateLimit: null,
+        warnings: [],
+        profiles: [scored],
+      },
+      scoredStargazers: [scored],
+    });
+
+    const jsonText = JSON.stringify(report);
+    const mdText = renderStarsMarkdown(report);
+    const tableText = renderStarsTable(report);
+    const slackPayload = buildSlackDigestPayload(report);
+    const slackText = JSON.stringify(slackPayload);
+
+    for (const output of [jsonText, mdText, tableText, slackText]) {
+      assert.ok(!output.includes("alice@secret-corp.example"), "embedded email must be redacted");
+      assert.ok(!output.includes("ceo@secret-corp.example"), "bio email must be redacted");
+      assert.ok(!output.includes(fakeGh), "embedded GitHub token must be redacted");
+      assert.ok(!output.includes("SecretToken9999"), "embedded Slack webhook must be redacted");
+    }
+
+    // Slack Block Kit plain_text preserves literal `&` instead of `&amp;`
+    const itemBlock = slackPayload.blocks.find((b) => b.type === "section" && b.text.text.includes("Co-Founder"));
+    assert.ok(itemBlock, "expected item block");
+    assert.ok(itemBlock.text.text.includes("Co-Founder & CTO"));
+    assert.ok(!itemBlock.text.text.includes("&amp;"));
+    assert.equal(slackPlainText("Co-Founder & CTO <!channel>"), "Co-Founder & CTO");
+    assert.ok(!sanitizeProfileText("reach bob@example.org").includes("bob@example.org"));
+  });
+
+  test("writeWorkspaceReportFile enforces GITHUB_WORKSPACE containment, rejects CR/LF, and blocks symlink escapes", () => {
+    const ws = mkdtempSync(join(tmpdir(), "heyalgo-ws-"));
+    const outside = mkdtempSync(join(tmpdir(), "heyalgo-out-"));
+    try {
+      const ok = writeWorkspaceReportFile(ws, "reports/stars.md", "# Report\n");
+      assert.equal(ok.relPath, "reports/stars.md");
+      assert.equal(readFileSync(join(ws, "reports/stars.md"), "utf8"), "# Report\n");
+
+      assert.throws(() => writeWorkspaceReportFile(ws, "../escape.md", "x"), /GITHUB_WORKSPACE/);
+      assert.throws(() => writeWorkspaceReportFile(ws, join(outside, "abs.md"), "x"), /GITHUB_WORKSPACE/);
+      assert.throws(() => writeWorkspaceReportFile(ws, "a.md\nhot_count=999", "x"), /CR, LF/);
+      assert.throws(() => writeWorkspaceReportFile(ws, "a.md\r\nfoo=bar", "x"), /CR, LF/);
+
+      const linkDir = join(ws, "linked-dir");
+      symlinkSync(outside, linkDir);
+      assert.throws(() => writeWorkspaceReportFile(ws, "linked-dir/sub/escape.md", "x"), /symlink/);
+
+      const outsideFile = join(outside, "target.md");
+      writeFileSync(outsideFile, "KEEP");
+      const linkFile = join(ws, "linked-file.md");
+      symlinkSync(outsideFile, linkFile);
+      assert.throws(() => writeWorkspaceReportFile(ws, "linked-file.md", "OVERWRITE"), /symlink/);
+      assert.equal(readFileSync(outsideFile, "utf8"), "KEEP");
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("bare `heyalgo stars` exits 1, rate-limited 0-fetched table surfaces reset time and GITHUB_TOKEN hint, and fallback profiles expose activityAt without fake starredAt", async () => {
+    const ioBare = captureIo();
+    assert.equal(await runCli(["stars"], ioBare), 1);
+    assert.match(ioBare.readErr(), /Missing required repository/);
+
+    const ioHelp = captureIo();
+    assert.equal(await runCli(["stars", "--help"], ioHelp), 0);
+    assert.match(ioHelp.readOut(), /GITHUB_TOKEN/);
+
+    const emptyPartialReport = buildStarsReport({
+      fetchResult: {
+        repo: { owner: "a", repo: "b", fullName: "a/b", url: "https://github.com/a/b" },
+        mode: "rest-community",
+        totalStars: null,
+        since: null,
+        partial: true,
+        partialReason: "Stopped fetching forks at GitHub rate-limit reserve (5 remaining).",
+        rateLimit: { remaining: 5, limit: 60, resetAt: "2026-12-24T13:00:00.000Z" },
+        warnings: [],
+        profiles: [],
+      },
+      scoredStargazers: [],
+    });
+    const table = renderStarsTable(emptyPartialReport);
+    assert.match(table, /0 profiles fetched due to GitHub API rate limit/);
+    assert.match(table, /2026-12-24 13:00 UTC/);
+    assert.match(table, /GITHUB_TOKEN/);
+    assert.ok(!table.includes("matched the current filters"));
+
+    const forkScored = scoreStargazer({
+      login: "forker",
+      starredAt: "2026-12-24T05:00:00Z",
+      signalSource: "fork",
+    });
+    assert.equal(forkScored.starredAt, null);
+    assert.equal(forkScored.activityAt, "2026-12-24T05:00:00Z");
   });
 });

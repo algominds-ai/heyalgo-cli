@@ -1584,40 +1584,44 @@ async function cmdCodex(positional, flags, io) {
 }
 
 function printStarsHelp(out = process.stdout) {
-  out.write(`heyalgo stars — Warm GitHub stargazer community signal monitor (no emails queried or exported)
+  out.write(`heyalgo stars — Warm GitHub stargazer & community signal monitor (no emails queried or exported)
 
-Scores recent public GitHub stargazers by deterministic community/company/role signals.
-Set GITHUB_TOKEN (or GH_TOKEN) for 1-call GraphQL hydration (5,000 req/hr); falls back to
-bounded public REST when unset. Runs 100% locally — no stargazer data is sent to HeyAlgo.
+Recommended: set GITHUB_TOKEN (e.g. GITHUB_TOKEN=$(gh auth token)) for 1-call GraphQL
+stargazer hydration (5,000 req/hr). GitHub restricts /stargazers to repository maintainers;
+when unauthenticated (60 req/hr) or on third-party repos, --source auto switches to public
+forks and recent issue/PR contributors. Runs 100% locally — zero data is sent to HeyAlgo.
 
 Usage:
   npx heyalgo stars <owner/repo> [options]
 
 Options:
-  --source <mode>            auto | stargazers | forks | issues (default: auto; falls back to public forks/issues if GitHub restricts stargazers)
-  --limit <1-500>            Maximum recent stargazers/contributors to inspect (default: 100)
-  --since <24h|7d|YYYY-MM-DD>  Only include stargazers starred within this window
-  --hydrate <0-50>           Max REST user profile lookups when GITHUB_TOKEN is unset (default: 25)
-  --min-score <0-100>        Only include stargazers scoring at or above this threshold (default: 0)
-  --format <table|json|md>   Output format (default: table)
-  --out <path>               Write selected format output atomically to a local file
-  --markdown <path>          Always write a Markdown scorecard to a local file
-  --slack                    Post top-10 digest to SLACK_WEBHOOK_URL env var (hooks.slack.com only)
-  --slack-dry-run            Print the Slack Block Kit JSON payload without posting
-  --json                     Shorthand for --format json
-  -h, --help                 Show this help message
+  --source <mode>              auto | stargazers | forks | issues (default: auto)
+  --limit <1-500>              Maximum recent profiles to inspect (default: 100)
+  --since <window>             Lookback window: 1h..8760h, 1d..365d, or YYYY-MM-DD (UTC)
+  --hydrate <0-50>             Max REST user profile lookups in REST/fallback modes (default: 25)
+  --min-score <0-100>          Only include profiles scoring at or above this threshold (default: 0)
+  --format <table|json|md>     Output format (default: table)
+  --out <path>                 Write selected format output atomically to a local file
+  --markdown <path>            Always write a Markdown scorecard to a local file
+  --slack                      Post top-10 digest to SLACK_WEBHOOK_URL env var (hooks.slack.com only)
+  --slack-dry-run              Print the Slack Block Kit JSON payload without posting
+  --json                       Shorthand for --format json
+  -h, --help                   Show this help message
 
 Exit codes:
   0  Complete run
-  2  Partial result (stopped cleanly at GitHub API rate-limit reserve)
+  2  Partial result (stopped cleanly at GitHub API rate-limit reserve or partial hydration failure)
   1  Validation or transport error
 `);
 }
 
 async function cmdStars(positional, flags, io) {
-  if (flags.help || flags.h || positional.length === 0 || positional[0] === "help") {
+  if (flags.help || flags.h || positional[0] === "help") {
     printStarsHelp(io.stdout);
     return 0;
+  }
+  if (positional.length === 0) {
+    throw new Error('Missing required repository argument. Usage: npx heyalgo stars <owner/repo> [options] (run `heyalgo stars --help`).');
   }
   assertAllowedFlags(flags, STARS_FLAGS, "heyalgo stars");
   if (positional.length > 1) {
@@ -1710,7 +1714,7 @@ async function cmdStars(positional, flags, io) {
   } else {
     io.stdout.write(rendered);
     if (slackResult?.ok) {
-      io.stdout.write("Posted top stargazer digest to Slack webhook.\n");
+      io.stdout.write("Posted top signal digest to Slack webhook.\n");
     }
   }
 

@@ -12,7 +12,7 @@ All notable changes to `heyalgo-cli` are documented here.
   - Optional SSRF-hardened Slack Block Kit digest (`--slack` reading `SLACK_WEBHOOK_URL` env var strictly restricted to `https://hooks.slack.com/services/...`; `--slack-dry-run` previews payload safely).
 - **Reusable Composite GitHub Action (`actions/stargazer-alerts/action.yml`) & Workflow Template (`templates/github/stargazer-alerts.yml`)**:
   - Daily warm community signal digest written to `GITHUB_STEP_SUMMARY` with outputs `hot-count` and `report-path`, SHA-pinned Node setup (`package-manager-cache: false`), and `permissions: contents: read`.
-- **HeyAlgo for Open Source**: links maintainers to `https://heyalgo.ai/open-source` (\$1,500 in free HeyAlgo GTM credits for qualifying open-source maintainers).
+- **HeyAlgo for Open Source**: links maintainers to `https://heyalgo.ai/open-source`.
 
 ## [0.4.0] - 2026-12-24
 

@@ -1,4 +1,5 @@
-import { redactTokens, slackEscape } from "./sanitize.mjs";
+import { describeReportSource } from "./render.mjs";
+import { redactTokens, slackEscape, slackPlainText } from "./sanitize.mjs";
 
 const SLACK_PATH_RE = /^\/services\/[A-Z0-9]+\/[A-Z0-9]+\/[A-Za-z0-9]+$/;
 const SLACK_TIMEOUT_MS = 10_000;
@@ -31,18 +32,21 @@ export function validateSlackWebhook(rawUrl) {
 }
 
 export function buildSlackDigestPayload(report, { maxItems = 10 } = {}) {
-  const repoName = slackEscape(report?.repo?.fullName || "repository", 100);
+  const src = describeReportSource(report?.mode);
+  const repoPlain = slackPlainText(report?.repo?.fullName || "repository", 100);
+  const repoFallback = slackEscape(report?.repo?.fullName || "repository", 100);
   const hot = report?.summary?.hotCount ?? 0;
   const warm = report?.summary?.warmCount ?? 0;
   const matched = report?.summary?.matched ?? 0;
   const items = (Array.isArray(report?.stargazers) ? report.stargazers : []).slice(0, maxItems);
+  const warnings = Array.isArray(report?.warnings) ? report.warnings : [];
 
   const blocks = [
     {
       type: "header",
       text: {
         type: "plain_text",
-        text: `Stargazer Signals: ${repoName}`.slice(0, 150),
+        text: `${src.slackTitle}: ${repoPlain}`.slice(0, 150),
         emoji: false,
       },
     },
@@ -50,33 +54,49 @@ export function buildSlackDigestPayload(report, { maxItems = 10 } = {}) {
       type: "section",
       text: {
         type: "plain_text",
-        text: `Matched ${matched} stargazer(s) (${hot} hot, ${warm} warm)${report?.partial ? " [partial due to GitHub rate limit]" : ""}.`,
+        text: `Matched ${matched} ${src.pluralLabel} (${hot} hot, ${warm} warm)${report?.partial ? " [partial result]" : ""}.`,
         emoji: false,
       },
     },
   ];
+
+  if (warnings.length > 0) {
+    blocks.push({
+      type: "section",
+      text: {
+        type: "plain_text",
+        text: `Notice: ${slackPlainText(warnings[0], 240)}`,
+        emoji: false,
+      },
+    });
+  }
 
   if (items.length === 0) {
     blocks.push({
       type: "section",
       text: {
         type: "plain_text",
-        text: "No stargazers matched the current filter window and minimum score.",
+        text: `No ${src.emptyLabel} matched the current filter window and minimum score.`,
         emoji: false,
       },
     });
   } else {
     for (const s of items) {
+      const sourceTag = !src.isStargazerMode || (s.signalSource && s.signalSource !== "stargazer")
+        ? `[${slackPlainText(s.signalSource || "activity", 20)}]`
+        : "";
       const parts = [
-        `[${String(s.tier || "cold").toUpperCase()} ${s.score}/100] @${slackEscape(s.login, 40)}`,
-        s.name ? `(${slackEscape(s.name, 50)})` : "",
-        s.company ? `| ${slackEscape(s.company, 60)}` : "",
-        s.websiteHost ? `| ${slackEscape(s.websiteHost, 60)}` : "",
+        `[${String(s.tier || "cold").toUpperCase()} ${s.score}/100]`,
+        sourceTag,
+        `@${slackPlainText(s.login, 40)}`,
+        s.name ? `(${slackPlainText(s.name, 50)})` : "",
+        s.company ? `| ${slackPlainText(s.company, 60)}` : "",
+        s.websiteHost ? `| ${slackPlainText(s.websiteHost, 60)}` : "",
       ].filter(Boolean);
       const reasonLine = Array.isArray(s.reasons) && s.reasons.length
-        ? `Signals: ${slackEscape(s.reasons.join(", "), 140)}`
+        ? `Signals: ${slackPlainText(s.reasons.join(", "), 140)}`
         : "";
-      const text = [parts.join(" "), s.bio ? slackEscape(s.bio, 140) : "", reasonLine]
+      const text = [parts.join(" "), s.bio ? slackPlainText(s.bio, 140) : "", reasonLine]
         .filter(Boolean)
         .join("\n")
         .slice(0, 2900);
@@ -103,7 +123,7 @@ export function buildSlackDigestPayload(report, { maxItems = 10 } = {}) {
   });
 
   return {
-    text: `Stargazer Signals for ${repoName}: ${matched} matched (${hot} hot, ${warm} warm)`,
+    text: `${src.slackTitle} for ${repoFallback}: ${matched} matched (${hot} hot, ${warm} warm)`,
     link_names: false,
     blocks,
   };

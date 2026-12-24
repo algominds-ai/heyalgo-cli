@@ -8,6 +8,7 @@ const MAX_LIMIT = 500;
 const DEFAULT_HYDRATE = 25;
 const MAX_HYDRATE = 50;
 const HYDRATE_CONCURRENCY = 4;
+const MAX_COMMUNITY_PAGES = 10;
 const MAX_RETRY_AFTER_MS = 60_000;
 
 const GRAPHQL_STARGAZERS_QUERY = `
@@ -86,6 +87,21 @@ function parseRateLimitHeaders(headers) {
   };
 }
 
+export function mergeRateLimit(current, next) {
+  if (!next) return current || null;
+  if (!current) return next;
+  const curReset = current.resetAt ? Date.parse(current.resetAt) : NaN;
+  const nextReset = next.resetAt ? Date.parse(next.resetAt) : NaN;
+  if (Number.isFinite(curReset) && Number.isFinite(nextReset)) {
+    if (nextReset > curReset) return next;
+    if (curReset > nextReset) return current;
+  }
+  const curRem = typeof current.remaining === "number" ? current.remaining : Infinity;
+  const nextRem = typeof next.remaining === "number" ? next.remaining : Infinity;
+  if (curRem === Infinity && nextRem === Infinity) return next;
+  return nextRem <= curRem ? next : current;
+}
+
 export function parseLastPageFromLink(linkHeader) {
   if (typeof linkHeader !== "string" || !linkHeader) return 1;
   const match = /<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"/i.exec(linkHeader);
@@ -97,12 +113,16 @@ export function parseLastPageFromLink(linkHeader) {
 async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES) {
   const declared = Number(res.headers?.get?.("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new Error(`GitHub API response exceeded ${maxBytes} bytes.`);
+    const err = new Error(`GitHub API response exceeded ${maxBytes} bytes.`);
+    err.code = "RESPONSE_TOO_LARGE";
+    throw err;
   }
   if (!res.body || typeof res.body.getReader !== "function") {
     const text = await res.text();
     if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      throw new Error(`GitHub API response exceeded ${maxBytes} bytes.`);
+      const err = new Error(`GitHub API response exceeded ${maxBytes} bytes.`);
+      err.code = "RESPONSE_TOO_LARGE";
+      throw err;
     }
     return text;
   }
@@ -117,7 +137,9 @@ async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES) {
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Error(`GitHub API response exceeded ${maxBytes} bytes.`);
+        const err = new Error(`GitHub API response exceeded ${maxBytes} bytes.`);
+        err.code = "RESPONSE_TOO_LARGE";
+        throw err;
       }
       chunks.push(value);
     }
@@ -134,6 +156,14 @@ async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES) {
 function isRedirectFetchError(err) {
   const msg = `${err?.message || ""} ${err?.cause?.message || ""}`.toLowerCase();
   return msg.includes("redirect");
+}
+
+function isRateLimitForbidden(res, rateLimit, retryAfterRaw, bodyText) {
+  if (res.status === 429) return true;
+  if (res.status !== 403) return false;
+  if (rateLimit?.remaining === 0) return true;
+  if (retryAfterRaw !== null && retryAfterRaw !== undefined && String(retryAfterRaw).trim() !== "") return true;
+  return /rate limit|secondary rate|abuse detection/i.test(String(bodyText || ""));
 }
 
 async function githubFetch(url, init, { fetchImpl, token, timeoutMs, sleepImpl, maxRetryDelayMs }) {
@@ -160,9 +190,11 @@ async function githubFetch(url, init, { fetchImpl, token, timeoutMs, sleepImpl, 
         moved.code = "REPO_MOVED";
         throw moved;
       }
-      throw new Error(
+      const wrapped = new Error(
         `GitHub API request failed: ${redactTokens(err instanceof Error ? err.message : String(err), [token]).slice(0, 200)}`,
       );
+      wrapped.code = err?.name === "TimeoutError" || err?.name === "AbortError" ? "TIMEOUT" : "NETWORK_ERROR";
+      throw wrapped;
     }
 
     const rateLimit = parseRateLimitHeaders(res.headers);
@@ -188,23 +220,40 @@ async function githubFetch(url, init, { fetchImpl, token, timeoutMs, sleepImpl, 
     }
 
     if (!res.ok) {
+      const detail = redactTokens(data?.message || rawText || `HTTP ${res.status}`, [token]).slice(0, 180);
       if (res.status === 404) {
-        throw new Error("GitHub repository not found (404). Check owner/repo spelling or set GITHUB_TOKEN for private repos.");
-      }
-      if (res.status === 401) {
-        throw new Error("GitHub API authentication failed (401). Check your GITHUB_TOKEN or GH_TOKEN.");
-      }
-      if (res.status === 403 || res.status === 429) {
-        const err = new Error(
-          `GitHub API rate limit hit (${res.status}): ${redactTokens(data?.message || rawText || "rate limited", [token]).slice(0, 160)}`,
-        );
-        err.code = "RATE_LIMITED";
+        const err = new Error("GitHub repository or resource not found (404). Check owner/repo spelling or set GITHUB_TOKEN for private repos.");
+        err.code = "NOT_FOUND";
+        err.status = 404;
         err.rateLimit = rateLimit;
         throw err;
       }
-      throw new Error(
-        `GitHub API error (${res.status}): ${redactTokens(data?.message || rawText || `HTTP ${res.status}`, [token]).slice(0, 180)}`,
-      );
+      if (res.status === 401) {
+        const err = new Error("GitHub API authentication failed (401). Check your GITHUB_TOKEN or GH_TOKEN.");
+        err.code = "UNAUTHORIZED";
+        err.status = 401;
+        err.rateLimit = rateLimit;
+        throw err;
+      }
+      if (isRateLimitForbidden(res, rateLimit, retryAfterRaw, data?.message || rawText)) {
+        const err = new Error(`GitHub API rate limit hit (${res.status}): ${detail.slice(0, 160)}`);
+        err.code = "RATE_LIMITED";
+        err.status = res.status;
+        err.rateLimit = rateLimit;
+        throw err;
+      }
+      if (res.status === 403) {
+        const err = new Error(`GitHub API access denied (403): ${detail.slice(0, 160)}`);
+        err.code = "FORBIDDEN";
+        err.status = 403;
+        err.rateLimit = rateLimit;
+        throw err;
+      }
+      const err = new Error(`GitHub API error (${res.status}): ${detail}`);
+      err.code = "HTTP_ERROR";
+      err.status = res.status;
+      err.rateLimit = rateLimit;
+      throw err;
     }
 
     return { res, data, rateLimit };
@@ -226,6 +275,7 @@ function normalizeGraphQlProfile(edge) {
     publicRepos: node.repositories?.totalCount ?? 0,
     createdAt: node.createdAt || null,
     starredAt: edge?.starredAt || null,
+    signalSource: "stargazer",
   };
 }
 
@@ -272,47 +322,114 @@ async function hydrateRestProfiles(collected, { hydrate, net, rateLimit, reserve
 
   let nextIdx = 0;
   let stopHydrating = false;
+  let fatalError = null;
+  let hydratedSuccessCount = 0;
+  let failedHydrations = 0;
+  let firstFailureMsg = null;
+  const active = new Set();
 
-  async function hydrateWorker() {
-    while (!stopHydrating) {
-      const idx = nextIdx++;
-      if (idx >= toHydrateCount) break;
-      if (typeof latestRateLimit?.remaining === "number" && latestRateLimit.remaining <= reserve) {
+  const launchOne = (idx) => {
+    const item = collected[idx];
+    const p = (async () => {
+      if (!item?.login) return;
+      try {
+        const userUrl = `https://api.github.com/users/${encodeURIComponent(item.login)}`;
+        const resp = await githubFetch(userUrl, { method: "GET", headers: { Accept: "application/vnd.github+json" } }, net);
+        latestRateLimit = mergeRateLimit(latestRateLimit, resp.rateLimit);
+        if (resp.data && typeof resp.data === "object") {
+          hydratedProfiles[idx] = normalizeRestUserProfile(resp.data, item.starredAt, item.signalSource || "stargazer");
+          hydratedSuccessCount++;
+        }
+      } catch (err) {
+        if (err?.rateLimit) {
+          latestRateLimit = mergeRateLimit(latestRateLimit, err.rateLimit);
+        }
+        if (err?.code === "RATE_LIMITED") {
+          partial = true;
+          partialReason = err.message;
+          stopHydrating = true;
+          return;
+        }
+        if (err?.code === "NOT_FOUND") {
+          // Deleted or suspended user account — expected and non-fatal.
+          return;
+        }
+        if (err?.code === "UNAUTHORIZED" || err?.code === "FORBIDDEN") {
+          fatalError = err;
+          stopHydrating = true;
+          return;
+        }
+        // Unexpected transport/timeout/5xx error: preserve partial report and warn clearly.
+        failedHydrations++;
+        if (!firstFailureMsg) {
+          firstFailureMsg = err instanceof Error ? err.message : String(err);
+        }
+        partial = true;
+        if (!partialReason) {
+          partialReason = `Profile hydration failed for one or more users (${firstFailureMsg}).`;
+        }
+      }
+    })();
+    active.add(p);
+    p.finally(() => active.delete(p));
+    return p;
+  };
+
+  while (!stopHydrating && nextIdx < toHydrateCount) {
+    // Dynamically bound concurrent in-flight requests so remaining - inFlight never crosses reserve.
+    let availableBudget = HYDRATE_CONCURRENCY - active.size;
+    if (typeof latestRateLimit?.remaining === "number") {
+      const quotaSlack = latestRateLimit.remaining - reserve - active.size;
+      if (quotaSlack <= 0) {
+        if (active.size > 0) {
+          await Promise.race(active);
+          continue;
+        }
         partial = true;
         partialReason = `Stopped profile hydration at GitHub rate-limit reserve (${latestRateLimit.remaining} remaining). Set GITHUB_TOKEN for 5,000 req/hr access.`;
         stopHydrating = true;
         break;
       }
-      const item = collected[idx];
-      if (!item?.login) continue;
-      try {
-        const userUrl = `https://api.github.com/users/${encodeURIComponent(item.login)}`;
-        const resp = await githubFetch(userUrl, { method: "GET", headers: { Accept: "application/vnd.github+json" } }, net);
-        if (resp.rateLimit) latestRateLimit = resp.rateLimit;
-        if (resp.data && typeof resp.data === "object") {
-          hydratedProfiles[idx] = normalizeRestUserProfile(resp.data, item.starredAt, item.signalSource || "stargazer");
-        }
-      } catch (err) {
-        if (err?.code === "RATE_LIMITED") {
-          partial = true;
-          partialReason = err.message;
-          if (err.rateLimit) latestRateLimit = err.rateLimit;
-          stopHydrating = true;
-          break;
-        }
-        // Individual deleted/suspended user lookup failure is non-fatal.
-      }
+      availableBudget = Math.min(availableBudget, quotaSlack);
+    }
+
+    if (availableBudget <= 0) {
+      await Promise.race(active);
+      continue;
+    }
+
+    while (!stopHydrating && nextIdx < toHydrateCount && availableBudget > 0) {
+      launchOne(nextIdx++);
+      availableBudget--;
+    }
+
+    if (active.size > 0 && (nextIdx < toHydrateCount || active.size >= HYDRATE_CONCURRENCY)) {
+      await Promise.race(active);
     }
   }
 
-  if (toHydrateCount > 0) {
-    const nearReserve = typeof latestRateLimit?.remaining === "number" && latestRateLimit.remaining <= reserve + HYDRATE_CONCURRENCY;
-    const workerCount = nearReserve ? 1 : Math.min(HYDRATE_CONCURRENCY, toHydrateCount);
-    const workers = Array.from({ length: workerCount }, () => hydrateWorker());
-    await Promise.all(workers);
+  if (active.size > 0) {
+    await Promise.all(active);
   }
 
-  return { profiles: hydratedProfiles, rateLimit: latestRateLimit, partial, partialReason, warnings };
+  if (fatalError) {
+    throw fatalError;
+  }
+
+  if (failedHydrations > 0) {
+    warnings.push(
+      `Profile hydration failed for ${failedHydrations}/${toHydrateCount} user(s) (succeeded: ${hydratedSuccessCount}); affected profiles scored from partial metadata.`,
+    );
+  }
+
+  return {
+    profiles: hydratedProfiles,
+    hydratedCount: hydratedSuccessCount,
+    rateLimit: latestRateLimit,
+    partial,
+    partialReason,
+    warnings,
+  };
 }
 
 async function fetchPublicActivity({ repo, source, limit, since, hydrate, net, rateLimit, reserve }) {
@@ -328,43 +445,75 @@ async function fetchPublicActivity({ repo, source, limit, since, hydrate, net, r
   if (source === "forks" || source === "auto") {
     endpoints.push({
       kind: "fork",
-      url: `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/forks?per_page=${Math.min(100, limit)}&sort=newest`,
+      buildUrl: (page, perPage) =>
+        `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/forks?per_page=${perPage}&page=${page}&sort=newest`,
     });
   }
   if (source === "issues" || source === "auto") {
     endpoints.push({
       kind: "issue",
-      url: `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/issues?state=all&per_page=${Math.min(100, limit)}&sort=created&direction=desc`,
+      buildUrl: (page, perPage) =>
+        `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/issues?state=all&per_page=${perPage}&page=${page}&sort=created&direction=desc`,
     });
   }
 
+  let stopFetching = false;
   for (const ep of endpoints) {
-    if (collected.length >= limit) break;
-    if (typeof latestRateLimit?.remaining === "number" && latestRateLimit.remaining <= reserve) {
-      partial = true;
-      partialReason = `Stopped fetching ${ep.kind}s at GitHub rate-limit reserve (${latestRateLimit.remaining} remaining).`;
-      break;
-    }
-    const resp = await githubFetch(ep.url, { method: "GET", headers: restHeaders }, net);
-    if (resp.rateLimit) latestRateLimit = resp.rateLimit;
-    const rows = Array.isArray(resp.data) ? resp.data : [];
-    for (const row of rows) {
-      const actor = ep.kind === "fork" ? row?.owner : row?.user;
-      const login = actor?.login || "";
-      if (!login || seenLogins.has(login.toLowerCase())) continue;
-      const createdAt = row?.created_at || null;
-      if (since && createdAt) {
-        const ts = Date.parse(createdAt);
-        if (Number.isFinite(ts) && ts < since.cutoffMs) continue;
+    if (stopFetching || collected.length >= limit) break;
+    const perPage = Math.min(100, limit);
+    for (let page = 1; page <= MAX_COMMUNITY_PAGES && collected.length < limit; page++) {
+      if (typeof latestRateLimit?.remaining === "number" && latestRateLimit.remaining <= reserve) {
+        partial = true;
+        partialReason = `Stopped fetching ${ep.kind}s at GitHub rate-limit reserve (${latestRateLimit.remaining} remaining).`;
+        stopFetching = true;
+        break;
       }
-      seenLogins.add(login.toLowerCase());
-      collected.push({
-        login,
-        type: actor?.type || "User",
-        starredAt: createdAt,
-        signalSource: ep.kind === "fork" ? "fork" : row?.pull_request ? "pr" : "issue",
-      });
-      if (collected.length >= limit) break;
+      let resp;
+      try {
+        resp = await githubFetch(ep.buildUrl(page, perPage), { method: "GET", headers: restHeaders }, net);
+      } catch (err) {
+        if (err?.rateLimit) {
+          latestRateLimit = mergeRateLimit(latestRateLimit, err.rateLimit);
+        }
+        if (err?.code === "RATE_LIMITED" && collected.length > 0) {
+          partial = true;
+          partialReason = err.message;
+          stopFetching = true;
+          break;
+        }
+        throw err;
+      }
+      latestRateLimit = mergeRateLimit(latestRateLimit, resp.rateLimit);
+      const rows = Array.isArray(resp.data) ? resp.data : [];
+      if (rows.length === 0) break;
+
+      let hitSinceCutoff = false;
+      for (const row of rows) {
+        const createdAt = row?.created_at || null;
+        if (since && createdAt) {
+          const ts = Date.parse(createdAt);
+          if (Number.isFinite(ts) && ts < since.cutoffMs) {
+            hitSinceCutoff = true;
+            break;
+          }
+        }
+        const actor = ep.kind === "fork" ? row?.owner : row?.user;
+        const login = actor?.login || "";
+        if (!login || seenLogins.has(login.toLowerCase())) continue;
+        seenLogins.add(login.toLowerCase());
+        collected.push({
+          login,
+          type: actor?.type || "User",
+          starredAt: createdAt,
+          signalSource: ep.kind === "fork" ? "fork" : row?.pull_request ? "pr" : "issue",
+        });
+        if (collected.length >= limit) break;
+      }
+
+      if (hitSinceCutoff || rows.length < perPage) break;
+      if (page === MAX_COMMUNITY_PAGES && collected.length < limit) {
+        warnings.push(`Reached ${MAX_COMMUNITY_PAGES}-page community activity scan cap for ${ep.kind}s.`);
+      }
     }
   }
 
@@ -420,6 +569,7 @@ export async function fetchStargazers(
     const profiles = [];
     let cursor = null;
     let hasNext = true;
+    let sawAnyEdge = false;
 
     while (hasNext && profiles.length < limit) {
       const pageSize = Math.min(100, limit - profiles.length);
@@ -438,16 +588,16 @@ export async function fetchStargazers(
           net,
         );
       } catch (err) {
+        if (err?.rateLimit) rateLimit = mergeRateLimit(rateLimit, err.rateLimit);
         if (err?.code === "RATE_LIMITED" && profiles.length > 0) {
           partial = true;
           partialReason = err.message;
-          if (err.rateLimit) rateLimit = err.rateLimit;
           break;
         }
         throw err;
       }
 
-      if (resp.rateLimit) rateLimit = resp.rateLimit;
+      rateLimit = mergeRateLimit(rateLimit, resp.rateLimit);
       if (Array.isArray(resp.data?.errors) && resp.data.errors.length > 0) {
         const msg = redactTokens(resp.data.errors[0]?.message || "GraphQL error", [token]).slice(0, 180);
         throw new Error(`GitHub GraphQL error: ${msg}`);
@@ -459,6 +609,7 @@ export async function fetchStargazers(
       totalStars = typeof repoNode.stargazerCount === "number" ? repoNode.stargazerCount : totalStars;
       const conn = repoNode.stargazers || {};
       const edges = Array.isArray(conn.edges) ? conn.edges : [];
+      if (edges.length > 0) sawAnyEdge = true;
       let hitSinceCutoff = false;
 
       for (const edge of edges) {
@@ -483,7 +634,8 @@ export async function fetchStargazers(
       }
     }
 
-    if (profiles.length === 0 && typeof totalStars === "number" && totalStars > 0) {
+    // Only trigger restricted-stargazers fallback when GitHub returned zero edges at all (not when --since filtered them).
+    if (!sawAnyEdge && typeof totalStars === "number" && totalStars > 0) {
       const restrictedNote =
         `GitHub restricts stargazer lists to repository maintainers (repo has ${totalStars.toLocaleString("en-US")} stars, 0 returned).`;
       if (source === "auto") {
@@ -529,8 +681,7 @@ export async function fetchStargazers(
   try {
     firstResp = await githubFetch(firstUrl, { method: "GET", headers: restHeaders }, net);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "";
-    if (source === "auto" && /\(401\)|\(404\)/.test(msg)) {
+    if (source === "auto" && (err?.code === "UNAUTHORIZED" || err?.code === "NOT_FOUND")) {
       const fallback = await fetchPublicActivity({
         repo,
         source: "auto",
@@ -538,7 +689,7 @@ export async function fetchStargazers(
         since,
         hydrate,
         net,
-        rateLimit,
+        rateLimit: mergeRateLimit(rateLimit, err.rateLimit),
         reserve,
       });
       return {
@@ -551,7 +702,7 @@ export async function fetchStargazers(
     }
     throw err;
   }
-  if (firstResp.rateLimit) rateLimit = firstResp.rateLimit;
+  rateLimit = mergeRateLimit(rateLimit, firstResp.rateLimit);
   const lastPage = parseLastPageFromLink(firstResp.res.headers?.get?.("link"));
 
   if (lastPage >= 400) {
@@ -575,13 +726,13 @@ export async function fetchStargazers(
       const pageUrl = `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/stargazers?per_page=100&page=${page}`;
       try {
         const resp = await githubFetch(pageUrl, { method: "GET", headers: restHeaders }, net);
-        if (resp.rateLimit) rateLimit = resp.rateLimit;
+        rateLimit = mergeRateLimit(rateLimit, resp.rateLimit);
         pageItems = Array.isArray(resp.data) ? resp.data : [];
       } catch (err) {
+        if (err?.rateLimit) rateLimit = mergeRateLimit(rateLimit, err.rateLimit);
         if (err?.code === "RATE_LIMITED" && collected.length > 0) {
           partial = true;
           partialReason = err.message;
-          if (err.rateLimit) rateLimit = err.rateLimit;
           break;
         }
         throw err;

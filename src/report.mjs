@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
@@ -180,10 +180,19 @@ function assertNoSymlinkPath(absPath) {
     }
   };
 
-  // Prefer walking inside cwd, tmpdir, or RUNNER_TEMP so OS-level parent symlinks above those roots don't false-positive.
+  // Prefer walking inside cwd, tmpdir, RUNNER_TEMP, or GITHUB_WORKSPACE so OS-level parent symlinks above those roots don't false-positive.
   const anchors = [resolve(process.cwd()), resolve(tmpdir())];
   if (process.env.RUNNER_TEMP?.trim()) {
     anchors.push(resolve(process.env.RUNNER_TEMP.trim()));
+  }
+  if (process.env.GITHUB_WORKSPACE?.trim()) {
+    const ws = resolve(process.env.GITHUB_WORKSPACE.trim());
+    anchors.push(ws);
+    try {
+      anchors.push(realpathSync(ws));
+    } catch {
+      // ignore if workspace doesn't exist yet
+    }
   }
   for (const anchor of anchors) {
     const rel = relative(anchor, absPath);
@@ -229,4 +238,36 @@ export function writeReportFile(rawPath, content) {
     throw err;
   }
   return abs;
+}
+
+export function writeWorkspaceReportFile(workspaceDir, rawPath, content) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    throw new Error("report-path must be a non-empty workspace path.");
+  }
+  if (/[\r\n\0]/.test(rawPath)) {
+    throw new Error("report-path must be a single-line path without CR, LF, or NUL bytes.");
+  }
+  const workspaceRoot = realpathSync(resolve(workspaceDir || process.cwd()));
+  const absDest = resolve(workspaceRoot, rawPath.trim());
+  const relDest = relative(workspaceRoot, absDest);
+  if (!relDest || relDest === "." || relDest === ".." || relDest.startsWith(`..${sep}`) || isAbsolute(relDest)) {
+    throw new Error("report-path must resolve inside GITHUB_WORKSPACE.");
+  }
+  // Walk upward to the deepest existing parent and verify no symlink escapes the workspace root.
+  let probe = dirname(absDest);
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  const realProbe = realpathSync(probe);
+  const probeRel = relative(workspaceRoot, realProbe);
+  if (probeRel === ".." || probeRel.startsWith(`..${sep}`) || isAbsolute(probeRel)) {
+    throw new Error("report-path parent directory escapes GITHUB_WORKSPACE via symlink.");
+  }
+  if (existsSync(absDest) && lstatSync(absDest).isSymbolicLink()) {
+    throw new Error("Refusing to overwrite symlink at report-path.");
+  }
+  writeReportFile(absDest, content);
+  return { absPath: absDest, relPath: relDest };
 }

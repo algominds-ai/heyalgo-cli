@@ -4,7 +4,9 @@ const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/g;
+const HAS_CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/;
 const BIDI_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const RELATIVE_SINCE_RE = /^(\d+)([hd])$/i;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -13,7 +15,7 @@ export function parseGitHubRepo(raw) {
     throw new Error('Missing repository. Usage: heyalgo stars <owner/repo> (e.g. "algominds-ai/heyalgo-cli").');
   }
   const input = raw.trim();
-  if (input.length > 300 || CONTROL_RE.test(input)) {
+  if (input.length > 300 || HAS_CONTROL_RE.test(input)) {
     throw new Error("Invalid repository identifier.");
   }
 
@@ -113,6 +115,13 @@ export function cleanText(value, maxLength = 160) {
   return `${cleaned.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
 }
 
+export function sanitizeProfileText(value, maxLength = 160) {
+  if (value === null || value === undefined) return "";
+  // Redact embedded emails and tokens BEFORE truncating so partial secrets cannot leak.
+  const redacted = redactTokens(String(value)).replace(EMAIL_RE, "[REDACTED_EMAIL]");
+  return cleanText(redacted, maxLength);
+}
+
 export function safeHost(rawUrl) {
   if (typeof rawUrl !== "string") return null;
   const cleaned = cleanText(rawUrl, 300);
@@ -154,10 +163,18 @@ export function mdEscape(value, maxLength = 160) {
     .replace(/@([A-Za-z0-9-]+)/g, "&#64;$1");
 }
 
-export function slackEscape(value, maxLength = 160) {
+export function slackPlainText(value, maxLength = 160) {
+  // For Slack Block Kit `type: "plain_text"` fields: strip broadcast/link markup without HTML-encoding `&`, `<`, `>`.
   return cleanText(value, maxLength)
     .replace(/<!(?:channel|here|everyone|subteam[^>]*)>/gi, "")
     .replace(/<(https?:\/\/[^|>]+)\|([^>]+)>/gi, "$2")
+    .replace(/<(https?:\/\/[^>]+)>/gi, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function slackEscape(value, maxLength = 160) {
+  return slackPlainText(value, maxLength)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
@@ -173,6 +190,9 @@ export function redactTokens(input, secrets = []) {
   out = out.replace(/https:\/\/hooks\.slack\.com\/services\/[^\s"'`]+/gi, "[REDACTED_SLACK_WEBHOOK]");
   out = out.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b/g, "[REDACTED_GITHUB_TOKEN]");
   out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "[REDACTED_GITHUB_TOKEN]");
+  out = out.replace(/\bhey_mcp_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_TOKEN]");
+  out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED_SLACK_TOKEN]");
+  out = out.replace(/\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED_API_KEY]");
   out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]");
   return out;
 }

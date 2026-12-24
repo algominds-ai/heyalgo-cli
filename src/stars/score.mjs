@@ -1,4 +1,4 @@
-import { cleanText, safeHost } from "./sanitize.mjs";
+import { cleanText, safeHost, sanitizeProfileText } from "./sanitize.mjs";
 
 export const SCORING_VERSION = 1;
 
@@ -64,17 +64,18 @@ export function isNonPersonalDomain(host) {
 
 export function scoreStargazer(profile, { nowMs = Date.now() } = {}) {
   const login = cleanText(profile?.login, 60);
-  const name = cleanText(profile?.name, 80);
-  const company = cleanText(profile?.company, 80);
-  const bio = cleanText(profile?.bio, 160);
-  const location = cleanText(profile?.location, 80);
-  const twitter = cleanText(profile?.twitterUsername, 40).replace(/^@+/, "");
+  const name = sanitizeProfileText(profile?.name, 80);
+  const company = sanitizeProfileText(profile?.company, 80);
+  const bio = sanitizeProfileText(profile?.bio, 160);
+  const location = sanitizeProfileText(profile?.location, 80);
+  const twitter = sanitizeProfileText(profile?.twitterUsername, 40).replace(/^@+/, "");
   const websiteHost = safeHost(profile?.websiteUrl);
   const followers = Number.isFinite(Number(profile?.followers)) ? Math.max(0, Math.floor(Number(profile.followers))) : 0;
   const publicRepos = Number.isFinite(Number(profile?.publicRepos)) ? Math.max(0, Math.floor(Number(profile.publicRepos))) : 0;
-  const starredAt = typeof profile?.starredAt === "string" && profile.starredAt ? profile.starredAt : null;
+  const activityAt = typeof profile?.starredAt === "string" && profile.starredAt ? profile.starredAt : null;
   const createdAt = typeof profile?.createdAt === "string" && profile.createdAt ? profile.createdAt : null;
   const signalSource = cleanText(profile?.signalSource || "stargazer", 20) || "stargazer";
+  const starredAt = signalSource === "stargazer" ? activityAt : null;
 
   const isBot =
     String(profile?.type || "").toLowerCase() === "bot" ||
@@ -92,6 +93,7 @@ export function scoreStargazer(profile, { nowMs = Date.now() } = {}) {
       followers,
       publicRepos,
       starredAt,
+      activityAt,
       createdAt,
       signalSource,
       score: 0,
@@ -180,6 +182,7 @@ export function scoreStargazer(profile, { nowMs = Date.now() } = {}) {
     followers,
     publicRepos,
     starredAt,
+    activityAt,
     createdAt,
     signalSource,
     score: clamped,
@@ -191,8 +194,10 @@ export function scoreStargazer(profile, { nowMs = Date.now() } = {}) {
 export function sortScoredStargazers(items) {
   return [...items].sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
-    const aTime = a.starredAt ? Date.parse(a.starredAt) : 0;
-    const bTime = b.starredAt ? Date.parse(b.starredAt) : 0;
+    const aIso = a.activityAt || a.starredAt;
+    const bIso = b.activityAt || b.starredAt;
+    const aTime = aIso ? Date.parse(aIso) : 0;
+    const bTime = bIso ? Date.parse(bIso) : 0;
     if (bTime !== aTime) return bTime - aTime;
     return a.login.localeCompare(b.login);
   });

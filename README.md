@@ -142,7 +142,7 @@ npx --yes github:algominds-ai/heyalgo-cli stars algominds-ai/heyalgo-cli --since
 
 **Privacy & GitHub policy:** `heyalgo stars` runs 100% locally under your own GitHub token, sends zero stargazer data to HeyAlgo, and strictly never queries or exports user email addresses. Built for warm community engagement, not bulk email scraping.
 
-**HeyAlgo for Open Source:** Maintain an active open-source project with 100+ stars or a developer package? Apply for $1,500 in free HeyAlgo GTM credits at [https://heyalgo.ai/open-source](https://heyalgo.ai/open-source).
+**HeyAlgo for Open Source:** Maintain an active open-source project or developer package? Learn about HeyAlgo for Open Source at [https://heyalgo.ai/open-source](https://heyalgo.ai/open-source).
 
 ## Quick Start (Hosted HeyAlgo MCP)
 

@@ -27,16 +27,20 @@ inputs:
     required: false
     default: "false"
   report-path:
-    description: "Optional workspace path to copy the generated Markdown scorecard"
+    description: "Optional workspace-relative path to copy the generated Markdown scorecard"
     required: false
     default: ""
+  fail-on-partial:
+    description: "Set to true to fail the job when GitHub rate limits cause a partial result (exit code 2)"
+    required: false
+    default: "false"
 
 outputs:
   hot-count:
-    description: "Number of hot-tier stargazers matched"
+    description: "Number of hot-tier profiles matched"
     value: ${{ steps.run-stars.outputs.hot_count }}
   report-path:
-    description: "Path to generated Markdown scorecard when report-path input is set"
+    description: "Validated workspace-relative path to generated Markdown scorecard when report-path input is set"
     value: ${{ steps.run-stars.outputs.report_path }}
   exit-code:
     description: "CLI exit code (0 = complete, 2 = partial rate-limited result, 1 = error)"
@@ -62,6 +66,7 @@ runs:
         INPUT_MIN_SCORE: ${{ inputs.min-score }}
         INPUT_SLACK: ${{ inputs.slack }}
         INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        INPUT_FAIL_ON_PARTIAL: ${{ inputs.fail-on-partial }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -93,7 +98,8 @@ runs:
             import { readFileSync } from "node:fs";
             try {
               const d = JSON.parse(readFileSync(process.env.TMP_JSON, "utf8"));
-              process.stdout.write(String(d?.summary?.hotCount ?? 0));
+              const n = Number(d?.summary?.hotCount ?? 0);
+              process.stdout.write(Number.isInteger(n) && n >= 0 ? String(n) : "0");
             } catch {
               process.stdout.write("0");
             }
@@ -106,21 +112,34 @@ runs:
             cat "$tmp_md" >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -n "$INPUT_REPORT_PATH" ]; then
-            TMP_MD="$tmp_md" DEST_MD="$INPUT_REPORT_PATH" ACTION_PATH="$ACTION_PATH" node --input-type=module -e '
+            written_report=$(TMP_MD="$tmp_md" DEST_MD="$INPUT_REPORT_PATH" ACTION_PATH="$ACTION_PATH" node --input-type=module -e '
               import { readFileSync } from "node:fs";
-              import { pathToFileURL } from "node:url";
               import { join } from "node:path";
-              const { writeReportFile } = await import(pathToFileURL(join(process.env.ACTION_PATH, "../../src/report.mjs")).href);
-              writeReportFile(process.env.DEST_MD, readFileSync(process.env.TMP_MD, "utf8"));
-            '
-            written_report="$INPUT_REPORT_PATH"
+              import { pathToFileURL } from "node:url";
+
+              const { writeWorkspaceReportFile } = await import(pathToFileURL(join(process.env.ACTION_PATH, "../../src/report.mjs")).href);
+              const res = writeWorkspaceReportFile(
+                process.env.GITHUB_WORKSPACE || process.cwd(),
+                process.env.DEST_MD,
+                readFileSync(process.env.TMP_MD, "utf8"),
+              );
+              process.stdout.write(res.relPath);
+            ')
           fi
         elif [ "$code" -eq 0 ]; then
           echo "::error::Requested stargazer Markdown scorecard was not generated." >&2
           code=1
         fi
 
-        echo "hot_count=$hot_count" >> "$GITHUB_OUTPUT"
-        echo "report_path=$written_report" >> "$GITHUB_OUTPUT"
-        echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+        eof_delim="HEYALGO_EOF_$(node -e 'process.stdout.write(crypto.randomUUID().replace(/-/g, ""))')"
+        {
+          printf 'hot_count=%s\n' "$hot_count"
+          printf 'report_path<<%s\n%s\n%s\n' "$eof_delim" "$written_report" "$eof_delim"
+          printf 'exit_code=%s\n' "$code"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ "$code" -eq 2 ] && [ "$INPUT_FAIL_ON_PARTIAL" != "true" ]; then
+          echo "::warning::HeyAlgo stargazer signal monitor returned a partial result (exit code 2). Set fail-on-partial: true to fail on partial runs."
+          exit 0
+        fi
         exit "$code"
