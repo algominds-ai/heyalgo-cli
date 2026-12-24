@@ -491,4 +491,162 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
     assert.equal(sigJson.persisted.id, 77);
     assert.equal(neonInserts.length, 1);
   });
+
+  test("regression coverage: snapshotAsOf, domain-scoped cache, upfront validation, Redis outage fallback, Sentry 502, non-fatal judge, percent-encoded Neon redaction, and CLI AX", async () => {
+    // 1. Unknown top-level flag exits 1 and cache set --ttl reports --ttl
+    const ioBad = captureIo({});
+    assert.equal(await runCli(["--bogus-flag"], ioBad), 1);
+    assert.match(ioBad.readErr(), /Unknown top-level flag/);
+
+    const ioTtl = captureIo({ UPSTASH_REDIS_REST_URL: "https://r.upstash.io", UPSTASH_REDIS_REST_TOKEN: "tok" });
+    assert.equal(await runCli(["cache", "set", "k", "v", "--ttl", "0"], ioTtl), 1);
+    assert.match(ioTtl.readErr(), /Invalid --ttl/);
+
+    // 2. signal analyze validates --gateway before calling Exa (zero Exa spend on bad gateway)
+    let wastedExaCalls = 0;
+    const ioBadGw = captureIo(
+      { EXA_API_KEY: "exa_k", OPENAI_API_KEY: "sk-test-12345678901234" },
+      async () => {
+        wastedExaCalls++;
+        return jsonResponse({ results: [] });
+      },
+    );
+    assert.equal(await runCli(["signal", "analyze", "test query", "--gateway", "badgw"], ioBadGw), 1);
+    assert.equal(wastedExaCalls, 0);
+
+    // 3. Upstash runtime outage falls back gracefully instead of failing compute()
+    const fallback = await withUpstashCache(
+      {
+        namespace: "exa:search",
+        payload: { query: "resilience" },
+        ttlSeconds: 60,
+        compute: async () => ({ ok: true }),
+      },
+      {
+        env: { UPSTASH_REDIS_REST_URL: "https://down.upstash.io", UPSTASH_REDIS_REST_TOKEN: "tok" },
+        fetchImpl: async () => {
+          throw new Error("ECONNREFUSED");
+        },
+      },
+    );
+    assert.equal(fallback.hit, false);
+    assert.equal(fallback.value.ok, true);
+    assert.match(fallback.cacheError, /ECONNREFUSED/);
+
+    // 4. Percent-encoded Neon password is redacted in both encoded and decoded forms
+    await assert.rejects(
+      () =>
+        neonInitSchema({
+          env: { NEON_DATABASE_URL: "postgresql://u:p%40ss%2Fword@ep-sec.neon.tech/db" },
+          fetchImpl: async () => jsonResponse({ message: "Denied for p@ss/word" }, 401),
+        }),
+      (err) => {
+        assert.ok(!err.message.includes("p@ss/word"));
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+
+    // 5. Server passes snapshotAsOf, separates domain-filtered cache keys, rejects bad cacheTtl upfront, and captures 502 in Sentry
+    const exaBodies = [];
+    let sentryCaptured = false;
+    const cacheMap = new Map();
+    let failUpstream = false;
+    const server = createSignalServer(
+      { version: "0.3.0" },
+      {
+        env: {
+          EXA_API_KEY: "exa_k",
+          HEYALGO_SERVER_TOKEN: "tok_999",
+          UPSTASH_REDIS_REST_URL: "https://redis.upstash.io",
+          UPSTASH_REDIS_REST_TOKEN: "up_t",
+          HEYALGO_SENTRY_DSN: "https://pub@o1.ingest.sentry.io/42",
+        },
+        fetchImpl: async (url, init) => {
+          const u = String(url);
+          if (u.includes("/api/42/envelope/")) {
+            sentryCaptured = true;
+            return new Response("{}", { status: 200 });
+          }
+          if (u === "https://redis.upstash.io") {
+            const cmd = JSON.parse(init.body);
+            if (cmd[0] === "GET") return jsonResponse({ result: cacheMap.get(cmd[1]) ?? null });
+            if (cmd[0] === "SET") {
+              cacheMap.set(cmd[1], cmd[2]);
+              return jsonResponse({ result: "OK" });
+            }
+          }
+          if (u.startsWith("https://api.exa.ai/search")) {
+            if (failUpstream) return jsonResponse({ error: "Upstream exploded" }, 500);
+            const parsedBody = JSON.parse(init.body);
+            exaBodies.push(parsedBody);
+            return jsonResponse({
+              requestId: `r_${exaBodies.length}`,
+              results: [{ title: "Hit", url: "https://exa.ai/", highlights: ["ok"] }],
+            });
+          }
+          return jsonResponse({ error: "unexpected" }, 404);
+        },
+      },
+    );
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+    try {
+      const badTtl = await fetch(`http://127.0.0.1:${port}/api/search`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: "Bearer tok_999" },
+        body: JSON.stringify({ query: "q", cache: true, cacheTtl: 0 }),
+      });
+      assert.equal(badTtl.status, 400);
+      assert.equal(exaBodies.length, 0);
+
+      const snapA = await fetch(`http://127.0.0.1:${port}/api/search`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: "Bearer tok_999" },
+        body: JSON.stringify({ query: "q", asOf: "2026-12-01", includeDomains: ["exa.ai"], cache: true }),
+      });
+      assert.equal(snapA.status, 200);
+      assert.equal(exaBodies[0].contents.snapshotAsOf, "2026-12-01");
+
+      // Different domain filter must NOT hit snapA's cache entry
+      const snapB = await fetch(`http://127.0.0.1:${port}/api/search`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: "Bearer tok_999" },
+        body: JSON.stringify({ query: "q", asOf: "2026-12-01", includeDomains: ["stripe.com"], cache: true }),
+      }).then((r) => r.json());
+      assert.equal(snapB.cache.hit, false);
+      assert.equal(exaBodies.length, 2);
+
+      // Upstream 500 surfaces as 502 and reports to Sentry
+      failUpstream = true;
+      const errRes = await fetch(`http://127.0.0.1:${port}/api/search`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: "Bearer tok_999" },
+        body: JSON.stringify({ query: "fail" }),
+      });
+      assert.equal(errRes.status, 502);
+      assert.equal(sentryCaptured, true);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+
+    // 6. Eval judge failure does not abort runExaEval
+    const ioEval = captureIo(
+      { EXA_API_KEY: "exa_k", OPENAI_API_KEY: "sk-test-000000000000" },
+      async (url) => {
+        if (String(url).startsWith("https://api.exa.ai/search")) {
+          return jsonResponse({ results: [{ title: "Exa AI", url: "https://exa.ai/", highlights: ["search"] }] });
+        }
+        if (String(url).includes("/chat/completions")) {
+          return jsonResponse({ error: { message: "rate limited" } }, 429);
+        }
+        return jsonResponse({ results: [{ title: "Stripe", url: "https://stripe.com/", highlights: ["payments"] }], answers: { is_b2b: { type: "noul", noul: 0.99 }, operating_status: { type: "choice", choice: "operating" } } });
+      },
+    );
+    const evalCode = await runCli(["exa", "eval", "--judge", "openai", "--json"], ioEval);
+    const evalOut = JSON.parse(ioEval.readOut());
+    assert.ok(evalCode === 0 || evalCode === 1);
+    assert.ok(evalOut.cases.length > 0);
+    assert.match(evalOut.cases[0].judge.error, /429|rate limited/);
+  });
 });

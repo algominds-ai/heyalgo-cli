@@ -54,7 +54,17 @@ const HISTORY_QUERIES = {
 function redactConnectionString(text, connectionString, password) {
   let out = String(text ?? "");
   if (connectionString) out = out.split(connectionString).join("[REDACTED_NEON_URL]");
-  if (password && password.length >= 4) out = out.split(password).join("[REDACTED]");
+  if (password && password.length >= 4) {
+    out = out.split(password).join("[REDACTED]");
+    try {
+      const decoded = decodeURIComponent(password);
+      if (decoded && decoded !== password && decoded.length >= 4) {
+        out = out.split(decoded).join("[REDACTED]");
+      }
+    } catch {
+      // Ignore malformed percent-encoding.
+    }
+  }
   return out.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, "[REDACTED_POSTGRES_URL]");
 }
 

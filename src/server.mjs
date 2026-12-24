@@ -1,11 +1,13 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { exaDiff, exaSearch } from "./exa.mjs";
-import { neonSaveSnapshot, resolveNeonAiGatewayConfig, resolveNeonConfig } from "./neon.mjs";
-import { analyzeSignals } from "./openai.mjs";
+import { neonSaveSnapshot, requireNeonConfig, resolveNeonAiGatewayConfig, resolveNeonConfig } from "./neon.mjs";
+import { analyzeSignals, resolveAiProviderConfig } from "./openai.mjs";
 import { captureSentryException, resolveSentryConfig } from "./sentry.mjs";
 import {
   DEFAULT_CACHE_TTL_SECONDS,
+  parseCacheTtl,
+  requireUpstashRedisConfig,
   resolveUpstashRedisConfig,
   resolveUpstashVectorConfig,
   withUpstashCache,
@@ -199,28 +201,59 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
       try {
         const body = await readJsonBody(req);
         const useCache = body.cache === true;
-        const cacheTtl = body.cacheTtl ?? DEFAULT_CACHE_TTL_SECONDS;
         const persistNeon = body.persist === "neon";
 
+        if (body.persist !== undefined && body.persist !== null && body.persist !== false && !persistNeon) {
+          const err = new Error(`Unsupported persist target "${body.persist}". Supported: "neon".`);
+          err.statusCode = 400;
+          throw err;
+        }
+        let validatedCacheTtl = DEFAULT_CACHE_TTL_SECONDS;
+        if (useCache) {
+          try {
+            requireUpstashRedisConfig(env);
+            validatedCacheTtl = parseCacheTtl(body.cacheTtl, DEFAULT_CACHE_TTL_SECONDS, "cacheTtl");
+          } catch (err) {
+            err.statusCode = 400;
+            throw err;
+          }
+        }
+        if (persistNeon) {
+          try {
+            requireNeonConfig(env);
+          } catch (err) {
+            err.statusCode = 400;
+            throw err;
+          }
+        }
+
         if (path === "/api/search") {
-          const run = () =>
-            exaSearch(
-              body.query,
+          const searchOpts = {
+            numResults: body.numResults,
+            type: body.type,
+            snapshotAsOf: body.asOf,
+            includeDomains: body.includeDomains,
+            excludeDomains: body.excludeDomains,
+          };
+          const run = () => exaSearch(body.query, searchOpts, ctx);
+          if (useCache) {
+            const cached = await withUpstashCache(
               {
-                numResults: body.numResults,
-                type: body.type,
-                asOf: body.asOf,
-                includeDomains: body.includeDomains,
-                excludeDomains: body.excludeDomains,
+                namespace: "exa:search",
+                payload: { query: body.query, ...searchOpts },
+                ttlSeconds: validatedCacheTtl,
+                compute: run,
               },
               ctx,
             );
-          if (useCache) {
-            const cached = await withUpstashCache(
-              { namespace: "exa:search", payload: { query: body.query, numResults: body.numResults, type: body.type, asOf: body.asOf }, ttlSeconds: cacheTtl, compute: run },
-              ctx,
-            );
-            sendJson(res, 200, { ...cached.value, cache: { hit: cached.hit, key: cached.key } });
+            sendJson(res, 200, {
+              ...cached.value,
+              cache: {
+                hit: cached.hit,
+                key: cached.key,
+                ...(cached.cacheError ? { error: cached.cacheError } : {}),
+              },
+            });
             return;
           }
           const result = await run();
@@ -253,17 +286,40 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
         }
 
         if (path === "/api/analyze") {
-          const searchRes = await exaSearch(
-            body.query,
-            {
-              numResults: body.numResults ?? 5,
-              type: body.type,
-              asOf: body.asOf,
-              includeDomains: body.includeDomains,
-              excludeDomains: body.excludeDomains,
-            },
-            ctx,
-          );
+          try {
+            resolveAiProviderConfig(body.gateway || "openai", env);
+          } catch (err) {
+            err.statusCode = 400;
+            throw err;
+          }
+          const searchOpts = {
+            numResults: body.numResults ?? 5,
+            type: body.type,
+            snapshotAsOf: body.asOf,
+            includeDomains: body.includeDomains,
+            excludeDomains: body.excludeDomains,
+          };
+          let searchRes;
+          let cacheMeta = null;
+          if (useCache) {
+            const cached = await withUpstashCache(
+              {
+                namespace: "signal:evidence",
+                payload: { query: body.query, ...searchOpts },
+                ttlSeconds: validatedCacheTtl,
+                compute: () => exaSearch(body.query, searchOpts, ctx),
+              },
+              ctx,
+            );
+            searchRes = cached.value;
+            cacheMeta = {
+              hit: cached.hit,
+              key: cached.key,
+              ...(cached.cacheError ? { error: cached.cacheError } : {}),
+            };
+          } else {
+            searchRes = await exaSearch(body.query, searchOpts, ctx);
+          }
           const analysis = await analyzeSignals(
             {
               query: body.query,
@@ -285,18 +341,27 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
               },
               ctx,
             );
-            sendJson(res, 200, { ...analysis, persisted: { provider: "neon", id: saved.id } });
+            sendJson(res, 200, {
+              ...analysis,
+              ...(cacheMeta ? { cache: cacheMeta } : {}),
+              persisted: { provider: "neon", id: saved.id },
+            });
             return;
           }
-          sendJson(res, 200, analysis);
+          sendJson(res, 200, cacheMeta ? { ...analysis, cache: cacheMeta } : analysis);
           return;
         }
       } catch (err) {
-        const status = err?.statusCode || 400;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isClientValidation =
+          typeof err?.statusCode === "number"
+            ? err.statusCode < 500
+            : /^(Invalid|Missing|Usage:|Unsupported|Expected|Unknown)/i.test(msg);
+        const status = typeof err?.statusCode === "number" ? err.statusCode : (isClientValidation ? 400 : 502);
         if (status >= 500) {
           await captureSentryException(err, { route: path }, { ...ctx, release: `heyalgo-cli@${version}` });
         }
-        sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+        sendJson(res, status, { error: msg });
         return;
       }
     }

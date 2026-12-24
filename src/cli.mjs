@@ -31,13 +31,15 @@ import {
   neonSaveDecision,
   neonSaveEvalRun,
   neonSaveSnapshot,
+  requireNeonConfig,
 } from "./neon.mjs";
-import { analyzeSignals, DEFAULT_OPENAI_MODEL, judgeEvalCase } from "./openai.mjs";
+import { analyzeSignals, DEFAULT_OPENAI_MODEL, judgeEvalCase, resolveAiProviderConfig } from "./openai.mjs";
 import { captureSentryException } from "./sentry.mjs";
 import { createSignalServer, inspectIntegrationStatus } from "./server.mjs";
 import {
   DEFAULT_CACHE_TTL_SECONDS,
   parseCacheTtl,
+  requireUpstashRedisConfig,
   upstashDel,
   upstashGet,
   upstashPing,
@@ -183,6 +185,8 @@ Options:
   --highlights                 Return concise query-relevant highlights (default)
   --text                       Return full extracted page text
   --summary                    Return page summaries
+  --cache                      Cache response in Upstash Redis (requires UPSTASH_REDIS_REST_*)
+  --cache-ttl <seconds>        Upstash Redis cache TTL in seconds (default: 3600)
   --json                       Machine-readable JSON output
 `,
   contents: `heyalgo exa contents — Extract clean page text, highlights, or summaries (requires EXA_API_KEY)
@@ -930,8 +934,14 @@ async function cmdExa(positional, flags, io) {
     const query = rest.join(" ").trim();
     if (!query) {
       throw new Error(
-        'Usage: npx heyalgo exa decide <query> [--domain acme.com] [--preset qualify] [--question "key:question"] [--decisions-file rubric.json] [--json]',
+        'Usage: npx heyalgo exa decide <query> [--domain acme.com] [--preset qualify] [--question "key:question"] [--decisions-file rubric.json] [--persist neon] [--json]',
       );
+    }
+    if (flags.persist !== undefined) {
+      if (String(flags.persist).trim().toLowerCase() !== "neon") {
+        throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+      }
+      requireNeonConfig(io.env);
     }
     const res = await exaDecide(
       query,
@@ -982,6 +992,12 @@ async function cmdExa(positional, flags, io) {
 
   if (sub === "diff") {
     const query = rest.join(" ").trim();
+    if (flags.persist !== undefined) {
+      if (String(flags.persist).trim().toLowerCase() !== "neon") {
+        throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+      }
+      requireNeonConfig(io.env);
+    }
     const res = await exaDiff(
       query,
       {
@@ -1069,6 +1085,16 @@ async function cmdExa(positional, flags, io) {
     if (judgeMode && judgeMode !== "openai" && judgeMode !== "neon") {
       throw new Error(`Unsupported --judge "${flags.judge}". Use "openai" or "neon".`);
     }
+    const resolvedGateway = flags.gateway || (judgeMode === "neon" ? "neon" : "openai");
+    if (judgeMode) {
+      resolveAiProviderConfig(resolvedGateway, io.env);
+    }
+    if (flags.persist !== undefined) {
+      if (String(flags.persist).trim().toLowerCase() !== "neon") {
+        throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+      }
+      requireNeonConfig(io.env);
+    }
     const evalCtx = judgeMode
       ? {
           ...ctx,
@@ -1077,7 +1103,7 @@ async function cmdExa(positional, flags, io) {
               {
                 ...info,
                 model: flags.model || DEFAULT_OPENAI_MODEL,
-                gateway: flags.gateway || (judgeMode === "neon" ? "neon" : "openai"),
+                gateway: resolvedGateway,
               },
               ctx,
             ),
@@ -1090,15 +1116,12 @@ async function cmdExa(positional, flags, io) {
         ? Number((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1))
         : null;
       report.judge = {
-        provider: flags.gateway || (judgeMode === "neon" ? "neon" : "openai"),
+        provider: resolvedGateway,
         model: flags.model || DEFAULT_OPENAI_MODEL,
         avgScore,
       };
     }
     if (flags.persist !== undefined) {
-      if (String(flags.persist).trim().toLowerCase() !== "neon") {
-        throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
-      }
       const saved = await neonSaveEvalRun(report, ctx);
       report.persisted = { provider: "neon", id: saved.id };
     }
@@ -1175,6 +1198,8 @@ async function cmdExa(positional, flags, io) {
 function printSignalHelp(out = process.stdout) {
   out.write(`heyalgo signal — OpenAI & Neon AI Gateway buying-signal synthesis grounded in Exa search
 
+Requires EXA_API_KEY plus OPENAI_API_KEY (or NEON_AI_GATEWAY_URL + NEON_AI_GATEWAY_KEY with --gateway neon).
+
 Usage:
   npx heyalgo signal analyze <query> [options]
 
@@ -1186,9 +1211,9 @@ Options:
   --exclude-domains <x.com>    Exclude domains
   --model <name>               Model ID (default: ${DEFAULT_OPENAI_MODEL})
   --gateway <openai|neon>      Inference provider (default: openai; "neon" uses Neon AI Gateway)
-  --cache                      Cache Exa search evidence in Upstash Redis
+  --cache                      Cache Exa search evidence in Upstash Redis (requires UPSTASH_REDIS_REST_*)
   --cache-ttl <seconds>        Upstash Redis TTL in seconds (default: ${DEFAULT_CACHE_TTL_SECONDS})
-  --persist neon               Persist synthesized signal snapshot to Neon Postgres
+  --persist neon               Persist synthesized signal snapshot to Neon Postgres (requires NEON_DATABASE_URL)
   --json                       Machine-readable JSON output
 `);
 }
@@ -1208,6 +1233,20 @@ async function cmdSignal(positional, flags, io) {
   if (!query) {
     throw new Error("Usage: npx heyalgo signal analyze <query> [--model gpt-4.1-mini] [--gateway openai|neon] [--json]");
   }
+  const gateway = flags.gateway || "openai";
+  // Validate provider, cache, and Neon persistence up front before spending Exa credits.
+  resolveAiProviderConfig(gateway, io.env);
+  if (flags.cache === true) {
+    requireUpstashRedisConfig(io.env);
+    parseCacheTtl(flags["cache-ttl"], DEFAULT_CACHE_TTL_SECONDS);
+  }
+  if (flags.persist !== undefined) {
+    if (String(flags.persist).trim().toLowerCase() !== "neon") {
+      throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+    }
+    requireNeonConfig(io.env);
+  }
+
   const ctx = { env: io.env, fetchImpl: io.fetchImpl, todayUtc: io.todayUtc };
   const searchOpts = {
     numResults: flags.num ?? 5,
@@ -1358,8 +1397,8 @@ async function cmdCache(positional, flags, io) {
     if (!key || !value) {
       throw new Error("Usage: npx heyalgo cache set <key> <value> [--ttl 3600]");
     }
-    const ttl = parseCacheTtl(flags.ttl, DEFAULT_CACHE_TTL_SECONDS);
-    const result = await upstashSet(key, value, ttl, ctx);
+    const ttl = parseCacheTtl(flags.ttl, DEFAULT_CACHE_TTL_SECONDS, "--ttl");
+    const result = await upstashSet(key, value, ttl, ctx, "--ttl");
     if (flags.json) {
       io.stdout.write(`${JSON.stringify({ key, ttl, result }, null, 2)}\n`);
       return 0;
@@ -1465,6 +1504,17 @@ async function cmdDb(positional, flags, io) {
   throw new Error(`Unhandled db subcommand: "${sub}".`);
 }
 
+const DOCTOR_ENV_HINTS = {
+  exa: "EXA_API_KEY",
+  openai: "OPENAI_API_KEY",
+  upstashRedis: "UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN",
+  upstashVector: "UPSTASH_VECTOR_REST_URL + UPSTASH_VECTOR_REST_TOKEN",
+  neonPostgres: "NEON_DATABASE_URL",
+  neonAiGateway: "NEON_AI_GATEWAY_URL + NEON_AI_GATEWAY_KEY",
+  sentry: "HEYALGO_SENTRY_DSN",
+  serverTokenConfigured: "HEYALGO_SERVER_TOKEN",
+};
+
 async function cmdDoctor(flags, io) {
   if (flags.help || flags.h) {
     io.stdout.write("Usage: npx heyalgo doctor [--json]\nInspect Node runtime and configured OSS stack integrations (never prints secrets).\n");
@@ -1477,6 +1527,7 @@ async function cmdDoctor(flags, io) {
     node: process.version,
     dependencies: 0,
     integrations,
+    envHints: DOCTOR_ENV_HINTS,
   };
   if (flags.json) {
     io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
@@ -1484,7 +1535,8 @@ async function cmdDoctor(flags, io) {
   }
   io.stdout.write(`\nHeyAlgo CLI v${report.version} (Node ${report.node}, 0 runtime dependencies)\n\n`);
   for (const [k, ok] of Object.entries(integrations)) {
-    io.stdout.write(`  [${ok ? "OK" : "--"}] ${k}\n`);
+    const hint = DOCTOR_ENV_HINTS[k] ? ` (${ok ? "configured" : `set ${DOCTOR_ENV_HINTS[k]}`})` : "";
+    io.stdout.write(`  [${ok ? "ok" : "missing"}] ${k}${hint}\n`);
   }
   return 0;
 }
@@ -1492,7 +1544,22 @@ async function cmdDoctor(flags, io) {
 async function cmdServe(flags, io) {
   if (flags.help || flags.h) {
     io.stdout.write(
-      `Usage: npx heyalgo serve [--port 8080] [--host 0.0.0.0]\nRun self-hosted Railway-ready Signal Worker HTTP server.\nSet HEYALGO_SERVER_TOKEN to enable authenticated POST /api/* endpoints.\n`,
+      `heyalgo serve — Self-hosted Railway-ready Signal Worker HTTP server
+
+Usage:
+  npx heyalgo serve [--port 8080] [--host 0.0.0.0]
+
+Routes:
+  GET  /health         JSON health & configured integration booleans (public)
+  GET  /               Interactive status dashboard HTML (public)
+  POST /api/search     {"query","numResults?","type?","asOf?","includeDomains?","excludeDomains?","cache?","cacheTtl?"}
+  POST /api/diff       {"query","asOf","numResults?","type?","persist?":"neon"}
+  POST /api/analyze    {"query","numResults?","asOf?","model?","gateway?":"openai|neon","cache?","persist?":"neon"}
+
+Authentication:
+  POST /api/* fails closed (503) unless HEYALGO_SERVER_TOKEN is set.
+  Pass header: Authorization: Bearer $HEYALGO_SERVER_TOKEN
+`,
     );
     return 0;
   }
@@ -1546,7 +1613,17 @@ export async function runCli(
   }
 
   const SUBCOMMAND_HELP_OWNERS = new Set(["exa", "signal", "cache", "db", "doctor", "serve"]);
-  if (!command || command === "help" || (!SUBCOMMAND_HELP_OWNERS.has(command) && (flags.help || flags.h))) {
+  if (!command) {
+    const unknownTopFlags = Object.keys(flags).filter((k) => k !== "help" && k !== "h" && k !== "version" && k !== "v");
+    if (unknownTopFlags.length > 0) {
+      const msg = `Unknown top-level flag "--${unknownTopFlags[0]}". Run \`npx heyalgo --help\`.`;
+      io.stderr.write(flags.json ? `${JSON.stringify({ error: msg })}\n` : `Error: ${msg}\n`);
+      return 1;
+    }
+    printHelp(io.stdout);
+    return 0;
+  }
+  if (command === "help" || (!SUBCOMMAND_HELP_OWNERS.has(command) && (flags.help || flags.h))) {
     printHelp(io.stdout);
     return 0;
   }

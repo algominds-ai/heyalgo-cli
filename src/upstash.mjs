@@ -98,15 +98,15 @@ export function buildCacheKey(namespace, payload) {
   return `heyalgo:${safeNamespace}:${hash}`;
 }
 
-export function parseCacheTtl(raw, defaultTtl = DEFAULT_CACHE_TTL_SECONDS) {
+export function parseCacheTtl(raw, defaultTtl = DEFAULT_CACHE_TTL_SECONDS, flagName = "--cache-ttl") {
   if (raw === undefined || raw === null || raw === "") return defaultTtl;
   const str = String(raw).trim();
   if (!/^\d+$/.test(str)) {
-    throw new Error(`Invalid --cache-ttl "${raw}". Expected an integer number of seconds (1..${MAX_CACHE_TTL_SECONDS}).`);
+    throw new Error(`Invalid ${flagName} "${raw}". Expected an integer number of seconds (1..${MAX_CACHE_TTL_SECONDS}).`);
   }
   const n = Number(str);
   if (n < 1 || n > MAX_CACHE_TTL_SECONDS) {
-    throw new Error(`Invalid --cache-ttl "${raw}". Must be between 1 and ${MAX_CACHE_TTL_SECONDS} seconds.`);
+    throw new Error(`Invalid ${flagName} "${raw}". Must be between 1 and ${MAX_CACHE_TTL_SECONDS} seconds.`);
   }
   return n;
 }
@@ -176,11 +176,11 @@ export async function upstashGet(key, ctx = {}) {
   return upstashRedisCommand(["GET", key.trim()], ctx);
 }
 
-export async function upstashSet(key, value, ttlSeconds = DEFAULT_CACHE_TTL_SECONDS, ctx = {}) {
+export async function upstashSet(key, value, ttlSeconds = DEFAULT_CACHE_TTL_SECONDS, ctx = {}, flagName = "--cache-ttl") {
   if (typeof key !== "string" || !key.trim()) {
     throw new Error("Cache key is required.");
   }
-  const ttl = parseCacheTtl(ttlSeconds);
+  const ttl = parseCacheTtl(ttlSeconds, DEFAULT_CACHE_TTL_SECONDS, flagName);
   const serialized = typeof value === "string" ? value : JSON.stringify(value);
   return upstashRedisCommand(["SET", key.trim(), serialized, "EX", String(ttl)], ctx);
 }
@@ -193,19 +193,31 @@ export async function upstashDel(key, ctx = {}) {
 }
 
 export async function withUpstashCache({ namespace, payload, ttlSeconds = DEFAULT_CACHE_TTL_SECONDS, compute }, ctx = {}) {
+  // Validate configuration and TTL up front before running compute() (which may incur API spend).
+  requireUpstashRedisConfig(ctx.env);
+  const validatedTtl = parseCacheTtl(ttlSeconds);
   const key = buildCacheKey(namespace, payload);
-  const cachedRaw = await upstashGet(key, ctx);
-  if (typeof cachedRaw === "string" && cachedRaw.length > 0) {
-    try {
-      const parsed = JSON.parse(cachedRaw);
-      return { hit: true, key, value: parsed };
-    } catch {
-      // Corrupt cache entry: recompute and overwrite.
+  let cacheError = null;
+  try {
+    const cachedRaw = await upstashGet(key, ctx);
+    if (typeof cachedRaw === "string" && cachedRaw.length > 0) {
+      try {
+        const parsed = JSON.parse(cachedRaw);
+        return { hit: true, key, value: parsed };
+      } catch {
+        // Corrupt cache entry: recompute and overwrite.
+      }
     }
+  } catch (err) {
+    cacheError = err instanceof Error ? err.message : String(err);
   }
   const value = await compute();
-  await upstashSet(key, value, ttlSeconds, ctx);
-  return { hit: false, key, value };
+  try {
+    await upstashSet(key, value, validatedTtl, ctx);
+  } catch (err) {
+    cacheError = err instanceof Error ? err.message : String(err);
+  }
+  return cacheError ? { hit: false, key, value, cacheError } : { hit: false, key, value };
 }
 
 export async function upstashVectorInfo(ctx = {}) {

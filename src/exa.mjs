@@ -1220,13 +1220,19 @@ export async function runExaEval(suite, ctx = {}) {
       failures,
     };
     if (typeof ctx.judgeCase === "function") {
-      caseResult.judge = await ctx.judgeCase({
-        evalCase: testCase,
-        resultCount: results.length,
-        sampleUrls: results.slice(0, 5).map((r) => r?.url || r?.id || "").filter(Boolean),
-        sampleSnippets: results.slice(0, 5).map((r) => extractExcerpt(r, 240)).filter(Boolean),
-        deterministicPassed: caseResult.passed,
-      });
+      try {
+        caseResult.judge = await ctx.judgeCase({
+          evalCase: testCase,
+          resultCount: results.length,
+          sampleUrls: results.slice(0, 5).map((r) => r?.url || r?.id || "").filter(Boolean),
+          sampleSnippets: results.slice(0, 5).map((r) => extractExcerpt(r, 240)).filter(Boolean),
+          deterministicPassed: caseResult.passed,
+        });
+      } catch (judgeErr) {
+        caseResult.judge = {
+          error: judgeErr instanceof Error ? judgeErr.message : String(judgeErr),
+        };
+      }
     }
     caseResults.push(caseResult);
   }
