@@ -2,6 +2,28 @@
 
 All notable changes to `heyalgo-cli` are documented here.
 
+## [0.4.0] - 2026-12-24
+
+### Added
+- **Native OpenAI Responses API (`/v1/responses`) with Strict JSON Schema Structured Outputs (`src/openai.mjs`)**:
+  - `heyalgo signal analyze` and `heyalgo exa eval --judge openai` now default to `POST /v1/responses` with `text.format.type = "json_schema"`, `strict: true`, `store: false`, and explicit model-refusal handling.
+  - Added `--api <responses|chat>` flag (and `api` option on `POST /api/analyze`), preserving `/chat/completions` by default for `--gateway neon` and custom `OPENAI_BASE_URL` OpenAI-compatible gateways.
+- **OpenAI Codex CLI Integration (`src/codex.mjs`)**:
+  - `heyalgo codex doctor` inspects Codex CLI availability, `~/.codex/config.toml` MCP wiring, local `AGENTS.md`, and stack env flags without printing secrets.
+  - `heyalgo codex init [--with-workflow] [--force]` non-destructively scaffolds `AGENTS.md`, `.codex/eval-suite.json`, and an optional step-scoped GitHub Actions workflow.
+- **Reusable Composite GitHub Action (`action.yml`) & Workflow Template (`templates/codex/github-action-evals.yml`)**:
+  - Run deterministic Exa + OpenAI Responses API evals in any repo via `uses: algominds-ai/heyalgo-cli@v0.4.0`, automatically writing scorecards to `GITHUB_STEP_SUMMARY` with step-scoped secrets only.
+- **Zero-Dependency Markdown & HTML Eval Scorecards (`src/report.mjs`)**:
+  - Added `--markdown <path>` and `--html <path>` on `heyalgo exa eval` (written even on failing runs so CI always produces reviewable scorecards).
+- **Verified Live Benchmark (`evals/BENCHMARK.md`)**: committed real measured latency, cost, and OpenAI Responses API LLM-as-Judge results from live runs.
+- **OSS Community & Security Infrastructure**: added `SECURITY.md`, GitHub Issue templates (`.github/ISSUE_TEMPLATE/`), and `.github/PULL_REQUEST_TEMPLATE.md`.
+
+### Fixed
+- **Recursive Sentry Redaction (`src/sentry.mjs`)**: `captureSentryException` now recursively scrubs secrets and sensitive fields inside nested objects and arrays in `extra` context.
+- **Skip Sentry on CLI User-Input Errors (`src/cli.mjs`)**: typos, invalid flags, and missing env usage errors no longer emit noisy Sentry events; added 2s CLI Sentry flush timeout.
+- **Full-Array Citation Grounding (`src/openai.mjs`)**: `analyzeSignals` now validates URL grounding across every returned signal (even beyond index 10) before trusting aggregate summary/action fields.
+- **Worker `503` vs `400` & Privacy Toggle (`src/server.mjs`)**: missing server env vars (`EXA_API_KEY`, `OPENAI_API_KEY`, `NEON_DATABASE_URL`, `UPSTASH_*`) now return `503` (and report to opt-in Sentry) instead of `400`; added `HEYALGO_HIDE_HEALTH_DETAILS=true` to hide integration flags on unauthenticated `/health` and `/` requests.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

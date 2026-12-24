@@ -1,0 +1,26 @@
+name: Bug Report
+description: Report a CLI, integration, or eval bug in heyalgo-cli
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Command & reproduction steps
+      description: Include the exact command (never paste API keys or secrets).
+      placeholder: "npx heyalgo exa search \"...\" --json"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Node.js version & OS
+      placeholder: "Node v22.14.0, macOS / Ubuntu"
+    validations:
+      required: true

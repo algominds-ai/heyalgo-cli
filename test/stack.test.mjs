@@ -243,7 +243,7 @@ describe("OpenAI & Neon AI Gateway signal analysis and eval judge", () => {
     assert.equal(res.confidence, 0.91);
   });
 
-  test("judgeEvalCase clamps scores cleanly", async () => {
+  test("judgeEvalCase clamps scores cleanly via OpenAI Responses API", async () => {
     const res = await judgeEvalCase(
       {
         evalCase: { id: "c1", mode: "search", query: "exa" },
@@ -254,27 +254,28 @@ describe("OpenAI & Neon AI Gateway signal analysis and eval judge", () => {
       },
       {
         env: { OPENAI_API_KEY: "fixture-openai-key" },
-        fetchImpl: async () =>
-          jsonResponse({
+        fetchImpl: async (url, init) => {
+          assert.equal(url, "https://api.openai.com/v1/responses");
+          const body = JSON.parse(init.body);
+          assert.equal(body.store, false);
+          assert.equal(body.text.format.type, "json_schema");
+          assert.equal(body.text.format.strict, true);
+          return jsonResponse({
             model: "gpt-4.1-mini",
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    relevance: 95,
-                    freshness: 90,
-                    actionability: 88,
-                    overall: 92,
-                    rationale: "Directly grounded in official Exa docs.",
-                  }),
-                },
-              },
-            ],
-          }),
+            output_text: JSON.stringify({
+              relevance: 95,
+              freshness: 90,
+              actionability: 88,
+              overall: 92,
+              rationale: "Directly grounded in official Exa docs.",
+            }),
+          });
+        },
       },
     );
     assert.equal(res.overall, 92);
     assert.equal(res.provider, "openai");
+    assert.equal(res.api, "responses");
   });
 });
 
@@ -444,29 +445,23 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
           return jsonResponse({ result: "OK" });
         }
       }
-      if (sUrl === "https://api.openai.com/v1/chat/completions") {
+      if (sUrl === "https://api.openai.com/v1/responses") {
         return jsonResponse({
           model: "gpt-4.1-mini",
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  summary: "Acme announced Series A funding.",
-                  confidence: 0.92,
-                  recommendedAction: "Congratulate founder on Series A.",
-                  signals: [
-                    {
-                      title: "Series A Funding",
-                      category: "funding",
-                      urgency: "high",
-                      evidenceUrl: "https://acme.dev/news",
-                      reason: "Freshly announced.",
-                    },
-                  ],
-                }),
+          output_text: JSON.stringify({
+            summary: "Acme announced Series A funding.",
+            confidence: 0.92,
+            recommendedAction: "Congratulate founder on Series A.",
+            signals: [
+              {
+                title: "Series A Funding",
+                category: "funding",
+                urgency: "high",
+                evidenceUrl: "https://acme.dev/news",
+                reason: "Freshly announced.",
               },
-            },
-          ],
+            ],
+          }),
         });
       }
       if (sUrl === "https://ep-test.neon.tech/sql") {
@@ -643,7 +638,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
         if (String(url).startsWith("https://api.exa.ai/search")) {
           return jsonResponse({ results: [{ title: "Exa AI", url: "https://exa.ai/", highlights: ["search"] }] });
         }
-        if (String(url).includes("/chat/completions")) {
+        if (String(url).includes("/responses") || String(url).includes("/chat/completions")) {
           return jsonResponse({ error: { message: "rate limited" } }, 429);
         }
         return jsonResponse({ results: [{ title: "Stripe", url: "https://stripe.com/", highlights: ["payments"] }], answers: { is_b2b: { type: "noul", noul: 0.99 }, operating_status: { type: "choice", choice: "operating" } } });
@@ -769,21 +764,15 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
         fetchImpl: async () =>
           jsonResponse({
             model: "gpt-4.1-mini",
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    summary: "Mixed",
-                    confidence: 0.85,
-                    recommendedAction: "Follow up",
-                    signals: [
-                      { title: "Real signal", category: "launch", urgency: "high", evidenceUrl: "https://acme.dev/real/", reason: "Real" },
-                      { title: "Hallucinated", category: "funding", urgency: "high", evidenceUrl: "https://fake.example.com/nope", reason: "Made up" },
-                    ],
-                  }),
-                },
-              },
-            ],
+            output_text: JSON.stringify({
+              summary: "Mixed",
+              confidence: 0.85,
+              recommendedAction: "Follow up",
+              signals: [
+                { title: "Real signal", category: "launch", urgency: "high", evidenceUrl: "https://acme.dev/real/", reason: "Real" },
+                { title: "Hallucinated", category: "funding", urgency: "high", evidenceUrl: "https://fake.example.com/nope", reason: "Made up" },
+              ],
+            }),
           }),
       },
     );
@@ -798,7 +787,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
           { evalCase: { id: "c1", mode: "search", query: "exa" }, resultCount: 1, deterministicPassed: true },
           {
             env: { OPENAI_API_KEY: "fixture-openai-key" },
-            fetchImpl: async () => jsonResponse({ model: "gpt-4.1-mini", choices: [{ message: { content: "{}" } }] }),
+            fetchImpl: async () => jsonResponse({ model: "gpt-4.1-mini", output_text: "{}" }),
           },
         ),
       /missing finite numeric field/,
@@ -808,7 +797,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
     const ioEvalErrText = captureIo(
       { EXA_API_KEY: "exa_k", OPENAI_API_KEY: "fixture-openai-key" },
       async (url) => {
-        if (String(url).includes("/chat/completions")) return jsonResponse({ error: { message: "upstream 503" } }, 503);
+        if (String(url).includes("/responses") || String(url).includes("/chat/completions")) return jsonResponse({ error: { message: "upstream 503" } }, 503);
         return jsonResponse({
           results: [{ title: "Exa AI", url: "https://exa.ai/", highlights: ["Exa search Stripe"] }],
           answers: { is_b2b: { type: "noul", noul: 0.99 }, operating_status: { type: "choice", choice: "operating" } },
@@ -830,22 +819,16 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
       },
       async (url, init) => {
         const s = String(url);
-        if (s.includes("/chat/completions")) {
+        if (s.includes("/responses")) {
           return jsonResponse({
             model: "gpt-4.1-mini",
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    relevance: 94,
-                    freshness: 92,
-                    actionability: 90,
-                    overall: 92,
-                    rationale: "Grounded and fresh.",
-                  }),
-                },
-              },
-            ],
+            output_text: JSON.stringify({
+              relevance: 94,
+              freshness: 92,
+              actionability: 90,
+              overall: 92,
+              rationale: "Grounded and fresh.",
+            }),
           });
         }
         if (s === "https://ep-eval.neon.tech/sql") {
@@ -883,21 +866,15 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
         if (s.startsWith("https://api.exa.ai/search")) {
           return jsonResponse({ results: [{ title: "Acme", url: "https://acme.dev/a", highlights: ["launch"] }] });
         }
-        if (s.includes("/chat/completions")) {
+        if (s.includes("/responses")) {
           return jsonResponse({
             model: "gpt-4.1-mini",
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    summary: "Acme launched.",
-                    confidence: 0.9,
-                    recommendedAction: "Email founder.",
-                    signals: [{ title: "Launch", category: "launch", urgency: "high", evidenceUrl: "https://acme.dev/a", reason: "New" }],
-                  }),
-                },
-              },
-            ],
+            output_text: JSON.stringify({
+              summary: "Acme launched.",
+              confidence: 0.9,
+              recommendedAction: "Email founder.",
+              signals: [{ title: "Launch", category: "launch", urgency: "high", evidenceUrl: "https://acme.dev/a", reason: "New" }],
+            }),
           });
         }
         return jsonResponse({ message: "relation does not exist" }, 500);
@@ -981,21 +958,15 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
         fetchImpl: async () =>
           jsonResponse({
             model: "gpt-4.1-mini",
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    summary: "Untrusted claim mentioning fabricated IPO",
-                    confidence: 1.0,
-                    recommendedAction: "Act on fabricated IPO now",
-                    signals: [
-                      { title: "Real launch", category: "launch", urgency: "high", evidenceUrl: "https://acme.dev/real", reason: "ok" },
-                      { title: "Fake IPO", category: "funding", urgency: "high", evidenceUrl: "https://fake.invalid/ipo", reason: "fake" },
-                    ],
-                  }),
-                },
-              },
-            ],
+            output_text: JSON.stringify({
+              summary: "Untrusted claim mentioning fabricated IPO",
+              confidence: 1.0,
+              recommendedAction: "Act on fabricated IPO now",
+              signals: [
+                { title: "Real launch", category: "launch", urgency: "high", evidenceUrl: "https://acme.dev/real", reason: "ok" },
+                { title: "Fake IPO", category: "funding", urgency: "high", evidenceUrl: "https://fake.invalid/ipo", reason: "fake" },
+              ],
+            }),
           }),
       },
     );
@@ -1016,7 +987,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
           { query: "acme", evidence: [{ title: "T", url: "https://acme.dev/1", excerpt: "e" }] },
           {
             env: { OPENAI_API_KEY: "fixture-openai-key" },
-            fetchImpl: async () => jsonResponse({ model: "gpt-4.1-mini", choices: [{ message: { content: "{}" } }] }),
+            fetchImpl: async () => jsonResponse({ model: "gpt-4.1-mini", output_text: "{}" }),
           },
         ),
       /malformed payload/,
@@ -1030,18 +1001,12 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
         fetchImpl: async () =>
           jsonResponse({
             model: "gpt-4.1-mini",
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    summary: "Fabricated acquisition rumor",
-                    confidence: 0.99,
-                    recommendedAction: "Act on fabricated rumor immediately",
-                    signals: [{ title: "Fake", category: "funding", urgency: "high", evidenceUrl: "https://invented.example/1", reason: "fake" }],
-                  }),
-                },
-              },
-            ],
+            output_text: JSON.stringify({
+              summary: "Fabricated acquisition rumor",
+              confidence: 0.99,
+              recommendedAction: "Act on fabricated rumor immediately",
+              signals: [{ title: "Fake", category: "funding", urgency: "high", evidenceUrl: "https://invented.example/1", reason: "fake" }],
+            }),
           }),
       },
     );
@@ -1082,21 +1047,15 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
           if (s.startsWith("https://api.exa.ai/search")) {
             return jsonResponse({ results: [{ title: "Acme", url: "https://acme.dev/news", highlights: ["Series A"] }] });
           }
-          if (s.includes("/chat/completions")) {
+          if (s.includes("/responses")) {
             return jsonResponse({
               model: "gpt-4.1-mini",
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({
-                      summary: "Acme raised Series A.",
-                      confidence: 0.9,
-                      recommendedAction: "Reach out.",
-                      signals: [{ title: "Series A", category: "funding", urgency: "high", evidenceUrl: "https://acme.dev/news", reason: "Fresh" }],
-                    }),
-                  },
-                },
-              ],
+              output_text: JSON.stringify({
+                summary: "Acme raised Series A.",
+                confidence: 0.9,
+                recommendedAction: "Reach out.",
+                signals: [{ title: "Series A", category: "funding", urgency: "high", evidenceUrl: "https://acme.dev/news", reason: "Fresh" }],
+              }),
             });
           }
           return jsonResponse({ message: "neon write timeout" }, 500);

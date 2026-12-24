@@ -1,0 +1,32 @@
+# Copy to .github/workflows/heyalgo-evals.yml
+# Runs reproducible Exa + OpenAI Responses API LLM-as-Judge evals with step-scoped secrets only.
+name: AI Search & Signal Evals
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  evals:
+    # Fork PRs do not receive repository secrets; skip cleanly instead of failing.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: algominds-ai/heyalgo-cli@v0.4.0
+        with:
+          # Omit `suite` to run the bundled eval suite, or set `suite: .codex/eval-suite.json`.
+          judge: openai
+          model: gpt-4.1-mini
+          markdown: eval-scorecard.md
+          html: eval-report.html
+        env:
+          # Step-scoped secrets only (never job-level) per OpenAI Codex CI guidance
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

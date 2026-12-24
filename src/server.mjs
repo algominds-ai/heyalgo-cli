@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { exaDiff, exaSearch } from "./exa.mjs";
 import { neonSaveSnapshot, requireNeonConfig, resolveNeonAiGatewayConfig, resolveNeonConfig } from "./neon.mjs";
-import { analyzeSignals, resolveAiProviderConfig } from "./openai.mjs";
+import { analyzeSignals, resolveAiApiMode, resolveAiProviderConfig } from "./openai.mjs";
 import { captureSentryException, resolveSentryConfig } from "./sentry.mjs";
 import {
   DEFAULT_CACHE_TTL_SECONDS,
@@ -57,24 +57,38 @@ export function inspectIntegrationStatus(env = process.env) {
 }
 
 function renderDashboardHtml(version, integrations) {
-  const rows = [
-    ["Exa Search / Snapshot / Decisions", "EXA_API_KEY", integrations.exa],
-    ["OpenAI / Codex Signal Analysis", "OPENAI_API_KEY", integrations.openai],
-    ["Upstash Redis Cache", "UPSTASH_REDIS_REST_URL + TOKEN", integrations.upstashRedis],
-    ["Upstash Vector Index", "UPSTASH_VECTOR_REST_URL + TOKEN", integrations.upstashVector],
-    ["Neon Serverless Postgres", "NEON_DATABASE_URL", integrations.neonPostgres],
-    ["Neon AI Gateway", "NEON_AI_GATEWAY_URL + KEY", integrations.neonAiGateway],
-    ["Sentry Opt-In Error Reporting", "HEYALGO_SENTRY_DSN", integrations.sentry],
-    ["Worker API Auth Guard", "HEYALGO_SERVER_TOKEN", integrations.serverTokenConfigured],
-  ]
-    .map(
-      ([label, envHint, enabled]) => `<tr>
+  const integrationsCard = integrations
+    ? (() => {
+        const rows = [
+          ["Exa Search / Snapshot / Decisions", "EXA_API_KEY", integrations.exa],
+          ["OpenAI Responses API / Codex", "OPENAI_API_KEY", integrations.openai],
+          ["Upstash Redis Cache", "UPSTASH_REDIS_REST_URL + TOKEN", integrations.upstashRedis],
+          ["Upstash Vector Index", "UPSTASH_VECTOR_REST_URL + TOKEN", integrations.upstashVector],
+          ["Neon Serverless Postgres", "NEON_DATABASE_URL", integrations.neonPostgres],
+          ["Neon AI Gateway", "NEON_AI_GATEWAY_URL + KEY", integrations.neonAiGateway],
+          ["Sentry Opt-In Error Reporting", "HEYALGO_SENTRY_DSN", integrations.sentry],
+          ["Worker API Auth Guard", "HEYALGO_SERVER_TOKEN", integrations.serverTokenConfigured],
+        ]
+          .map(
+            ([label, envHint, enabled]) => `<tr>
         <td>${escapeHtml(label)}</td>
         <td><code>${escapeHtml(envHint)}</code></td>
         <td><span class="pill ${enabled ? "ok" : "idle"}">${enabled ? "CONFIGURED" : "OPTIONAL"}</span></td>
       </tr>`,
-    )
-    .join("\n");
+          )
+          .join("\n");
+        return `<div class="card">
+      <h2 style="margin:0 0 8px;font-size:1.1rem">Configured Stack Integrations</h2>
+      <table>
+        <thead><tr><th>Integration</th><th>Env Var</th><th>Status</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+      })()
+    : `<div class="card">
+      <h2 style="margin:0 0 8px;font-size:1.1rem">Configured Stack Integrations</h2>
+      <p>Integration details are hidden on unauthenticated requests (<code>HEYALGO_HIDE_HEALTH_DETAILS=true</code>). Pass <code>Authorization: Bearer $HEYALGO_SERVER_TOKEN</code> to view integration status.</p>
+    </div>`;
 
   return `<!doctype html>
 <html lang="en">
@@ -104,16 +118,10 @@ function renderDashboardHtml(version, integrations) {
   <main>
     <div class="card">
       <h1>HeyAlgo Open-Source Signal Worker <small style="color:var(--muted)">v${escapeHtml(version)}</small></h1>
-      <p>Zero-dependency MIT-licensed AI search, temporal diff, OpenAI signal analysis, Upstash Redis cache, and Neon Postgres persistence worker. Ready for 1-click Railway deployment.</p>
+      <p>Zero-dependency MIT-licensed AI search, temporal diff, OpenAI Responses API structured signal analysis, Upstash Redis cache, and Neon Postgres persistence worker. Ready for 1-click Railway deployment.</p>
       <p><a href="/health">/health</a> · <a href="https://github.com/algominds-ai/heyalgo-cli" rel="noopener">GitHub Repo</a></p>
     </div>
-    <div class="card">
-      <h2 style="margin:0 0 8px;font-size:1.1rem">Configured Stack Integrations</h2>
-      <table>
-        <thead><tr><th>Integration</th><th>Env Var</th><th>Status</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table>
-    </div>
+    ${integrationsCard}
     <div class="card">
       <h2 style="margin:0 0 8px;font-size:1.1rem">API Endpoints (Bearer Auth via <code>HEYALGO_SERVER_TOKEN</code>)</h2>
       <pre>curl -sS -X POST http://localhost:8080/api/search \\
@@ -165,8 +173,12 @@ function sendJson(res, statusCode, payload) {
   res.end(`${JSON.stringify(payload)}\n`);
 }
 
-export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
+const SERVER_CONFIG_ERR_RE =
+  /^(?:Missing (?:EXA_API_KEY|OPENAI_API_KEY|NEON_DATABASE_URL|Neon AI Gateway|Upstash)\b|Invalid (?:OPENAI_BASE_URL|NEON_DATABASE_URL|NEON_AI_GATEWAY_URL|UPSTASH_))/i;
+
+export function createSignalServer({ version = "0.4.0" } = {}, ctx = {}) {
   const env = ctx.env || process.env;
+  const hideHealthDetails = String(env?.HEYALGO_HIDE_HEALTH_DETAILS || "").trim().toLowerCase() === "true";
 
   return createServer(async (req, res) => {
     let reqUrl;
@@ -179,32 +191,36 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
     const path = reqUrl.pathname;
 
     try {
+      const expectedToken = env?.HEYALGO_SERVER_TOKEN?.trim() || "";
+      const isAuthenticated = Boolean(expectedToken && verifyBearerToken(req.headers.authorization, expectedToken));
+
       if (req.method === "GET" && path === "/health") {
+        const showIntegrations = !hideHealthDetails || isAuthenticated;
         sendJson(res, 200, {
           ok: true,
           service: "heyalgo-signal-worker",
           version,
-          integrations: inspectIntegrationStatus(env),
+          ...(showIntegrations ? { integrations: inspectIntegrationStatus(env) } : {}),
         });
         return;
       }
 
       if (req.method === "GET" && path === "/") {
-        const html = renderDashboardHtml(version, inspectIntegrationStatus(env));
+        const showIntegrations = !hideHealthDetails || isAuthenticated;
+        const html = renderDashboardHtml(version, showIntegrations ? inspectIntegrationStatus(env) : null);
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(html);
         return;
       }
 
       if (req.method === "POST" && (path === "/api/search" || path === "/api/diff" || path === "/api/analyze")) {
-        const expectedToken = env?.HEYALGO_SERVER_TOKEN?.trim();
         if (!expectedToken) {
           sendJson(res, 503, {
             error: "API routes disabled: set HEYALGO_SERVER_TOKEN to enable authenticated endpoints.",
           });
           return;
         }
-        if (!verifyBearerToken(req.headers.authorization, expectedToken)) {
+        if (!isAuthenticated) {
           sendJson(res, 401, { error: "Unauthorized: valid Bearer token required." });
           return;
         }
@@ -235,10 +251,15 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
         let validatedCacheTtl = DEFAULT_CACHE_TTL_SECONDS;
         if (useCache) {
           try {
-            requireUpstashRedisConfig(env);
             validatedCacheTtl = parseCacheTtl(body.cacheTtl, DEFAULT_CACHE_TTL_SECONDS, "cacheTtl");
           } catch (err) {
             err.statusCode = 400;
+            throw err;
+          }
+          try {
+            requireUpstashRedisConfig(env);
+          } catch (err) {
+            err.statusCode = 503;
             throw err;
           }
         }
@@ -246,7 +267,7 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
           try {
             requireNeonConfig(env);
           } catch (err) {
-            err.statusCode = 400;
+            err.statusCode = 503;
             throw err;
           }
         }
@@ -319,10 +340,17 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
         }
 
         if (path === "/api/analyze") {
+          let resolvedApi;
+          try {
+            resolvedApi = resolveAiApiMode(body.api, body.gateway || "openai", env);
+          } catch (err) {
+            err.statusCode = 400;
+            throw err;
+          }
           try {
             resolveAiProviderConfig(body.gateway || "openai", env);
           } catch (err) {
-            err.statusCode = 400;
+            err.statusCode = SERVER_CONFIG_ERR_RE.test(err instanceof Error ? err.message : "") ? 503 : 400;
             throw err;
           }
           const searchOpts = {
@@ -361,6 +389,7 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
               evidence: searchRes.results || [],
               model: body.model,
               gateway: body.gateway,
+              api: resolvedApi,
             },
             ctx,
           );
@@ -399,11 +428,16 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const isClientValidation =
-        typeof err?.statusCode === "number"
-          ? err.statusCode < 500
-          : /^(Invalid|Missing|Usage:|Unsupported|Expected|Unknown|Option)/i.test(msg);
-      const status = typeof err?.statusCode === "number" ? err.statusCode : (isClientValidation ? 400 : 502);
+      let status;
+      if (typeof err?.statusCode === "number") {
+        status = err.statusCode;
+      } else if (SERVER_CONFIG_ERR_RE.test(msg)) {
+        status = 503;
+      } else if (/^(Invalid|Missing|Usage:|Unsupported|Expected|Unknown|Option)/i.test(msg)) {
+        status = 400;
+      } else {
+        status = 502;
+      }
       if (status >= 500) {
         await captureSentryException(err, { route: path }, { ...ctx, release: `heyalgo-cli@${version}` });
       }

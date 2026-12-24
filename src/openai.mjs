@@ -5,10 +5,73 @@ export const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 export const DEFAULT_OPENAI_MODEL = "gpt-4.1-mini";
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+export const SIGNAL_ANALYSIS_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["summary", "confidence", "recommendedAction", "signals"],
+  properties: {
+    summary: { type: "string" },
+    confidence: { type: "number" },
+    recommendedAction: { type: "string" },
+    signals: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title", "category", "urgency", "evidenceUrl", "reason"],
+        properties: {
+          title: { type: "string" },
+          category: {
+            type: "string",
+            enum: ["hiring", "funding", "launch", "pricing", "partnership", "expansion", "other"],
+          },
+          urgency: { type: "string", enum: ["high", "medium", "low"] },
+          evidenceUrl: { type: "string" },
+          reason: { type: "string" },
+        },
+      },
+    },
+  },
+};
+
+export const EVAL_JUDGE_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["relevance", "freshness", "actionability", "overall", "rationale"],
+  properties: {
+    relevance: { type: "integer" },
+    freshness: { type: "integer" },
+    actionability: { type: "integer" },
+    overall: { type: "integer" },
+    rationale: { type: "string" },
+  },
+};
+
 function redactKey(text, apiKey) {
   let out = String(text ?? "");
   if (apiKey) out = out.split(apiKey).join("[REDACTED]");
-  return out.replace(/sk-[A-Za-z0-9_-]{12,}/g, "[REDACTED_OPENAI_KEY]");
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]");
+  out = out.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, "[REDACTED_POSTGRES_URL]");
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED_OPENAI_KEY]");
+  out = out.replace(/\bhey_mcp_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_HEYALGO_KEY]");
+  return out;
+}
+
+export function resolveAiApiMode(api, gateway = "openai", env = process.env) {
+  const gw = String(gateway || "openai").trim().toLowerCase();
+  if (api === undefined || api === null || String(api).trim() === "") {
+    if (gw !== "openai") return "chat";
+    const customBase = env?.OPENAI_BASE_URL?.trim()?.replace(/\/+$/, "");
+    if (customBase && customBase !== DEFAULT_OPENAI_BASE_URL) {
+      return "chat";
+    }
+    return "responses";
+  }
+  const mode = String(api).trim().toLowerCase();
+  if (mode !== "responses" && mode !== "chat") {
+    throw new Error(`Invalid --api "${api}". Expected "responses" or "chat".`);
+  }
+  return mode;
 }
 
 export function resolveAiProviderConfig(gateway = "openai", env = process.env) {
@@ -43,33 +106,96 @@ export function resolveAiProviderConfig(gateway = "openai", env = process.env) {
   };
 }
 
-export async function callChatCompletionsJson({ messages, model = DEFAULT_OPENAI_MODEL, gateway = "openai" }, ctx = {}) {
+function extractResponsesApiOutput(parsed, apiKey = "") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Responses API returned a malformed JSON envelope.");
+  }
+  if (parsed.status === "failed" || parsed.status === "cancelled") {
+    const rawReason = parsed.error?.message || parsed.error?.code || parsed.status;
+    const safeReason = redactKey(rawReason, apiKey).slice(0, 160);
+    throw new Error(`Responses API returned ${parsed.status} status: ${safeReason}`);
+  }
+  if (parsed.status === "incomplete") {
+    const rawReason = parsed.incomplete_details?.reason || "truncated";
+    const safeReason = redactKey(rawReason, apiKey).slice(0, 160);
+    throw new Error(`Responses API returned an incomplete output (${safeReason}).`);
+  }
+  if (typeof parsed.output_text === "string" && parsed.output_text.trim()) {
+    return parsed.output_text;
+  }
+  const output = Array.isArray(parsed.output) ? parsed.output : [];
+  for (const item of output) {
+    if (item?.type && item.type !== "message") continue;
+    const parts = Array.isArray(item?.content) ? item.content : [];
+    for (const part of parts) {
+      if (part?.type === "refusal" && typeof part.refusal === "string") {
+        const safeRefusal = redactKey(part.refusal, apiKey).slice(0, 160);
+        throw new Error(`Model refused structured output request: ${safeRefusal}`);
+      }
+      if (part?.type === "output_text" && typeof part?.text === "string" && part.text.trim()) {
+        return part.text;
+      }
+    }
+  }
+  throw new Error("Responses API returned an empty output.");
+}
+
+export async function callStructuredJson(
+  { instructions, input, messages, schemaName, schema, model = DEFAULT_OPENAI_MODEL, gateway = "openai", api },
+  ctx = {},
+) {
   const cfg = resolveAiProviderConfig(gateway, ctx.env);
+  const apiMode = resolveAiApiMode(api, cfg.provider, ctx.env);
   const fetchImpl = ctx.fetchImpl || globalThis.fetch;
   const timeoutMs = ctx.timeoutMs || DEFAULT_TIMEOUT_MS;
-  const chosenModel = (typeof model === "string" && model.trim()) ? model.trim() : DEFAULT_OPENAI_MODEL;
+  const chosenModel = typeof model === "string" && model.trim() ? model.trim() : DEFAULT_OPENAI_MODEL;
+
+  const isResponses = apiMode === "responses";
+  const endpoint = isResponses ? `${cfg.baseUrl}/responses` : `${cfg.baseUrl}/chat/completions`;
+  const chatMessages = Array.isArray(messages) && messages.length > 0
+    ? messages
+    : [
+        { role: "system", content: instructions },
+        { role: "user", content: input },
+      ];
+  const requestBody = isResponses
+    ? {
+        model: chosenModel,
+        store: false,
+        instructions,
+        input,
+        text: {
+          format: {
+            type: "json_schema",
+            name: schemaName,
+            strict: true,
+            schema,
+          },
+        },
+      }
+    : {
+        model: chosenModel,
+        temperature: 0.2,
+        response_format: { type: "json_object" },
+        messages: chatMessages,
+      };
 
   const started = Date.now();
   let res;
   try {
-    res = await fetchImpl(`${cfg.baseUrl}/chat/completions`, {
+    res = await fetchImpl(endpoint, {
       method: "POST",
       redirect: "error",
       headers: {
         Authorization: `Bearer ${cfg.apiKey}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        model: chosenModel,
-        temperature: 0.2,
-        response_format: { type: "json_object" },
-        messages,
-      }),
+      body: JSON.stringify(requestBody),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     throw new Error(
-      `${cfg.provider} chat completion request failed: ${redactKey(err instanceof Error ? err.message : String(err), cfg.apiKey)}`,
+      `${cfg.provider} ${apiMode} request failed: ${redactKey(err instanceof Error ? err.message : String(err), cfg.apiKey).slice(0, 200)}`,
     );
   }
 
@@ -85,10 +211,16 @@ export async function callChatCompletionsJson({ messages, model = DEFAULT_OPENAI
   if (!res.ok) {
     const rawDetail = parsed?.error?.message || parsed?.message || raw || `HTTP ${res.status}`;
     const safeDetail = redactKey(rawDetail, cfg.apiKey).slice(0, 200);
-    throw new Error(`${cfg.provider} API error (${res.status}): ${safeDetail}`);
+    const hint = isResponses && res.status === 404
+      ? " (pass --api chat if this gateway only supports /chat/completions)"
+      : "";
+    throw new Error(`${cfg.provider} API error (${res.status}): ${safeDetail}${hint}`);
   }
 
-  const content = parsed?.choices?.[0]?.message?.content;
+  const content = isResponses
+    ? extractResponsesApiOutput(parsed, cfg.apiKey)
+    : parsed?.choices?.[0]?.message?.content;
+
   if (typeof content !== "string" || !content.trim()) {
     throw new Error(`${cfg.provider} API returned an empty completion.`);
   }
@@ -97,16 +229,24 @@ export async function callChatCompletionsJson({ messages, model = DEFAULT_OPENAI
   try {
     json = JSON.parse(content);
   } catch {
-    throw new Error(`${cfg.provider} API returned non-JSON content when json_object was requested.`);
+    throw new Error(`${cfg.provider} API returned non-JSON content when structured JSON was requested.`);
   }
 
   return {
     provider: cfg.provider,
+    api: apiMode,
     model: parsed?.model || chosenModel,
     latencyMs: Date.now() - started,
     usage: parsed?.usage || null,
     data: json,
   };
+}
+
+export async function callChatCompletionsJson({ messages, model = DEFAULT_OPENAI_MODEL, gateway = "openai" }, ctx = {}) {
+  return callStructuredJson(
+    { messages: Array.isArray(messages) ? messages : [], model, gateway, api: "chat" },
+    ctx,
+  );
 }
 
 function clampNumber(value, min, max, fallback = 0) {
@@ -134,12 +274,13 @@ function requireFiniteScore(value, fieldName) {
 }
 
 export async function analyzeSignals(
-  { query, evidence = [], asOf = null, model = DEFAULT_OPENAI_MODEL, gateway = "openai" },
+  { query, evidence = [], asOf = null, model = DEFAULT_OPENAI_MODEL, gateway = "openai", api },
   ctx = {},
 ) {
   if (typeof query !== "string" || !query.trim()) {
     throw new Error("Signal analysis query is required.");
   }
+  const resolvedApi = resolveAiApiMode(api, gateway, ctx.env);
   const compactEvidence = (Array.isArray(evidence) ? evidence : [])
     .filter((item) => typeof item?.url === "string" && item.url.trim().length > 0)
     .slice(0, 12)
@@ -152,11 +293,12 @@ export async function analyzeSignals(
     }));
 
   if (compactEvidence.length === 0) {
-    const chosenModel = (typeof model === "string" && model.trim()) ? model.trim() : DEFAULT_OPENAI_MODEL;
+    const chosenModel = typeof model === "string" && model.trim() ? model.trim() : DEFAULT_OPENAI_MODEL;
     return {
       query: query.trim(),
       asOf: asOf || null,
       provider: String(gateway || "openai").trim().toLowerCase(),
+      api: resolvedApi,
       model: chosenModel,
       latencyMs: 0,
       usage: null,
@@ -175,7 +317,7 @@ export async function analyzeSignals(
     if (norm) allowedUrls.set(norm, item.url);
   }
 
-  const systemPrompt = [
+  const instructions = [
     "You are a concise B2B buying-signal analyst.",
     "Ground every finding strictly in the provided evidence URLs. Never invent companies, dates, or URLs.",
     "Return a JSON object with exact keys:",
@@ -185,21 +327,22 @@ export async function analyzeSignals(
     '- "signals": array of { "title": string, "category": "hiring"|"funding"|"launch"|"pricing"|"partnership"|"expansion"|"other", "urgency": "high"|"medium"|"low", "evidenceUrl": string, "reason": string }',
   ].join("\n");
 
-  const userPrompt = JSON.stringify({
+  const input = JSON.stringify({
     query: query.trim(),
     asOf: asOf || null,
     evidenceCount: compactEvidence.length,
     evidence: compactEvidence,
   });
 
-  const completion = await callChatCompletionsJson(
+  const completion = await callStructuredJson(
     {
+      instructions,
+      input,
+      schemaName: "heyalgo_signal_analysis",
+      schema: SIGNAL_ANALYSIS_JSON_SCHEMA,
       model,
       gateway,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt },
-      ],
+      api: resolvedApi,
     },
     ctx,
   );
@@ -220,17 +363,18 @@ export async function analyzeSignals(
     );
   }
 
+  // Validate URL grounding across ALL returned signals (not just first 10) before trusting aggregate summary/action.
   const rawSignals = payload.signals;
-  const signals = [];
+  const verifiedAll = [];
   let discardedUnverifiedSignals = 0;
-  for (const s of rawSignals.slice(0, 10)) {
+  for (const s of rawSignals) {
     const normUrl = normalizeUrlForGrounding(s?.evidenceUrl);
     const groundedUrl = normUrl ? allowedUrls.get(normUrl) : null;
     if (!groundedUrl) {
       discardedUnverifiedSignals++;
       continue;
     }
-    signals.push({
+    verifiedAll.push({
       title: String(s?.title || "Untitled signal"),
       category: String(s?.category || "other"),
       urgency: ["high", "medium", "low"].includes(String(s?.urgency)) ? String(s.urgency) : "medium",
@@ -238,12 +382,14 @@ export async function analyzeSignals(
       reason: String(s?.reason || ""),
     });
   }
+  const signals = verifiedAll.slice(0, 10);
 
   if (signals.length === 0) {
     return {
       query: query.trim(),
       asOf: asOf || null,
       provider: completion.provider,
+      api: completion.api,
       model: completion.model,
       latencyMs: completion.latencyMs,
       usage: completion.usage,
@@ -259,19 +405,20 @@ export async function analyzeSignals(
 
   const baseConfidence = clampNumber(payload.confidence, 0, 1, 0);
   if (discardedUnverifiedSignals > 0) {
-    const retainedRatio = rawSignals.length > 0 ? signals.length / rawSignals.length : 1;
+    const retainedRatio = rawSignals.length > 0 ? verifiedAll.length / rawSignals.length : 1;
     const verifiedTitles = signals.map((s) => s.title).join("; ");
     const primary = signals[0];
     return {
       query: query.trim(),
       asOf: asOf || null,
       provider: completion.provider,
+      api: completion.api,
       model: completion.model,
       latencyMs: completion.latencyMs,
       usage: completion.usage,
       evidenceCount: compactEvidence.length,
       discardedUnverifiedSignals,
-      summary: `Verified signals (${signals.length}/${rawSignals.length} cited supplied URLs): ${verifiedTitles}.`,
+      summary: `Verified signals (${verifiedAll.length}/${rawSignals.length} cited supplied URLs): ${verifiedTitles}.`,
       confidence: Number((baseConfidence * retainedRatio).toFixed(3)),
       recommendedAction: `Follow up on verified signal "${primary.title}" (${primary.evidenceUrl}).`,
       signals,
@@ -282,6 +429,7 @@ export async function analyzeSignals(
     query: query.trim(),
     asOf: asOf || null,
     provider: completion.provider,
+    api: completion.api,
     model: completion.model,
     latencyMs: completion.latencyMs,
     usage: completion.usage,
@@ -294,10 +442,10 @@ export async function analyzeSignals(
 }
 
 export async function judgeEvalCase(
-  { evalCase, resultCount, sampleUrls = [], sampleSnippets = [], deterministicPassed, model = DEFAULT_OPENAI_MODEL, gateway = "openai" },
+  { evalCase, resultCount, sampleUrls = [], sampleSnippets = [], deterministicPassed, model = DEFAULT_OPENAI_MODEL, gateway = "openai", api },
   ctx = {},
 ) {
-  const systemPrompt = [
+  const instructions = [
     "You are an objective search evaluation judge.",
     "Grade the retrieved web search results against the eval case on a 0-100 scale.",
     "Return a JSON object with exact keys:",
@@ -308,7 +456,7 @@ export async function judgeEvalCase(
     '- "rationale": string (one concise sentence)',
   ].join("\n");
 
-  const userPrompt = JSON.stringify({
+  const input = JSON.stringify({
     id: evalCase?.id,
     mode: evalCase?.mode,
     query: evalCase?.query || null,
@@ -319,14 +467,15 @@ export async function judgeEvalCase(
     sampleSnippets: sampleSnippets.slice(0, 5).map((s) => String(s).slice(0, 260)),
   });
 
-  const completion = await callChatCompletionsJson(
+  const completion = await callStructuredJson(
     {
+      instructions,
+      input,
+      schemaName: "heyalgo_eval_judge",
+      schema: EVAL_JUDGE_JSON_SCHEMA,
       model,
       gateway,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt },
-      ],
+      api,
     },
     ctx,
   );
@@ -337,6 +486,7 @@ export async function judgeEvalCase(
 
   return {
     provider: completion.provider,
+    api: completion.api,
     model: completion.model,
     latencyMs: completion.latencyMs,
     relevance: requireFiniteScore(completion.data.relevance, "relevance"),

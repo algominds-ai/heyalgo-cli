@@ -1,0 +1,117 @@
+name: "HeyAlgo AI Search & OpenAI Eval Action"
+description: "Run reproducible zero-dependency Exa Search, Snapshot, Decisions & OpenAI Responses API LLM-as-Judge evals in CI."
+author: "Algominds"
+branding:
+  icon: "search"
+  color: "blue"
+
+inputs:
+  suite:
+    description: "Path to eval suite JSON (defaults to bundled evals/exa-search-signals.eval.json)"
+    required: false
+    default: ""
+  judge:
+    description: "Optional LLM-as-Judge provider: openai or neon"
+    required: false
+    default: ""
+  model:
+    description: "Model ID for LLM-as-Judge (e.g. gpt-4.1-mini)"
+    required: false
+    default: ""
+  gateway:
+    description: "Inference gateway: openai or neon"
+    required: false
+    default: ""
+  api:
+    description: "OpenAI API mode: responses or chat"
+    required: false
+    default: ""
+  persist:
+    description: "Optional persistence target: neon"
+    required: false
+    default: ""
+  markdown:
+    description: "Path to write a Markdown scorecard (also appended to GITHUB_STEP_SUMMARY)"
+    required: false
+    default: "eval-scorecard.md"
+  html:
+    description: "Optional path to write a standalone HTML scorecard"
+    required: false
+    default: ""
+
+outputs:
+  exit-code:
+    description: "CLI exit code (0 = all cases passed, 1 = failure)"
+    value: ${{ steps.run-eval.outputs.exit_code }}
+  markdown-path:
+    description: "Generated Markdown report path"
+    value: ${{ inputs.markdown }}
+  html-path:
+    description: "Generated HTML report path"
+    value: ${{ inputs.html }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js 22
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: "22"
+        package-manager-cache: false
+
+    - name: Run HeyAlgo Eval Suite
+      id: run-eval
+      shell: bash
+      env:
+        INPUT_SUITE: ${{ inputs.suite }}
+        INPUT_JUDGE: ${{ inputs.judge }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_GATEWAY: ${{ inputs.gateway }}
+        INPUT_API: ${{ inputs.api }}
+        INPUT_PERSIST: ${{ inputs.persist }}
+        INPUT_MARKDOWN: ${{ inputs.markdown }}
+        INPUT_HTML: ${{ inputs.html }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        tmp_md=""
+        cleanup() {
+          if [ -n "${tmp_md:-}" ]; then rm -f "$tmp_md" || true; fi
+        }
+        trap cleanup EXIT
+        if [ -n "$INPUT_MARKDOWN" ]; then
+          tmp_base="${RUNNER_TEMP:-/tmp}"
+          mkdir -p "$tmp_base"
+          tmp_md=$(mktemp "$tmp_base/heyalgo-scorecard-XXXXXX.md")
+          rm -f "$tmp_md"
+        fi
+        args=(exa eval)
+        if [ -n "$INPUT_JUDGE" ]; then args+=("--judge=$INPUT_JUDGE"); fi
+        if [ -n "$INPUT_MODEL" ]; then args+=("--model=$INPUT_MODEL"); fi
+        if [ -n "$INPUT_GATEWAY" ]; then args+=("--gateway=$INPUT_GATEWAY"); fi
+        if [ -n "$INPUT_API" ]; then args+=("--api=$INPUT_API"); fi
+        if [ -n "$INPUT_PERSIST" ]; then args+=("--persist=$INPUT_PERSIST"); fi
+        if [ -n "$tmp_md" ]; then args+=("--markdown=$tmp_md"); fi
+        if [ -n "$INPUT_HTML" ]; then args+=("--html=$INPUT_HTML"); fi
+        if [ -n "$INPUT_SUITE" ]; then args+=(-- "$INPUT_SUITE"); fi
+        code=0
+        node "$ACTION_PATH/bin/heyalgo.mjs" "${args[@]}" || code=$?
+        if [ -n "$tmp_md" ]; then
+          if [ -f "$tmp_md" ] && [ ! -L "$tmp_md" ]; then
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              cat "$tmp_md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            TMP_MD="$tmp_md" DEST_MD="$INPUT_MARKDOWN" ACTION_PATH="$ACTION_PATH" node --input-type=module -e '
+              import { readFileSync } from "node:fs";
+              import { pathToFileURL } from "node:url";
+              import { join } from "node:path";
+              const { writeReportFile } = await import(pathToFileURL(join(process.env.ACTION_PATH, "src/report.mjs")).href);
+              writeReportFile(process.env.DEST_MD, readFileSync(process.env.TMP_MD, "utf8"));
+            '
+          elif [ "$code" -eq 0 ]; then
+            echo "::error::Requested Markdown scorecard was not generated." >&2
+            code=1
+          fi
+        fi
+        echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+        exit "$code"

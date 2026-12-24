@@ -1,0 +1,229 @@
+import { randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+
+function escapeMdCell(value) {
+  return String(value ?? "")
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(/\\/g, "\\\\")
+    .replace(/([|`[\]<>!])/g, "\\$1")
+    .trim();
+}
+
+function escapeMdInlineCode(value) {
+  return String(value ?? "")
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(/`/g, "'")
+    .replace(/\|/g, "\\|")
+    .trim();
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function renderEvalMarkdown(report, { generatedAt = new Date().toISOString() } = {}) {
+  const passPct = Math.round((report?.passRate ?? 0) * 100);
+  const costStr = report?.totalCostDollars != null ? `$${report.totalCostDollars}` : "n/a";
+  const judgeStr = report?.judge
+    ? report.judge.avgScore != null
+      ? `${report.judge.avgScore}/100 (${report.judge.provider}/${report.judge.model}${report.judge.api ? ` via ${report.judge.api}` : ""})`
+      : `unavailable (${report.judge.model})`
+    : "disabled";
+
+  const lines = [
+    `# ${escapeMdCell(report?.suite || "HeyAlgo Eval Scorecard")}`,
+    "",
+    `Generated: \`${escapeMdInlineCode(generatedAt)}\``,
+    "",
+    "| Metric | Value |",
+    "|---|---|",
+    `| Pass Rate | **${report?.passed ?? 0}/${report?.totalCases ?? 0} (${passPct}%)** |`,
+    `| Latency (p50 / p95) | \`${report?.p50LatencyMs ?? 0}ms\` / \`${report?.p95LatencyMs ?? 0}ms\` |`,
+    `| Exa Cost | \`${escapeMdInlineCode(costStr)}\` |`,
+    `| LLM Judge | ${escapeMdCell(judgeStr)} |`,
+    "",
+    "## Case Breakdown",
+    "",
+    "| Case | Mode | Status | Results | Latency | Judge | Notes |",
+    "|---|---|---|---|---|---|---|",
+  ];
+
+  for (const c of Array.isArray(report?.cases) ? report.cases : []) {
+    const status = c.passed ? "PASS" : "FAIL";
+    const judgeCell = c.judge
+      ? typeof c.judge.overall === "number" && Number.isFinite(c.judge.overall)
+        ? `${c.judge.overall}/100 (R:${c.judge.relevance} F:${c.judge.freshness} A:${c.judge.actionability})`
+        : "unavailable"
+      : "-";
+    const notesParts = [];
+    if (c.judge?.rationale) notesParts.push(c.judge.rationale);
+    if (c.judge?.error) notesParts.push(`Judge error: ${c.judge.error}`);
+    if (Array.isArray(c.failures) && c.failures.length) notesParts.push(c.failures.join("; "));
+    lines.push(
+      `| \`${escapeMdInlineCode(c.id)}\` | \`${escapeMdInlineCode(c.mode)}\` | **${status}** | ${c.resultCount ?? 0} | ${c.latencyMs ?? 0}ms | ${escapeMdCell(judgeCell)} | ${escapeMdCell(notesParts.join(" · ") || "ok")} |`,
+    );
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
+export function renderEvalHtml(report, { generatedAt = new Date().toISOString() } = {}) {
+  const passPct = Math.round((report?.passRate ?? 0) * 100);
+  const costStr = report?.totalCostDollars != null ? `$${report.totalCostDollars}` : "n/a";
+  const judgeStr = report?.judge?.avgScore != null
+    ? `${report.judge.avgScore}/100 (${report.judge.model})`
+    : report?.judge
+      ? "unavailable"
+      : "disabled";
+
+  const rows = (Array.isArray(report?.cases) ? report.cases : [])
+    .map((c) => {
+      const judgeText = c.judge
+        ? typeof c.judge.overall === "number" && Number.isFinite(c.judge.overall)
+          ? `${c.judge.overall}/100`
+          : "unavailable"
+        : "—";
+      const notes = [
+        c.judge?.rationale || "",
+        c.judge?.error ? `Judge error: ${c.judge.error}` : "",
+        ...(Array.isArray(c.failures) ? c.failures : []),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return `<tr>
+        <td><code>${escapeHtml(c.id)}</code></td>
+        <td><code>${escapeHtml(c.mode)}</code></td>
+        <td><span class="pill ${c.passed ? "ok" : "fail"}">${c.passed ? "PASS" : "FAIL"}</span></td>
+        <td>${escapeHtml(c.resultCount ?? 0)}</td>
+        <td>${escapeHtml(c.latencyMs ?? 0)}ms</td>
+        <td>${escapeHtml(judgeText)}</td>
+        <td>${escapeHtml(notes || "ok")}</td>
+      </tr>`;
+    })
+    .join("\n");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(report?.suite || "HeyAlgo Eval Scorecard")}</title>
+  <style>
+    :root { color-scheme: dark; --bg:#090c12; --card:#121722; --border:#232c3d; --text:#eef2ff; --muted:#94a3b8; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:32px 20px; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
+    main { max-width: 960px; margin: 0 auto; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px 24px; margin-bottom:18px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-top:12px; }
+    .metric { background:#0c1018; border:1px solid var(--border); border-radius:8px; padding:12px; }
+    .metric .label { color:var(--muted); font-size:0.78rem; text-transform:uppercase; }
+    .metric .val { font-size:1.25rem; font-weight:700; margin-top:4px; }
+    table { width:100%; border-collapse:collapse; margin-top:8px; font-size:0.9rem; }
+    th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
+    code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:0.75rem; font-weight:700; }
+    .pill.ok { background:rgba(34,197,94,0.16); color:#86efac; border:1px solid rgba(34,197,94,0.4); }
+    .pill.fail { background:rgba(239,68,68,0.16); color:#fca5a5; border:1px solid rgba(239,68,68,0.4); }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <h1 style="margin:0 0 6px;font-size:1.4rem">${escapeHtml(report?.suite || "HeyAlgo Eval Scorecard")}</h1>
+      <div style="color:var(--muted);font-size:0.85rem">Generated ${escapeHtml(generatedAt)} · Zero-dependency report by <code>heyalgo-cli</code></div>
+      <div class="grid">
+        <div class="metric"><div class="label">Pass Rate</div><div class="val">${escapeHtml(`${report?.passed ?? 0}/${report?.totalCases ?? 0} (${passPct}%)`)}</div></div>
+        <div class="metric"><div class="label">p50 / p95 Latency</div><div class="val">${escapeHtml(`${report?.p50LatencyMs ?? 0}ms / ${report?.p95LatencyMs ?? 0}ms`)}</div></div>
+        <div class="metric"><div class="label">Exa Cost</div><div class="val">${escapeHtml(costStr)}</div></div>
+        <div class="metric"><div class="label">LLM Judge</div><div class="val">${escapeHtml(judgeStr)}</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2 style="margin:0 0 8px;font-size:1.05rem">Eval Cases</h2>
+      <table>
+        <thead><tr><th>Case</th><th>Mode</th><th>Status</th><th>Results</th><th>Latency</th><th>Judge</th><th>Notes</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>`;
+}
+
+const DARWIN_OS_SYMLINKS = new Set(["/var", "/tmp", "/etc"]);
+
+function isWithinAnchor(rel) {
+  return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function assertNoSymlinkPath(absPath) {
+  const checkLstat = (target, allowDarwinRoot = false) => {
+    if (allowDarwinRoot && process.platform === "darwin" && DARWIN_OS_SYMLINKS.has(target)) {
+      return;
+    }
+    let st;
+    try {
+      st = lstatSync(target);
+    } catch (err) {
+      if (err && typeof err === "object" && err.code === "ENOENT") return;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write report through symlink: ${absPath}`);
+    }
+  };
+
+  // Prefer walking inside cwd or tmpdir so OS-level parent symlinks above those roots don't false-positive.
+  const anchors = [resolve(process.cwd()), resolve(tmpdir())];
+  for (const anchor of anchors) {
+    const rel = relative(anchor, absPath);
+    if (isWithinAnchor(rel)) {
+      let cur = anchor;
+      for (const seg of rel.split(sep).filter(Boolean)) {
+        cur = join(cur, seg);
+        checkLstat(cur, false);
+      }
+      return;
+    }
+  }
+
+  // Outside cwd/tmpdir, walk every ancestor segment from filesystem root to target.
+  const { root } = parse(absPath);
+  const relFromRoot = relative(root, absPath);
+  let cur = root;
+  for (const seg of relFromRoot.split(sep).filter(Boolean)) {
+    cur = join(cur, seg);
+    checkLstat(cur, true);
+  }
+}
+
+export function writeReportFile(rawPath, content) {
+  if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
+    throw new Error("Report output path must be a non-empty valid file path.");
+  }
+  const abs = resolve(rawPath.trim());
+  assertNoSymlinkPath(abs);
+  const parent = dirname(abs);
+  mkdirSync(parent, { recursive: true });
+  assertNoSymlinkPath(abs);
+  const tmpFile = join(parent, `.heyalgo-report-${process.pid}-${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmpFile, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
+    renameSync(tmpFile, abs);
+  } catch (err) {
+    try {
+      unlinkSync(tmpFile);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+  return abs;
+}
