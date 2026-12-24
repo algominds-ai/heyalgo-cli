@@ -107,6 +107,7 @@ export async function captureSentryException(error, context = {}, ctx = {}) {
   try {
     const res = await fetchImpl(cfg.envelopeUrl, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/x-sentry-envelope",
         "X-Sentry-Auth": `Sentry sentry_version=7, sentry_client=heyalgo-cli, sentry_key=${cfg.publicKey}`,

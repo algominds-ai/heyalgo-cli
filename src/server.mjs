@@ -165,45 +165,65 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
   const env = ctx.env || process.env;
 
   return createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || "/", "http://localhost");
+    let reqUrl;
+    try {
+      reqUrl = new URL(req.url || "/", "http://localhost");
+    } catch {
+      sendJson(res, 400, { error: "Invalid request URL." });
+      return;
+    }
     const path = reqUrl.pathname;
 
-    if (req.method === "GET" && path === "/health") {
-      sendJson(res, 200, {
-        ok: true,
-        service: "heyalgo-signal-worker",
-        version,
-        integrations: inspectIntegrationStatus(env),
-      });
-      return;
-    }
-
-    if (req.method === "GET" && path === "/") {
-      const html = renderDashboardHtml(version, inspectIntegrationStatus(env));
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(html);
-      return;
-    }
-
-    if (req.method === "POST" && (path === "/api/search" || path === "/api/diff" || path === "/api/analyze")) {
-      const expectedToken = env?.HEYALGO_SERVER_TOKEN?.trim();
-      if (!expectedToken) {
-        sendJson(res, 503, {
-          error: "API routes disabled: set HEYALGO_SERVER_TOKEN to enable authenticated endpoints.",
+    try {
+      if (req.method === "GET" && path === "/health") {
+        sendJson(res, 200, {
+          ok: true,
+          service: "heyalgo-signal-worker",
+          version,
+          integrations: inspectIntegrationStatus(env),
         });
         return;
       }
-      if (!verifyBearerToken(req.headers.authorization, expectedToken)) {
-        sendJson(res, 401, { error: "Unauthorized: valid Bearer token required." });
+
+      if (req.method === "GET" && path === "/") {
+        const html = renderDashboardHtml(version, inspectIntegrationStatus(env));
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(html);
         return;
       }
 
-      try {
-        const body = await readJsonBody(req);
-        const useCache = body.cache === true;
-        const persistNeon = body.persist === "neon";
+      if (req.method === "POST" && (path === "/api/search" || path === "/api/diff" || path === "/api/analyze")) {
+        const expectedToken = env?.HEYALGO_SERVER_TOKEN?.trim();
+        if (!expectedToken) {
+          sendJson(res, 503, {
+            error: "API routes disabled: set HEYALGO_SERVER_TOKEN to enable authenticated endpoints.",
+          });
+          return;
+        }
+        if (!verifyBearerToken(req.headers.authorization, expectedToken)) {
+          sendJson(res, 401, { error: "Unauthorized: valid Bearer token required." });
+          return;
+        }
 
-        if (body.persist !== undefined && body.persist !== null && body.persist !== false && !persistNeon) {
+        const body = await readJsonBody(req);
+        const supportsCache = path === "/api/search" || path === "/api/analyze";
+        const supportsPersist = path === "/api/diff" || path === "/api/analyze";
+
+        if (!supportsCache && body.cache !== undefined && body.cache !== false) {
+          const err = new Error(`Option "cache" is not supported on ${path}.`);
+          err.statusCode = 400;
+          throw err;
+        }
+        if (!supportsPersist && body.persist !== undefined && body.persist !== null && body.persist !== false) {
+          const err = new Error(`Option "persist" is not supported on ${path}.`);
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const useCache = supportsCache && body.cache === true;
+        const persistNeon = supportsPersist && body.persist === "neon";
+
+        if (supportsPersist && body.persist !== undefined && body.persist !== null && body.persist !== false && !persistNeon) {
           const err = new Error(`Unsupported persist target "${body.persist}". Supported: "neon".`);
           err.statusCode = 400;
           throw err;
@@ -351,21 +371,22 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
           sendJson(res, 200, cacheMeta ? { ...analysis, cache: cacheMeta } : analysis);
           return;
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const isClientValidation =
-          typeof err?.statusCode === "number"
-            ? err.statusCode < 500
-            : /^(Invalid|Missing|Usage:|Unsupported|Expected|Unknown)/i.test(msg);
-        const status = typeof err?.statusCode === "number" ? err.statusCode : (isClientValidation ? 400 : 502);
-        if (status >= 500) {
-          await captureSentryException(err, { route: path }, { ...ctx, release: `heyalgo-cli@${version}` });
-        }
+      }
+
+      sendJson(res, 404, { error: "Not found" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isClientValidation =
+        typeof err?.statusCode === "number"
+          ? err.statusCode < 500
+          : /^(Invalid|Missing|Usage:|Unsupported|Expected|Unknown|Option)/i.test(msg);
+      const status = typeof err?.statusCode === "number" ? err.statusCode : (isClientValidation ? 400 : 502);
+      if (status >= 500) {
+        await captureSentryException(err, { route: path }, { ...ctx, release: `heyalgo-cli@${version}` });
+      }
+      if (!res.headersSent) {
         sendJson(res, status, { error: msg });
-        return;
       }
     }
-
-    sendJson(res, 404, { error: "Not found" });
   });
 }

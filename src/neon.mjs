@@ -132,6 +132,7 @@ export async function neonSql(query, params = [], ctx = {}) {
   try {
     res = await fetchImpl(cfg.httpEndpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         "Neon-Connection-String": cfg.connectionString,
@@ -164,9 +165,18 @@ export async function neonSql(query, params = [], ctx = {}) {
       `Neon SQL error (${res.status}): ${redactConnectionString(detail, cfg.connectionString, cfg.password)}`,
     );
   }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    (!Array.isArray(parsed.rows) && typeof parsed.rowCount !== "number" && typeof parsed.command !== "string")
+  ) {
+    throw new Error("Neon SQL returned a malformed response envelope.");
+  }
+  const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
   return {
-    rows: Array.isArray(parsed?.rows) ? parsed.rows : [],
-    rowCount: typeof parsed?.rowCount === "number" ? parsed.rowCount : (Array.isArray(parsed?.rows) ? parsed.rows.length : 0),
+    rows,
+    rowCount: typeof parsed.rowCount === "number" ? parsed.rowCount : rows.length,
   };
 }
 
@@ -185,6 +195,14 @@ export async function neonInitSchema(ctx = {}) {
   };
 }
 
+function requireInsertedRow(res, tableLabel) {
+  const row = res?.rows?.[0];
+  if (!row || row.id === undefined || row.id === null) {
+    throw new Error(`Neon INSERT into ${tableLabel} did not return a confirmed row ID.`);
+  }
+  return row;
+}
+
 export async function neonSaveSnapshot({ kind, query, asOf = null, summary = {}, payload = {} }, ctx = {}) {
   const res = await neonSql(
     `INSERT INTO heyalgo_signal_snapshots (kind, query, as_of, summary, payload)
@@ -193,7 +211,7 @@ export async function neonSaveSnapshot({ kind, query, asOf = null, summary = {},
     [String(kind || "diff"), String(query || ""), asOf || null, JSON.stringify(summary), JSON.stringify(payload)],
     ctx,
   );
-  return res.rows[0] || { id: null };
+  return requireInsertedRow(res, "heyalgo_signal_snapshots");
 }
 
 export async function neonSaveEvalRun(report, ctx = {}) {
@@ -216,7 +234,7 @@ export async function neonSaveEvalRun(report, ctx = {}) {
     ],
     ctx,
   );
-  return res.rows[0] || { id: null };
+  return requireInsertedRow(res, "heyalgo_eval_runs");
 }
 
 export async function neonSaveDecision({ query, domain = null, answers = {}, payload = {} }, ctx = {}) {
@@ -227,7 +245,7 @@ export async function neonSaveDecision({ query, domain = null, answers = {}, pay
     [String(query || ""), domain || null, JSON.stringify(answers), JSON.stringify(payload)],
     ctx,
   );
-  return res.rows[0] || { id: null };
+  return requireInsertedRow(res, "heyalgo_account_decisions");
 }
 
 export async function neonQueryHistory({ table = "snapshots", limit = 10 } = {}, ctx = {}) {

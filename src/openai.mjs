@@ -54,6 +54,7 @@ export async function callChatCompletionsJson({ messages, model = DEFAULT_OPENAI
   try {
     res = await fetchImpl(`${cfg.baseUrl}/chat/completions`, {
       method: "POST",
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${cfg.apiKey}`,
         "Content-Type": "application/json",
@@ -113,6 +114,24 @@ function clampNumber(value, min, max, fallback = 0) {
   return Math.max(min, Math.min(max, n));
 }
 
+function normalizeUrlForGrounding(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return "";
+  try {
+    const parsed = new URL(rawUrl.trim());
+    parsed.hash = "";
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return rawUrl.trim().replace(/\/+$/, "");
+  }
+}
+
+function requireFiniteScore(value, fieldName) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`Judge response is missing finite numeric field "${fieldName}".`);
+  }
+  return Math.round(clampNumber(value, 0, 100, 0));
+}
+
 export async function analyzeSignals(
   { query, evidence = [], asOf = null, model = DEFAULT_OPENAI_MODEL, gateway = "openai" },
   ctx = {},
@@ -120,13 +139,40 @@ export async function analyzeSignals(
   if (typeof query !== "string" || !query.trim()) {
     throw new Error("Signal analysis query is required.");
   }
-  const compactEvidence = (Array.isArray(evidence) ? evidence : []).slice(0, 12).map((item, idx) => ({
-    rank: idx + 1,
-    title: String(item?.title || "").slice(0, 160),
-    url: String(item?.url || ""),
-    publishedDate: item?.publishedDate || null,
-    excerpt: String(item?.excerpt || item?.summary || item?.highlights?.[0] || item?.text || "").slice(0, 420),
-  }));
+  const compactEvidence = (Array.isArray(evidence) ? evidence : [])
+    .filter((item) => typeof item?.url === "string" && item.url.trim().length > 0)
+    .slice(0, 12)
+    .map((item, idx) => ({
+      rank: idx + 1,
+      title: String(item?.title || "").slice(0, 160),
+      url: String(item.url).trim(),
+      publishedDate: item?.publishedDate || null,
+      excerpt: String(item?.excerpt || item?.summary || item?.highlights?.[0] || item?.text || "").slice(0, 420),
+    }));
+
+  if (compactEvidence.length === 0) {
+    const chosenModel = (typeof model === "string" && model.trim()) ? model.trim() : DEFAULT_OPENAI_MODEL;
+    return {
+      query: query.trim(),
+      asOf: asOf || null,
+      provider: String(gateway || "openai").trim().toLowerCase(),
+      model: chosenModel,
+      latencyMs: 0,
+      usage: null,
+      evidenceCount: 0,
+      insufficientEvidence: true,
+      summary: "Insufficient grounded evidence: no search results with valid URLs were returned.",
+      confidence: 0,
+      recommendedAction: "Broaden query terms or relax domain/date filters before retrying.",
+      signals: [],
+    };
+  }
+
+  const allowedUrls = new Map();
+  for (const item of compactEvidence) {
+    const norm = normalizeUrlForGrounding(item.url);
+    if (norm) allowedUrls.set(norm, item.url);
+  }
 
   const systemPrompt = [
     "You are a concise B2B buying-signal analyst.",
@@ -158,13 +204,27 @@ export async function analyzeSignals(
   );
 
   const rawSignals = Array.isArray(completion.data?.signals) ? completion.data.signals : [];
-  const signals = rawSignals.slice(0, 10).map((s) => ({
-    title: String(s?.title || "Untitled signal"),
-    category: String(s?.category || "other"),
-    urgency: ["high", "medium", "low"].includes(String(s?.urgency)) ? String(s.urgency) : "medium",
-    evidenceUrl: String(s?.evidenceUrl || ""),
-    reason: String(s?.reason || ""),
-  }));
+  const signals = [];
+  let discardedUnverifiedSignals = 0;
+  for (const s of rawSignals.slice(0, 10)) {
+    const normUrl = normalizeUrlForGrounding(s?.evidenceUrl);
+    const groundedUrl = normUrl ? allowedUrls.get(normUrl) : null;
+    if (!groundedUrl) {
+      discardedUnverifiedSignals++;
+      continue;
+    }
+    signals.push({
+      title: String(s?.title || "Untitled signal"),
+      category: String(s?.category || "other"),
+      urgency: ["high", "medium", "low"].includes(String(s?.urgency)) ? String(s.urgency) : "medium",
+      evidenceUrl: groundedUrl,
+      reason: String(s?.reason || ""),
+    });
+  }
+
+  const confidence = signals.length === 0 && rawSignals.length > 0
+    ? 0
+    : Number(clampNumber(completion.data?.confidence, 0, 1, 0).toFixed(3));
 
   return {
     query: query.trim(),
@@ -174,8 +234,9 @@ export async function analyzeSignals(
     latencyMs: completion.latencyMs,
     usage: completion.usage,
     evidenceCount: compactEvidence.length,
+    ...(discardedUnverifiedSignals > 0 ? { discardedUnverifiedSignals } : {}),
     summary: String(completion.data?.summary || ""),
-    confidence: Number(clampNumber(completion.data?.confidence, 0, 1, 0).toFixed(3)),
+    confidence,
     recommendedAction: String(completion.data?.recommendedAction || ""),
     signals,
   };
@@ -219,14 +280,18 @@ export async function judgeEvalCase(
     ctx,
   );
 
+  if (!completion.data || typeof completion.data !== "object" || Array.isArray(completion.data)) {
+    throw new Error("Judge API returned a non-object JSON payload.");
+  }
+
   return {
     provider: completion.provider,
     model: completion.model,
     latencyMs: completion.latencyMs,
-    relevance: Math.round(clampNumber(completion.data?.relevance, 0, 100, 0)),
-    freshness: Math.round(clampNumber(completion.data?.freshness, 0, 100, 0)),
-    actionability: Math.round(clampNumber(completion.data?.actionability, 0, 100, 0)),
-    overall: Math.round(clampNumber(completion.data?.overall, 0, 100, 0)),
-    rationale: String(completion.data?.rationale || ""),
+    relevance: requireFiniteScore(completion.data.relevance, "relevance"),
+    freshness: requireFiniteScore(completion.data.freshness, "freshness"),
+    actionability: requireFiniteScore(completion.data.actionability, "actionability"),
+    overall: requireFiniteScore(completion.data.overall, "overall"),
+    rationale: String(completion.data.rationale || ""),
   };
 }

@@ -116,6 +116,7 @@ async function upstashRequest(url, token, { method = "POST", body = undefined } 
   const timeoutMs = ctx.timeoutMs || DEFAULT_TIMEOUT_MS;
   const init = {
     method,
+    redirect: "error",
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
@@ -147,6 +148,9 @@ async function upstashRequest(url, token, { method = "POST", body = undefined } 
   if (parsed && typeof parsed === "object" && typeof parsed.error === "string" && parsed.error) {
     throw new Error(`Upstash error: ${redactToken(parsed.error, token)}`);
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Upstash API returned a malformed non-JSON response.");
+  }
   return parsed;
 }
 
@@ -156,7 +160,10 @@ export async function upstashRedisCommand(commandArgs, ctx = {}) {
   }
   const cfg = requireUpstashRedisConfig(ctx.env);
   const data = await upstashRequest(cfg.url, cfg.token, { method: "POST", body: commandArgs }, ctx);
-  return data?.result ?? null;
+  if (!Object.hasOwn(data, "result")) {
+    throw new Error("Upstash Redis response is missing expected \"result\" field.");
+  }
+  return data.result;
 }
 
 export async function upstashPing(ctx = {}) {
@@ -182,7 +189,11 @@ export async function upstashSet(key, value, ttlSeconds = DEFAULT_CACHE_TTL_SECO
   }
   const ttl = parseCacheTtl(ttlSeconds, DEFAULT_CACHE_TTL_SECONDS, flagName);
   const serialized = typeof value === "string" ? value : JSON.stringify(value);
-  return upstashRedisCommand(["SET", key.trim(), serialized, "EX", String(ttl)], ctx);
+  const ack = await upstashRedisCommand(["SET", key.trim(), serialized, "EX", String(ttl)], ctx);
+  if (String(ack).toUpperCase() !== "OK") {
+    throw new Error(`Upstash SET did not return OK acknowledgment (got ${JSON.stringify(ack)}).`);
+  }
+  return ack;
 }
 
 export async function upstashDel(key, ctx = {}) {
@@ -248,9 +259,12 @@ export async function upstashVectorUpsert({ id, data, metadata = {} }, ctx = {})
     },
     ctx,
   );
+  if (!Object.hasOwn(res, "result") || res.result === null || res.result === undefined || res.result === "") {
+    throw new Error("Upstash Vector upsert did not return a confirmation result.");
+  }
   return {
     id: id.trim(),
-    result: res?.result ?? "Success",
+    result: res.result,
   };
 }
 

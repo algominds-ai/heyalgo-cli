@@ -882,7 +882,13 @@ async function cmdExa(positional, flags, io) {
         ctx,
       );
       res = cached.value;
-      cacheMeta = { provider: "upstash", hit: cached.hit, key: cached.key, ttlSeconds };
+      cacheMeta = {
+        provider: "upstash",
+        hit: cached.hit,
+        key: cached.key,
+        ttlSeconds,
+        ...(cached.cacheError ? { error: cached.cacheError } : {}),
+      };
     } else {
       res = await exaSearch(query, searchOpts, ctx);
     }
@@ -894,7 +900,11 @@ async function cmdExa(positional, flags, io) {
     const label = res.snapshotAsOf
       ? `Exa Snapshot (${res.snapshotAsOf}): ${res.query}`
       : `Exa Search (${res.type}): ${res.query}`;
-    const cacheTag = cacheMeta ? ` [Upstash cache: ${cacheMeta.hit ? "HIT" : "MISS"}]` : "";
+    const cacheTag = cacheMeta
+      ? cacheMeta.error
+        ? ` [Upstash cache: FALLBACK (${cacheMeta.error})]`
+        : ` [Upstash cache: ${cacheMeta.hit ? "HIT" : "MISS"}]`
+      : "";
     writeSearchResultsText(io.stdout, res, `${label}${cacheTag}`, { fullText: flags.text === true });
     return 0;
   }
@@ -960,22 +970,28 @@ async function cmdExa(positional, flags, io) {
     );
     let persisted = null;
     if (flags.persist !== undefined) {
-      if (String(flags.persist).trim().toLowerCase() !== "neon") {
-        throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+      try {
+        const saved = await neonSaveDecision(
+          { query: res.query, domain: flags.domain || null, answers: res.answers, payload: res },
+          ctx,
+        );
+        persisted = { provider: "neon", id: saved.id };
+      } catch (persistErr) {
+        persisted = { provider: "neon", error: persistErr instanceof Error ? persistErr.message : String(persistErr) };
       }
-      const saved = await neonSaveDecision(
-        { query: res.query, domain: flags.domain || null, answers: res.answers, payload: res },
-        ctx,
-      );
-      persisted = { provider: "neon", id: saved.id };
     }
+    const persistFailed = Boolean(persisted?.error);
     if (flags.json) {
       io.stdout.write(`${JSON.stringify(persisted ? { ...res, persisted } : res, null, 2)}\n`);
-      return 0;
+      return persistFailed ? 1 : 0;
     }
     io.stdout.write(`\nExa Decisions: ${res.query}\n`);
     const cost = res.costDollars?.total != null ? ` · $${res.costDollars.total}` : "";
-    const persistTag = persisted ? ` · saved to Neon (#${persisted.id ?? "ok"})` : "";
+    const persistTag = persisted
+      ? persisted.error
+        ? ` · Neon persist FAILED (${persisted.error})`
+        : ` · saved to Neon (#${persisted.id})`
+      : "";
     io.stdout.write(`Sources: ${res.results.length}${cost}${persistTag}\n\n`);
     for (const [k, ans] of Object.entries(res.answers)) {
       const labelNote = /^q\d+$/.test(k) && res.questions?.[k] ? `  # ${res.questions[k]}` : "";
@@ -987,7 +1003,7 @@ async function cmdExa(positional, flags, io) {
         io.stdout.write(`  - ${r.title || r.url} (${r.url || r.id})\n`);
       }
     }
-    return 0;
+    return persistFailed ? 1 : 0;
   }
 
   if (sub === "diff") {
@@ -1011,21 +1027,27 @@ async function cmdExa(positional, flags, io) {
     );
     let persisted = null;
     if (flags.persist !== undefined) {
-      if (String(flags.persist).trim().toLowerCase() !== "neon") {
-        throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+      try {
+        const saved = await neonSaveSnapshot(
+          { kind: "diff", query: res.query, asOf: res.asOf, summary: res.summary, payload: res },
+          ctx,
+        );
+        persisted = { provider: "neon", id: saved.id };
+      } catch (persistErr) {
+        persisted = { provider: "neon", error: persistErr instanceof Error ? persistErr.message : String(persistErr) };
       }
-      const saved = await neonSaveSnapshot(
-        { kind: "diff", query: res.query, asOf: res.asOf, summary: res.summary, payload: res },
-        ctx,
-      );
-      persisted = { provider: "neon", id: saved.id };
     }
+    const persistFailed = Boolean(persisted?.error);
     if (flags.json) {
       io.stdout.write(`${JSON.stringify(persisted ? { ...res, persisted } : res, null, 2)}\n`);
-      return 0;
+      return persistFailed ? 1 : 0;
     }
     io.stdout.write(`\nExa Temporal Diff: "${res.query}" (live vs. ${res.asOf})\n`);
-    const persistTag = persisted ? ` · saved to Neon (#${persisted.id ?? "ok"})` : "";
+    const persistTag = persisted
+      ? persisted.error
+        ? ` · Neon persist FAILED (${persisted.error})`
+        : ` · saved to Neon (#${persisted.id})`
+      : "";
     io.stdout.write(
       `Summary: +${res.summary.addedCount} added · ~${res.summary.changedCount} changed · -${res.summary.removedCount} removed · =${res.summary.unchangedCount} unchanged${persistTag}\n\n`,
     );
@@ -1057,7 +1079,7 @@ async function cmdExa(positional, flags, io) {
         io.stdout.write(`  [-] ${item.title || item.url} (${item.url})\n`);
       }
     }
-    return 0;
+    return persistFailed ? 1 : 0;
   }
 
   if (sub === "eval") {
@@ -1122,35 +1144,57 @@ async function cmdExa(positional, flags, io) {
       };
     }
     if (flags.persist !== undefined) {
-      const saved = await neonSaveEvalRun(report, ctx);
-      report.persisted = { provider: "neon", id: saved.id };
+      try {
+        const saved = await neonSaveEvalRun(report, ctx);
+        report.persisted = { provider: "neon", id: saved.id };
+      } catch (persistErr) {
+        report.persisted = {
+          provider: "neon",
+          error: persistErr instanceof Error ? persistErr.message : String(persistErr),
+        };
+      }
     }
+    const evalExitCode = report.failed === 0 && !report.persisted?.error ? 0 : 1;
     if (flags.json) {
       io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-      return report.failed === 0 ? 0 : 1;
+      return evalExitCode;
     }
     io.stdout.write(`\n${report.suite}\n`);
     const costText = report.totalCostDollars !== null ? ` · $${report.totalCostDollars}` : "";
-    const judgeText = report.judge?.avgScore != null ? ` · LLM Judge ${report.judge.avgScore}/100 (${report.judge.model})` : "";
-    const persistText = report.persisted ? ` · saved to Neon (#${report.persisted.id ?? "ok"})` : "";
+    const judgeText = report.judge
+      ? report.judge.avgScore != null
+        ? ` · LLM Judge ${report.judge.avgScore}/100 (${report.judge.model})`
+        : ` · LLM Judge unavailable (${report.judge.model})`
+      : "";
+    const persistText = report.persisted
+      ? report.persisted.error
+        ? ` · Neon persist FAILED (${report.persisted.error})`
+        : ` · saved to Neon (#${report.persisted.id})`
+      : "";
     io.stdout.write(
       `Pass: ${report.passed}/${report.totalCases} (${Math.round(report.passRate * 100)}%) · p50 ${report.p50LatencyMs}ms · p95 ${report.p95LatencyMs}ms${costText}${judgeText}${persistText}\n\n`,
     );
     for (const c of report.cases) {
       const badge = c.passed ? "PASS" : "FAIL";
       const resultWord = c.resultCount === 1 ? "result" : "results";
-      const jSuffix = c.judge ? ` · judge ${c.judge.overall}/100` : "";
+      const jSuffix = c.judge
+        ? typeof c.judge.overall === "number" && Number.isFinite(c.judge.overall)
+          ? ` · judge ${c.judge.overall}/100`
+          : " · judge unavailable"
+        : "";
       io.stdout.write(
         `  [${badge}] ${c.id.padEnd(28)} (${c.mode}, ${c.resultCount} ${resultWord}, ${c.latencyMs}ms${jSuffix})\n`,
       );
-      if (c.judge?.rationale) {
+      if (c.judge?.error) {
+        io.stdout.write(`         judge error: ${c.judge.error}\n`);
+      } else if (c.judge?.rationale) {
         io.stdout.write(`         judge: ${c.judge.rationale}\n`);
       }
       for (const fail of c.failures) {
         io.stdout.write(`         - ${fail}\n`);
       }
     }
-    return report.failed === 0 ? 0 : 1;
+    return evalExitCode;
   }
 
   if (sub === "mcp-install") {
@@ -1270,7 +1314,13 @@ async function cmdSignal(positional, flags, io) {
       ctx,
     );
     searchRes = cached.value;
-    cacheMeta = { provider: "upstash", hit: cached.hit, key: cached.key, ttlSeconds };
+    cacheMeta = {
+      provider: "upstash",
+      hit: cached.hit,
+      key: cached.key,
+      ttlSeconds,
+      ...(cached.cacheError ? { error: cached.cacheError } : {}),
+    };
   } else {
     searchRes = await exaSearch(query, searchOpts, ctx);
   }
@@ -1288,20 +1338,24 @@ async function cmdSignal(positional, flags, io) {
 
   let persisted = null;
   if (flags.persist !== undefined) {
-    if (String(flags.persist).trim().toLowerCase() !== "neon") {
-      throw new Error(`Unsupported --persist target "${flags.persist}". Supported: neon.`);
+    try {
+      const saved = await neonSaveSnapshot(
+        {
+          kind: "signal_analysis",
+          query: analysis.query,
+          asOf: analysis.asOf,
+          summary: { confidence: analysis.confidence, signalCount: analysis.signals.length },
+          payload: analysis,
+        },
+        ctx,
+      );
+      persisted = { provider: "neon", id: saved.id };
+    } catch (persistErr) {
+      persisted = {
+        provider: "neon",
+        error: persistErr instanceof Error ? persistErr.message : String(persistErr),
+      };
     }
-    const saved = await neonSaveSnapshot(
-      {
-        kind: "signal_analysis",
-        query: analysis.query,
-        asOf: analysis.asOf,
-        summary: { confidence: analysis.confidence, signalCount: analysis.signals.length },
-        payload: analysis,
-      },
-      ctx,
-    );
-    persisted = { provider: "neon", id: saved.id };
   }
 
   const finalPayload = {
@@ -1309,10 +1363,11 @@ async function cmdSignal(positional, flags, io) {
     ...(cacheMeta ? { cache: cacheMeta } : {}),
     ...(persisted ? { persisted } : {}),
   };
+  const exitCode = persisted?.error ? 1 : 0;
 
   if (flags.json) {
     io.stdout.write(`${JSON.stringify(finalPayload, null, 2)}\n`);
-    return 0;
+    return exitCode;
   }
 
   io.stdout.write(`\nSignal Analysis (${analysis.provider}/${analysis.model}, ${analysis.latencyMs}ms)\n`);
@@ -1320,8 +1375,20 @@ async function cmdSignal(positional, flags, io) {
   if (analysis.recommendedAction) {
     io.stdout.write(`Action:  ${analysis.recommendedAction}\n`);
   }
-  if (cacheMeta) io.stdout.write(`Cache:   Upstash ${cacheMeta.hit ? "HIT" : "MISS"}\n`);
-  if (persisted) io.stdout.write(`Neon:    Saved snapshot #${persisted.id ?? "ok"}\n`);
+  if (cacheMeta) {
+    io.stdout.write(
+      cacheMeta.error
+        ? `Cache:   Upstash FALLBACK (${cacheMeta.error})\n`
+        : `Cache:   Upstash ${cacheMeta.hit ? "HIT" : "MISS"}\n`,
+    );
+  }
+  if (persisted) {
+    io.stdout.write(
+      persisted.error
+        ? `Neon:    Persist FAILED (${persisted.error})\n`
+        : `Neon:    Saved snapshot #${persisted.id}\n`,
+    );
+  }
   if (analysis.signals.length) {
     io.stdout.write("\nSignals:\n");
     for (const s of analysis.signals) {
@@ -1330,7 +1397,7 @@ async function cmdSignal(positional, flags, io) {
       if (s.evidenceUrl) io.stdout.write(`    ${s.evidenceUrl}\n`);
     }
   }
-  return 0;
+  return exitCode;
 }
 
 function printCacheHelp(out = process.stdout) {
