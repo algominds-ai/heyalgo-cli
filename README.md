@@ -88,7 +88,7 @@ npx heyalgo codex init --with-workflow
 npx heyalgo signal analyze "Series A dev tools hiring" --cache --persist neon --model gpt-4.1-mini
 
 # Run Exa evals with OpenAI Responses API LLM-as-Judge grading + Markdown & HTML scorecards
-npx heyalgo exa eval --judge openai --markdown eval-scorecard.md --html eval-report.html
+npx heyalgo exa eval --judge openai --markdown eval-scorecard.md --html eval-report.html --junit eval-results.xml
 
 # Initialize Neon Postgres tables & inspect run history
 npx heyalgo db init
@@ -102,6 +102,8 @@ npx heyalgo cache vector-upsert --id sig-1 --data "Acme raised $18M Series A"
 docker build -t heyalgo-worker . && docker run -p 8080:8080 -e EXA_API_KEY -e HEYALGO_SERVER_TOKEN heyalgo-worker
 ```
 
+The optional `--junit <path>` writes a JUnit XML report with per-case results, latency in seconds and judge scores when available, including on failed evaluations. CI tools can import this file.
+
 ### Reusable GitHub Action
 
 ```yaml
@@ -112,6 +114,7 @@ docker build -t heyalgo-worker . && docker run -p 8080:8080 -e EXA_API_KEY -e HE
     model: gpt-4.1-mini
     markdown: eval-scorecard.md
     html: eval-report.html
+    junit: eval-results.xml
   env:
     EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
     OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

@@ -35,7 +35,7 @@ import {
 } from "./neon.mjs";
 import { codexDoctor, codexInit } from "./codex.mjs";
 import { analyzeSignals, DEFAULT_OPENAI_MODEL, judgeEvalCase, resolveAiApiMode, resolveAiProviderConfig } from "./openai.mjs";
-import { renderEvalHtml, renderEvalMarkdown, writeReportFile } from "./report.mjs";
+import { renderEvalHtml, renderEvalJUnit, renderEvalMarkdown, writeReportFile } from "./report.mjs";
 import { captureSentryException } from "./sentry.mjs";
 import { createSignalServer, inspectIntegrationStatus } from "./server.mjs";
 import {
@@ -118,6 +118,7 @@ const VALUE_FLAGS = new Set([
   "api",
   "markdown",
   "html",
+  "junit",
   "ttl",
   "id",
   "data",
@@ -146,7 +147,7 @@ const EXA_SUBCOMMAND_FLAGS = {
     "preset", "domains", "exclude-domains", "persist", "json", "help", "h",
   ]),
   diff: new Set(["as-of", "num", "type", "domains", "exclude-domains", "persist", "json", "help", "h"]),
-  eval: new Set(["judge", "model", "gateway", "api", "persist", "markdown", "html", "json", "help", "h"]),
+  eval: new Set(["judge", "model", "gateway", "api", "persist", "markdown", "html", "junit", "json", "help", "h"]),
   "mcp-install": new Set(["tools", "with-key", "json", "help", "h"]),
 };
 
@@ -285,6 +286,7 @@ Options:
   --api <responses|chat>       OpenAI API mode (default: responses for openai, chat for neon)
   --markdown <path>            Write a Markdown scorecard (written even when eval cases fail)
   --html <path>                Write a standalone dark-mode HTML scorecard
+  --junit <path>               Write a JUnit XML test report (even when eval cases fail)
   --persist neon               Save run summary and case results to Neon Postgres
   --json                       Machine-readable JSON output
 
@@ -1147,11 +1149,15 @@ const isValidSearchCacheEntry = (v) =>
     }
     const markdownPath = flags.markdown !== undefined ? String(flags.markdown).trim() : null;
     const htmlPath = flags.html !== undefined ? String(flags.html).trim() : null;
+    const junitPath = flags.junit !== undefined ? String(flags.junit).trim() : null;
     if (flags.markdown !== undefined && (!markdownPath || markdownPath.includes("\0"))) {
       throw new Error("Invalid --markdown path: must be a non-empty file path.");
     }
     if (flags.html !== undefined && (!htmlPath || htmlPath.includes("\0"))) {
       throw new Error("Invalid --html path: must be a non-empty file path.");
+    }
+    if (flags.junit !== undefined && (!junitPath || junitPath.includes("\0"))) {
+      throw new Error("Invalid --junit path: must be a non-empty file path.");
     }
     if (flags.persist !== undefined) {
       if (String(flags.persist).trim().toLowerCase() !== "neon") {
@@ -1199,7 +1205,7 @@ const isValidSearchCacheEntry = (v) =>
         };
       }
     }
-    if (markdownPath || htmlPath) {
+    if (markdownPath || htmlPath || junitPath) {
       const generatedAt = new Date().toISOString();
       report.reports = {};
       if (markdownPath) {
@@ -1207,6 +1213,9 @@ const isValidSearchCacheEntry = (v) =>
       }
       if (htmlPath) {
         report.reports.html = writeReportFile(htmlPath, renderEvalHtml(report, { generatedAt }));
+      }
+      if (junitPath) {
+        report.reports.junit = writeReportFile(junitPath, renderEvalJUnit(report, { generatedAt }));
       }
     }
     const evalExitCode = report.failed === 0 && !report.persisted?.error ? 0 : 1;
@@ -1254,6 +1263,9 @@ const isValidSearchCacheEntry = (v) =>
     }
     if (report.reports?.html) {
       io.stdout.write(`HTML scorecard written to: ${report.reports.html}\n`);
+    }
+    if (report.reports?.junit) {
+      io.stdout.write(`\nJUnit report written to: ${report.reports.junit}\n`);
     }
     return evalExitCode;
   }

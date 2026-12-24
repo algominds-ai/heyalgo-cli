@@ -157,6 +157,43 @@ export function renderEvalHtml(report, { generatedAt = new Date().toISOString() 
 </html>`;
 }
 
+// XML 1.0 cannot represent control characters or lone surrogate code units.
+function escapeXml(value) {
+  return escapeHtml(String(value ?? "").replace(/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, "\ufffd"))
+    .replace(/\t/g, "&#9;")
+    .replace(/\n/g, "&#10;")
+    .replace(/\r/g, "&#13;");
+}
+
+function caseSeconds(c) {
+  return Number.isFinite(c.latencyMs) && c.latencyMs >= 0 ? c.latencyMs / 1000 : 0;
+}
+
+export function renderEvalJUnit(report, { generatedAt = new Date().toISOString() } = {}) {
+  const suite = escapeXml(report?.suite || "HeyAlgo Eval Scorecard");
+  const cases = Array.isArray(report?.cases) ? report.cases : [];
+  const failures = cases.filter((c) => !c.passed).length;
+  const seconds = cases.reduce((sum, c) => sum + caseSeconds(c), 0);
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<testsuites tests="${cases.length}" failures="${failures}" errors="0" time="${seconds.toFixed(3)}">`,
+    `  <testsuite name="${suite}" tests="${cases.length}" failures="${failures}" errors="0" skipped="0" time="${seconds.toFixed(3)}" timestamp="${escapeXml(generatedAt)}">`,
+  ];
+  for (const c of cases) {
+    lines.push(`    <testcase classname="${suite}" name="${escapeXml(c.id)}" time="${caseSeconds(c).toFixed(3)}">`);
+    if (!c.passed) {
+      const message = Array.isArray(c.failures) && c.failures.length ? c.failures.join("; ") : "Eval case failed";
+      lines.push(`      <failure message="${escapeXml(message)}">${escapeXml(message)}</failure>`);
+    }
+    if (typeof c.judge?.overall === "number" && Number.isFinite(c.judge.overall)) {
+      lines.push(`      <system-out>LLM Judge score: ${c.judge.overall}/100</system-out>`);
+    }
+    lines.push("    </testcase>");
+  }
+  lines.push("  </testsuite>", "</testsuites>", "");
+  return lines.join("\n");
+}
+
 const DARWIN_OS_SYMLINKS = new Set(["/var", "/tmp", "/etc"]);
 
 function isWithinAnchor(rel) {
