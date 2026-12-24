@@ -180,8 +180,11 @@ function assertNoSymlinkPath(absPath) {
     }
   };
 
-  // Prefer walking inside cwd or tmpdir so OS-level parent symlinks above those roots don't false-positive.
+  // Prefer walking inside cwd, tmpdir, or RUNNER_TEMP so OS-level parent symlinks above those roots don't false-positive.
   const anchors = [resolve(process.cwd()), resolve(tmpdir())];
+  if (process.env.RUNNER_TEMP?.trim()) {
+    anchors.push(resolve(process.env.RUNNER_TEMP.trim()));
+  }
   for (const anchor of anchors) {
     const rel = relative(anchor, absPath);
     if (isWithinAnchor(rel)) {

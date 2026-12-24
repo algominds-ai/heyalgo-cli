@@ -1,7 +1,7 @@
 # HeyAlgo CLI (`heyalgo`)
 
 [![CI](https://github.com/algominds-ai/heyalgo-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/algominds-ai/heyalgo-cli/actions/workflows/ci.yml)
-[![Release v0.4.0](https://img.shields.io/github/v/release/algominds-ai/heyalgo-cli?style=flat-square&color=2563eb)](https://github.com/algominds-ai/heyalgo-cli/releases/tag/v0.4.0)
+[![Release v0.5.0](https://img.shields.io/github/v/release/algominds-ai/heyalgo-cli?style=flat-square&color=2563eb)](https://github.com/algominds-ai/heyalgo-cli/releases/tag/v0.5.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](./LICENSE)
 [![Node >=20](https://img.shields.io/badge/Node-%3E%3D20-339933?style=flat-square)](./package.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0ea5e9?style=flat-square)](./package.json)
@@ -105,7 +105,7 @@ docker build -t heyalgo-worker . && docker run -p 8080:8080 -e EXA_API_KEY -e HE
 ### Reusable GitHub Action
 
 ```yaml
-- uses: algominds-ai/heyalgo-cli@v0.4.0
+- uses: algominds-ai/heyalgo-cli@v0.5.0
   with:
     suite: .codex/eval-suite.json
     judge: openai
@@ -116,6 +116,33 @@ docker build -t heyalgo-worker . && docker run -p 8080:8080 -e EXA_API_KEY -e HE
     EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
     OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 ```
+
+## Stargazer Signal Monitor (v0.5.0 — Zero Dependencies)
+
+Rank recent GitHub stargazers on any public repository by deterministic community and company signals (`hot` / `warm` / `cold`), locally or on a daily GitHub Action schedule:
+
+```bash
+# Run locally with optional GITHUB_TOKEN (1-call GraphQL; falls back to bounded public REST)
+npx --yes github:algominds-ai/heyalgo-cli stars algominds-ai/heyalgo-cli --since 7d --format table
+
+# Generate a Markdown scorecard or preview a Slack Block Kit digest
+npx --yes github:algominds-ai/heyalgo-cli stars algominds-ai/heyalgo-cli --since 7d --markdown stars.md --slack-dry-run
+```
+
+**Daily Stargazer Signal GitHub Action** (see [`templates/github/stargazer-alerts.yml`](./templates/github/stargazer-alerts.yml)):
+
+```yaml
+- uses: algominds-ai/heyalgo-cli/actions/stargazer-alerts@v0.5.0
+  with:
+    since: 24h
+    min-score: "35"
+  env:
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+**Privacy & GitHub policy:** `heyalgo stars` runs 100% locally under your own GitHub token, sends zero stargazer data to HeyAlgo, and strictly never queries or exports user email addresses. Built for warm community engagement, not bulk email scraping.
+
+**HeyAlgo for Open Source:** Maintain an active open-source project with 100+ stars or a developer package? Apply for $1,500 in free HeyAlgo GTM credits at [https://heyalgo.ai/open-source](https://heyalgo.ai/open-source).
 
 ## Quick Start (Hosted HeyAlgo MCP)
 
@@ -142,6 +169,7 @@ Prefer direct remote MCP without installing a CLI? Connect your MCP client to `h
 | `npx heyalgo exa mcp-install` | Auto-configure Exa hosted MCP (`https://mcp.exa.ai/mcp`) in Claude Code, Codex & Cursor |
 | `npx heyalgo signal analyze <query>` | OpenAI Responses API / Neon AI Gateway buying-signal synthesis grounded in Exa (`--api`, `--cache`, `--persist neon`) |
 | `npx heyalgo codex <doctor\|init>` | OpenAI Codex CLI diagnostics & non-destructive `AGENTS.md` / eval / GitHub Action workflow scaffolding |
+| `npx heyalgo stars <owner/repo>` | Warm GitHub stargazer community signal monitor (GraphQL/REST, Markdown & Slack digest, no emails) |
 | `npx heyalgo cache <subcommand>` | Upstash Redis REST cache (`status`, `get`, `set`, `del`) & Upstash Vector (`vector-upsert`, `vector-query`) |
 | `npx heyalgo db <init\|history>` | Neon Serverless Postgres HTTP SQL migrations & persisted run history (`snapshots`, `evals`, `decisions`) |
 | `npx heyalgo doctor [--json]` | Inspect Node version & configured stack integrations without printing secrets |

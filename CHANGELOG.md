@@ -2,6 +2,18 @@
 
 All notable changes to `heyalgo-cli` are documented here.
 
+## [0.5.0] - 2026-12-24
+
+### Added
+- **Warm GitHub Stargazer Signal Monitor (`heyalgo stars <owner/repo>`)**:
+  - Deterministic, zero-dependency scoring (`SCORING_VERSION = 1`) ranking public stargazers (`hot` / `warm` / `cold`) by company, role keywords, non-personal company domains, followers, and account age (`src/stars/score.mjs`).
+  - Uses 1-call GitHub GraphQL pagination when `GITHUB_TOKEN`/`GH_TOKEN` is set, with a bounded REST fallback (`Accept: application/vnd.github.star+json`, reverse `Link` page walk, `--hydrate` cap 50, rate-limit reserve returning `partial: true` with exit code `2`).
+  - Strict sanitization of untrusted GitHub profile fields (strips ANSI escapes, C0/C1 control chars, Unicode bidi overrides; escapes Markdown links/tables/mentions/issue refs; escapes Slack `<!channel>`/`<url|label>` markup) and strictly never queries or exports user email addresses.
+  - Optional SSRF-hardened Slack Block Kit digest (`--slack` reading `SLACK_WEBHOOK_URL` env var strictly restricted to `https://hooks.slack.com/services/...`; `--slack-dry-run` previews payload safely).
+- **Reusable Composite GitHub Action (`actions/stargazer-alerts/action.yml`) & Workflow Template (`templates/github/stargazer-alerts.yml`)**:
+  - Daily warm community signal digest written to `GITHUB_STEP_SUMMARY` with outputs `hot-count` and `report-path`, SHA-pinned Node setup (`package-manager-cache: false`), and `permissions: contents: read`.
+- **HeyAlgo for Open Source**: links maintainers to `https://heyalgo.ai/open-source` (\$1,500 in free HeyAlgo GTM credits for qualifying open-source maintainers).
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

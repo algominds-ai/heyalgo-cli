@@ -36,6 +36,10 @@ import {
 import { codexDoctor, codexInit } from "./codex.mjs";
 import { analyzeSignals, DEFAULT_OPENAI_MODEL, judgeEvalCase, resolveAiApiMode, resolveAiProviderConfig } from "./openai.mjs";
 import { renderEvalHtml, renderEvalMarkdown, writeReportFile } from "./report.mjs";
+import { fetchStargazers, parseBoundedInt } from "./stars/github.mjs";
+import { buildStarsReport, renderStarsMarkdown, renderStarsTable } from "./stars/render.mjs";
+import { scoreStargazer, sortScoredStargazers } from "./stars/score.mjs";
+import { buildSlackDigestPayload, postSlackDigest, validateSlackWebhook } from "./stars/slack.mjs";
 import { captureSentryException } from "./sentry.mjs";
 import { createSignalServer, inspectIntegrationStatus } from "./server.mjs";
 import {
@@ -90,6 +94,8 @@ const BOOLEAN_FLAGS = new Set([
   "cache",
   "force",
   "with-workflow",
+  "slack",
+  "slack-dry-run",
 ]);
 const VALUE_FLAGS = new Set([
   "num",
@@ -125,6 +131,11 @@ const VALUE_FLAGS = new Set([
   "top-k",
   "table",
   "limit",
+  "source",
+  "hydrate",
+  "min-score",
+  "format",
+  "out",
   "port",
   "host",
 ]);
@@ -161,6 +172,22 @@ const CODEX_SUBCOMMAND_FLAGS = {
   doctor: new Set(["json", "help", "h"]),
   init: new Set(["force", "with-workflow", "json", "help", "h"]),
 };
+
+const STARS_FLAGS = new Set([
+  "limit",
+  "source",
+  "since",
+  "hydrate",
+  "min-score",
+  "format",
+  "out",
+  "markdown",
+  "slack",
+  "slack-dry-run",
+  "json",
+  "help",
+  "h",
+]);
 
 const CACHE_SUBCOMMAND_FLAGS = {
   status: new Set(["json", "help", "h"]),
@@ -432,6 +459,7 @@ Usage:
   npx heyalgo exa <subcommand>       Native Exa Search, Contents, Snapshot, Decisions & Evals (BYOK, no login)
   npx heyalgo signal analyze <q>     OpenAI Responses API / Neon AI Gateway buying-signal synthesis
   npx heyalgo codex <doctor|init>    OpenAI Codex CLI diagnostics & AGENTS.md + eval/workflow scaffolding
+  npx heyalgo stars <owner/repo>     Warm GitHub stargazer community signal monitor (no emails, BYOK token)
   npx heyalgo cache <subcommand>     Upstash Redis REST caching & Upstash Vector semantic signal store
   npx heyalgo db <init|history>      Neon Serverless Postgres HTTP SQL schema & run history
   npx heyalgo doctor [--json]        Inspect local runtime & configured OSS stack integrations (no secrets)
@@ -445,7 +473,7 @@ Usage:
   npx heyalgo call <tool> [json]     Invoke any HeyAlgo MCP tool directly
   npx heyalgo logout                 Remove stored local credentials
 
-Run \`npx heyalgo exa --help\`, \`signal --help\`, \`codex --help\`, \`cache --help\`, \`db --help\`, or \`serve --help\` for details.
+Run \`npx heyalgo exa --help\`, \`signal --help\`, \`codex --help\`, \`stars --help\`, \`cache --help\`, \`db --help\`, or \`serve --help\` for details.
 
 Options:
   --json                 Machine-readable JSON output (ideal for AI agents)
@@ -1555,6 +1583,140 @@ async function cmdCodex(positional, flags, io) {
   throw new Error(`Unhandled codex subcommand: "${sub}".`);
 }
 
+function printStarsHelp(out = process.stdout) {
+  out.write(`heyalgo stars — Warm GitHub stargazer community signal monitor (no emails queried or exported)
+
+Scores recent public GitHub stargazers by deterministic community/company/role signals.
+Set GITHUB_TOKEN (or GH_TOKEN) for 1-call GraphQL hydration (5,000 req/hr); falls back to
+bounded public REST when unset. Runs 100% locally — no stargazer data is sent to HeyAlgo.
+
+Usage:
+  npx heyalgo stars <owner/repo> [options]
+
+Options:
+  --source <mode>            auto | stargazers | forks | issues (default: auto; falls back to public forks/issues if GitHub restricts stargazers)
+  --limit <1-500>            Maximum recent stargazers/contributors to inspect (default: 100)
+  --since <24h|7d|YYYY-MM-DD>  Only include stargazers starred within this window
+  --hydrate <0-50>           Max REST user profile lookups when GITHUB_TOKEN is unset (default: 25)
+  --min-score <0-100>        Only include stargazers scoring at or above this threshold (default: 0)
+  --format <table|json|md>   Output format (default: table)
+  --out <path>               Write selected format output atomically to a local file
+  --markdown <path>          Always write a Markdown scorecard to a local file
+  --slack                    Post top-10 digest to SLACK_WEBHOOK_URL env var (hooks.slack.com only)
+  --slack-dry-run            Print the Slack Block Kit JSON payload without posting
+  --json                     Shorthand for --format json
+  -h, --help                 Show this help message
+
+Exit codes:
+  0  Complete run
+  2  Partial result (stopped cleanly at GitHub API rate-limit reserve)
+  1  Validation or transport error
+`);
+}
+
+async function cmdStars(positional, flags, io) {
+  if (flags.help || flags.h || positional.length === 0 || positional[0] === "help") {
+    printStarsHelp(io.stdout);
+    return 0;
+  }
+  assertAllowedFlags(flags, STARS_FLAGS, "heyalgo stars");
+  if (positional.length > 1) {
+    throw new Error("Usage: npx heyalgo stars <owner/repo> [options] (expected a single repository argument).");
+  }
+
+  const rawFormat = flags.json ? "json" : String(flags.format ?? "table").trim().toLowerCase();
+  if (rawFormat !== "table" && rawFormat !== "json" && rawFormat !== "md") {
+    throw new Error(`Invalid --format "${flags.format}". Expected "table", "json", or "md".`);
+  }
+  const minScore = parseBoundedInt(flags["min-score"], 0, 0, 100, "--min-score");
+  const outPath = flags.out !== undefined ? String(flags.out).trim() : null;
+  const mdPath = flags.markdown !== undefined ? String(flags.markdown).trim() : null;
+  if (flags.out !== undefined && (!outPath || outPath.includes("\0"))) {
+    throw new Error("Invalid --out path: must be a non-empty file path.");
+  }
+  if (flags.markdown !== undefined && (!mdPath || mdPath.includes("\0"))) {
+    throw new Error("Invalid --markdown path: must be a non-empty file path.");
+  }
+  if (flags.slack === true && flags["slack-dry-run"] === true) {
+    throw new Error("Cannot combine --slack and --slack-dry-run.");
+  }
+  if (flags.slack === true) {
+    // Validate SLACK_WEBHOOK_URL upfront before consuming GitHub API quota.
+    validateSlackWebhook(io.env?.SLACK_WEBHOOK_URL);
+  }
+
+  const ctx = {
+    env: io.env,
+    fetchImpl: io.fetchImpl,
+    nowMs: io.nowMs,
+    sleepImpl: io.sleepImpl,
+    maxRetryDelayMs: io.maxRetryDelayMs,
+    rateLimitReserve: io.rateLimitReserve,
+  };
+
+  const fetchResult = await fetchStargazers(
+    {
+      repo: positional[0],
+      source: flags.source,
+      limit: flags.limit,
+      since: flags.since,
+      hydrate: flags.hydrate,
+    },
+    ctx,
+  );
+
+  const scored = sortScoredStargazers(
+    fetchResult.profiles.map((p) => scoreStargazer(p, { nowMs: io.nowMs })),
+  );
+
+  const report = buildStarsReport({
+    fetchResult,
+    scoredStargazers: scored,
+    minScore,
+    generatedAt: io.generatedAt || new Date(io.nowMs ?? Date.now()).toISOString(),
+  });
+
+  const mdContent = (rawFormat === "md" || mdPath) ? renderStarsMarkdown(report) : null;
+  let rendered;
+  if (rawFormat === "json") {
+    rendered = `${JSON.stringify(report, null, 2)}\n`;
+  } else if (rawFormat === "md") {
+    rendered = mdContent;
+  } else {
+    rendered = renderStarsTable(report);
+  }
+
+  if (outPath) {
+    report.outputPath = writeReportFile(outPath, rendered);
+  }
+  if (mdPath) {
+    report.markdownPath = writeReportFile(mdPath, mdContent);
+  }
+
+  let slackResult = null;
+  if (flags["slack-dry-run"] === true) {
+    const payload = buildSlackDigestPayload(report);
+    slackResult = { dryRun: true, payload };
+  } else if (flags.slack === true) {
+    const payload = buildSlackDigestPayload(report);
+    slackResult = await postSlackDigest(payload, ctx);
+  }
+
+  if (flags["slack-dry-run"] === true && rawFormat !== "json") {
+    io.stdout.write(`${JSON.stringify(slackResult.payload, null, 2)}\n`);
+  } else if (rawFormat === "json") {
+    const finalJson = slackResult ? { ...report, slack: slackResult } : report;
+    io.stdout.write(`${JSON.stringify(finalJson, null, 2)}\n`);
+  } else {
+    io.stdout.write(rendered);
+    if (slackResult?.ok) {
+      io.stdout.write("Posted top stargazer digest to Slack webhook.\n");
+    }
+  }
+
+  return report.partial ? 2 : 0;
+}
+
 function printCacheHelp(out = process.stdout) {
   out.write(`heyalgo cache — Zero-dependency Upstash Redis & Upstash Vector REST commands
 
@@ -1838,7 +2000,7 @@ export async function runCli(
     return 0;
   }
 
-  const SUBCOMMAND_HELP_OWNERS = new Set(["exa", "signal", "codex", "cache", "db", "doctor", "serve"]);
+  const SUBCOMMAND_HELP_OWNERS = new Set(["exa", "signal", "codex", "stars", "cache", "db", "doctor", "serve"]);
   if (!command) {
     const unknownTopFlags = Object.keys(flags).filter(
       (k) => k !== "help" && k !== "h" && k !== "version" && k !== "v" && k !== "json",
@@ -1853,7 +2015,7 @@ export async function runCli(
         `${JSON.stringify({
           name: "heyalgo",
           version: PKG_VERSION,
-          commands: ["exa", "signal", "codex", "cache", "db", "doctor", "serve", "check", "play", "login", "status", "upgrade", "tools", "call", "logout"],
+          commands: ["exa", "signal", "codex", "stars", "cache", "db", "doctor", "serve", "check", "play", "login", "status", "upgrade", "tools", "call", "logout"],
         }, null, 2)}\n`,
       );
       return 0;
@@ -1870,6 +2032,7 @@ export async function runCli(
     if (command === "exa") return await cmdExa(rest, flags, io);
     if (command === "signal") return await cmdSignal(rest, flags, io);
     if (command === "codex") return await cmdCodex(rest, flags, io);
+    if (command === "stars") return await cmdStars(rest, flags, io);
     if (command === "cache") return await cmdCache(rest, flags, io);
     if (command === "db") return await cmdDb(rest, flags, io);
     if (command === "doctor") return await cmdDoctor(flags, io);
