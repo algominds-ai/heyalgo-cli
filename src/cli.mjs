@@ -868,6 +868,9 @@ async function cmdExa(positional, flags, io) {
       text: flags.text === true,
       summary: flags.summary === true,
     };
+const isValidSearchCacheEntry = (v) =>
+  Boolean(v && typeof v === "object" && !Array.isArray(v) && Array.isArray(v.results));
+
     let res;
     let cacheMeta = null;
     if (flags.cache === true) {
@@ -878,6 +881,7 @@ async function cmdExa(positional, flags, io) {
           payload: { query, ...searchOpts },
           ttlSeconds,
           compute: () => exaSearch(query, searchOpts, ctx),
+          validate: isValidSearchCacheEntry,
         },
         ctx,
       );
@@ -1104,7 +1108,7 @@ async function cmdExa(positional, flags, io) {
       throw new Error(`Could not load eval suite: ${err instanceof Error ? err.message : String(err)}`);
     }
     const judgeMode = flags.judge !== undefined ? String(flags.judge).trim().toLowerCase() : null;
-    if (judgeMode && judgeMode !== "openai" && judgeMode !== "neon") {
+    if (flags.judge !== undefined && judgeMode !== "openai" && judgeMode !== "neon") {
       throw new Error(`Unsupported --judge "${flags.judge}". Use "openai" or "neon".`);
     }
     const resolvedGateway = flags.gateway || (judgeMode === "neon" ? "neon" : "openai");
@@ -1310,6 +1314,7 @@ async function cmdSignal(positional, flags, io) {
         payload: { query, ...searchOpts },
         ttlSeconds,
         compute: () => exaSearch(query, searchOpts, ctx),
+        validate: (v) => Boolean(v && typeof v === "object" && !Array.isArray(v) && Array.isArray(v.results)),
       },
       ctx,
     );
@@ -1631,12 +1636,15 @@ Authentication:
     return 0;
   }
   assertAllowedFlags(flags, SERVE_FLAGS, "heyalgo serve");
-  const rawPort = flags.port ?? io.env?.PORT ?? "8080";
+  const rawPort = String(flags.port ?? io.env?.PORT ?? "8080").trim();
+  if (!/^\d+$/.test(rawPort)) {
+    throw new Error(`Invalid --port "${flags.port ?? io.env?.PORT ?? ""}". Expected integer 0..65535.`);
+  }
   const port = Number(rawPort);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`Invalid --port "${rawPort}". Expected integer 0..65535.`);
   }
-  const host = String(flags.host ?? io.env?.HOST ?? "0.0.0.0").trim();
+  const host = String(flags.host ?? io.env?.HOST ?? "127.0.0.1").trim() || "127.0.0.1";
   const server = createSignalServer({ version: PKG_VERSION }, { env: io.env, fetchImpl: io.fetchImpl });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -1681,11 +1689,23 @@ export async function runCli(
 
   const SUBCOMMAND_HELP_OWNERS = new Set(["exa", "signal", "cache", "db", "doctor", "serve"]);
   if (!command) {
-    const unknownTopFlags = Object.keys(flags).filter((k) => k !== "help" && k !== "h" && k !== "version" && k !== "v");
+    const unknownTopFlags = Object.keys(flags).filter(
+      (k) => k !== "help" && k !== "h" && k !== "version" && k !== "v" && k !== "json",
+    );
     if (unknownTopFlags.length > 0) {
       const msg = `Unknown top-level flag "--${unknownTopFlags[0]}". Run \`npx heyalgo --help\`.`;
       io.stderr.write(flags.json ? `${JSON.stringify({ error: msg })}\n` : `Error: ${msg}\n`);
       return 1;
+    }
+    if (flags.json) {
+      io.stdout.write(
+        `${JSON.stringify({
+          name: "heyalgo",
+          version: PKG_VERSION,
+          commands: ["exa", "signal", "cache", "db", "doctor", "serve", "check", "play", "login", "status", "upgrade", "tools", "call", "logout"],
+        }, null, 2)}\n`,
+      );
+      return 0;
     }
     printHelp(io.stdout);
     return 0;

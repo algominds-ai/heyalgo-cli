@@ -83,8 +83,9 @@ export async function callChatCompletionsJson({ messages, model = DEFAULT_OPENAI
     }
   }
   if (!res.ok) {
-    const detail = parsed?.error?.message || parsed?.message || raw.slice(0, 200) || `HTTP ${res.status}`;
-    throw new Error(`${cfg.provider} API error (${res.status}): ${redactKey(detail, cfg.apiKey)}`);
+    const rawDetail = parsed?.error?.message || parsed?.message || raw || `HTTP ${res.status}`;
+    const safeDetail = redactKey(rawDetail, cfg.apiKey).slice(0, 200);
+    throw new Error(`${cfg.provider} API error (${res.status}): ${safeDetail}`);
   }
 
   const content = parsed?.choices?.[0]?.message?.content;
@@ -203,7 +204,23 @@ export async function analyzeSignals(
     ctx,
   );
 
-  const rawSignals = Array.isArray(completion.data?.signals) ? completion.data.signals : [];
+  const payload = completion.data;
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload) ||
+    typeof payload.summary !== "string" ||
+    typeof payload.recommendedAction !== "string" ||
+    typeof payload.confidence !== "number" ||
+    !Number.isFinite(payload.confidence) ||
+    !Array.isArray(payload.signals)
+  ) {
+    throw new Error(
+      `${completion.provider} signal analysis returned a malformed payload (expected summary, recommendedAction, finite confidence, and signals array).`,
+    );
+  }
+
+  const rawSignals = payload.signals;
   const signals = [];
   let discardedUnverifiedSignals = 0;
   for (const s of rawSignals.slice(0, 10)) {
@@ -222,9 +239,23 @@ export async function analyzeSignals(
     });
   }
 
-  const confidence = signals.length === 0 && rawSignals.length > 0
-    ? 0
-    : Number(clampNumber(completion.data?.confidence, 0, 1, 0).toFixed(3));
+  if (rawSignals.length > 0 && signals.length === 0) {
+    return {
+      query: query.trim(),
+      asOf: asOf || null,
+      provider: completion.provider,
+      model: completion.model,
+      latencyMs: completion.latencyMs,
+      usage: completion.usage,
+      evidenceCount: compactEvidence.length,
+      insufficientEvidence: true,
+      discardedUnverifiedSignals,
+      summary: "Insufficient grounded evidence: model returned no signals citing supplied evidence URLs.",
+      confidence: 0,
+      recommendedAction: "Inspect retrieved search evidence directly or refine query filters.",
+      signals: [],
+    };
+  }
 
   return {
     query: query.trim(),
@@ -235,9 +266,9 @@ export async function analyzeSignals(
     usage: completion.usage,
     evidenceCount: compactEvidence.length,
     ...(discardedUnverifiedSignals > 0 ? { discardedUnverifiedSignals } : {}),
-    summary: String(completion.data?.summary || ""),
-    confidence,
-    recommendedAction: String(completion.data?.recommendedAction || ""),
+    summary: payload.summary,
+    confidence: Number(clampNumber(payload.confidence, 0, 1, 0).toFixed(3)),
+    recommendedAction: payload.recommendedAction,
     signals,
   };
 }

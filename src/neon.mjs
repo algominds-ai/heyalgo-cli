@@ -127,6 +127,7 @@ export async function neonSql(query, params = [], ctx = {}) {
   const cfg = requireNeonConfig(ctx.env);
   const fetchImpl = ctx.fetchImpl || globalThis.fetch;
   const timeoutMs = ctx.timeoutMs || DEFAULT_TIMEOUT_MS;
+  const expectRows = Boolean(ctx.expectRows);
 
   let res;
   try {
@@ -146,7 +147,7 @@ export async function neonSql(query, params = [], ctx = {}) {
         err instanceof Error ? err.message : String(err),
         cfg.connectionString,
         cfg.password,
-      )}`,
+      ).slice(0, 200)}`,
     );
   }
 
@@ -160,10 +161,9 @@ export async function neonSql(query, params = [], ctx = {}) {
     }
   }
   if (!res.ok) {
-    const detail = parsed?.message || parsed?.error || raw.slice(0, 200) || `HTTP ${res.status}`;
-    throw new Error(
-      `Neon SQL error (${res.status}): ${redactConnectionString(detail, cfg.connectionString, cfg.password)}`,
-    );
+    const rawDetail = parsed?.message || parsed?.error || raw || `HTTP ${res.status}`;
+    const safeDetail = redactConnectionString(rawDetail, cfg.connectionString, cfg.password).slice(0, 200);
+    throw new Error(`Neon SQL error (${res.status}): ${safeDetail}`);
   }
   if (
     !parsed ||
@@ -172,6 +172,9 @@ export async function neonSql(query, params = [], ctx = {}) {
     (!Array.isArray(parsed.rows) && typeof parsed.rowCount !== "number" && typeof parsed.command !== "string")
   ) {
     throw new Error("Neon SQL returned a malformed response envelope.");
+  }
+  if (expectRows && !Array.isArray(parsed.rows)) {
+    throw new Error("Neon SQL response is missing expected \"rows\" array.");
   }
   const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
   return {
@@ -250,15 +253,15 @@ export async function neonSaveDecision({ query, domain = null, answers = {}, pay
 
 export async function neonQueryHistory({ table = "snapshots", limit = 10 } = {}, ctx = {}) {
   const normalizedTable = String(table || "snapshots").trim().toLowerCase();
-  const sql = HISTORY_QUERIES[normalizedTable];
-  if (!sql) {
+  if (!Object.hasOwn(HISTORY_QUERIES, normalizedTable)) {
     throw new Error(`Invalid --table "${table}". Expected one of: snapshots, evals, decisions.`);
   }
+  const sql = HISTORY_QUERIES[normalizedTable];
   const parsedLimit = Number(limit);
   if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
     throw new Error(`Invalid --limit "${limit}". Expected integer 1..100.`);
   }
-  const res = await neonSql(sql, [parsedLimit], ctx);
+  const res = await neonSql(sql, [parsedLimit], { ...ctx, expectRows: true });
   return {
     table: normalizedTable,
     count: res.rows.length,

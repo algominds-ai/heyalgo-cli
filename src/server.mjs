@@ -156,6 +156,10 @@ async function readJsonBody(req) {
   }
 }
 
+function isValidSearchCacheEntry(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.results));
+}
+
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
   res.end(`${JSON.stringify(payload)}\n`);
@@ -263,6 +267,7 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
                 payload: { query: body.query, ...searchOpts },
                 ttlSeconds: validatedCacheTtl,
                 compute: run,
+                validate: isValidSearchCacheEntry,
               },
               ctx,
             );
@@ -294,11 +299,19 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
             ctx,
           );
           if (persistNeon) {
-            const saved = await neonSaveSnapshot(
-              { kind: "diff", query: result.query, asOf: result.asOf, summary: result.summary, payload: result },
-              ctx,
-            );
-            sendJson(res, 200, { ...result, persisted: { provider: "neon", id: saved.id } });
+            try {
+              const saved = await neonSaveSnapshot(
+                { kind: "diff", query: result.query, asOf: result.asOf, summary: result.summary, payload: result },
+                ctx,
+              );
+              sendJson(res, 200, { ...result, persisted: { provider: "neon", id: saved.id } });
+            } catch (persistErr) {
+              await captureSentryException(persistErr, { route: path, stage: "neon_persist" }, { ...ctx, release: `heyalgo-cli@${version}` });
+              sendJson(res, 207, {
+                ...result,
+                persisted: { provider: "neon", error: persistErr instanceof Error ? persistErr.message : String(persistErr) },
+              });
+            }
             return;
           }
           sendJson(res, 200, result);
@@ -328,6 +341,7 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
                 payload: { query: body.query, ...searchOpts },
                 ttlSeconds: validatedCacheTtl,
                 compute: () => exaSearch(body.query, searchOpts, ctx),
+                validate: isValidSearchCacheEntry,
               },
               ctx,
             );
@@ -351,21 +365,30 @@ export function createSignalServer({ version = "0.3.0" } = {}, ctx = {}) {
             ctx,
           );
           if (persistNeon) {
-            const saved = await neonSaveSnapshot(
-              {
-                kind: "signal_analysis",
-                query: analysis.query,
-                asOf: analysis.asOf,
-                summary: { confidence: analysis.confidence, signalCount: analysis.signals.length },
-                payload: analysis,
-              },
-              ctx,
-            );
-            sendJson(res, 200, {
-              ...analysis,
-              ...(cacheMeta ? { cache: cacheMeta } : {}),
-              persisted: { provider: "neon", id: saved.id },
-            });
+            try {
+              const saved = await neonSaveSnapshot(
+                {
+                  kind: "signal_analysis",
+                  query: analysis.query,
+                  asOf: analysis.asOf,
+                  summary: { confidence: analysis.confidence, signalCount: analysis.signals.length },
+                  payload: analysis,
+                },
+                ctx,
+              );
+              sendJson(res, 200, {
+                ...analysis,
+                ...(cacheMeta ? { cache: cacheMeta } : {}),
+                persisted: { provider: "neon", id: saved.id },
+              });
+            } catch (persistErr) {
+              await captureSentryException(persistErr, { route: path, stage: "neon_persist" }, { ...ctx, release: `heyalgo-cli@${version}` });
+              sendJson(res, 207, {
+                ...analysis,
+                ...(cacheMeta ? { cache: cacheMeta } : {}),
+                persisted: { provider: "neon", error: persistErr instanceof Error ? persistErr.message : String(persistErr) },
+              });
+            }
             return;
           }
           sendJson(res, 200, cacheMeta ? { ...analysis, cache: cacheMeta } : analysis);

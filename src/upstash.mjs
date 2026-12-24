@@ -142,8 +142,9 @@ async function upstashRequest(url, token, { method = "POST", body = undefined } 
     }
   }
   if (!res.ok) {
-    const detail = parsed?.error || parsed?.message || raw.slice(0, 200) || `HTTP ${res.status}`;
-    throw new Error(`Upstash API error (${res.status}): ${redactToken(detail, token)}`);
+    const rawDetail = parsed?.error || parsed?.message || raw || `HTTP ${res.status}`;
+    const safeDetail = redactToken(rawDetail, token).slice(0, 200);
+    throw new Error(`Upstash API error (${res.status}): ${safeDetail}`);
   }
   if (parsed && typeof parsed === "object" && typeof parsed.error === "string" && parsed.error) {
     throw new Error(`Upstash error: ${redactToken(parsed.error, token)}`);
@@ -203,7 +204,10 @@ export async function upstashDel(key, ctx = {}) {
   return upstashRedisCommand(["DEL", key.trim()], ctx);
 }
 
-export async function withUpstashCache({ namespace, payload, ttlSeconds = DEFAULT_CACHE_TTL_SECONDS, compute }, ctx = {}) {
+export async function withUpstashCache(
+  { namespace, payload, ttlSeconds = DEFAULT_CACHE_TTL_SECONDS, compute, validate = null },
+  ctx = {},
+) {
   // Validate configuration and TTL up front before running compute() (which may incur API spend).
   requireUpstashRedisConfig(ctx.env);
   const validatedTtl = parseCacheTtl(ttlSeconds);
@@ -214,7 +218,9 @@ export async function withUpstashCache({ namespace, payload, ttlSeconds = DEFAUL
     if (typeof cachedRaw === "string" && cachedRaw.length > 0) {
       try {
         const parsed = JSON.parse(cachedRaw);
-        return { hit: true, key, value: parsed };
+        if (typeof validate !== "function" || validate(parsed)) {
+          return { hit: true, key, value: parsed };
+        }
       } catch {
         // Corrupt cache entry: recompute and overwrite.
       }
@@ -223,10 +229,12 @@ export async function withUpstashCache({ namespace, payload, ttlSeconds = DEFAUL
     cacheError = err instanceof Error ? err.message : String(err);
   }
   const value = await compute();
-  try {
-    await upstashSet(key, value, validatedTtl, ctx);
-  } catch (err) {
-    cacheError = err instanceof Error ? err.message : String(err);
+  if (!cacheError) {
+    try {
+      await upstashSet(key, value, validatedTtl, ctx);
+    } catch (err) {
+      cacheError = err instanceof Error ? err.message : String(err);
+    }
   }
   return cacheError ? { hit: false, key, value, cacheError } : { hit: false, key, value };
 }
@@ -291,8 +299,11 @@ export async function upstashVectorQuery(queryText, { topK = 5 } = {}, ctx = {})
     },
     ctx,
   );
+  if (!Object.hasOwn(res, "result") || !Array.isArray(res.result)) {
+    throw new Error("Upstash Vector query returned a malformed result (expected array).");
+  }
   return {
     query: queryText.trim(),
-    matches: Array.isArray(res?.result) ? res.result : [],
+    matches: res.result,
   };
 }

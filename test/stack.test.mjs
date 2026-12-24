@@ -253,7 +253,7 @@ describe("OpenAI & Neon AI Gateway signal analysis and eval judge", () => {
         deterministicPassed: true,
       },
       {
-        env: { OPENAI_API_KEY: "sk-test-1234567890abcdef" },
+        env: { OPENAI_API_KEY: "fixture-openai-key" },
         fetchImpl: async () =>
           jsonResponse({
             model: "gpt-4.1-mini",
@@ -414,12 +414,12 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
 
   test("CLI doctor, signal analyze --cache --persist neon, and exa eval --judge openai --persist neon", async () => {
     const ioDoc = captureIo({
-      EXA_API_KEY: "secret_exa_never_print",
-      OPENAI_API_KEY: "sk-secret-never-print",
+      EXA_API_KEY: "fixture_exa_never_print",
+      OPENAI_API_KEY: "fixture-openai-never-print",
     });
     const docCode = await runCli(["doctor", "--json"], ioDoc);
     assert.equal(docCode, 0);
-    assert.ok(!ioDoc.readOut().includes("secret_exa_never_print"));
+    assert.ok(!ioDoc.readOut().includes("fixture_exa_never_print"));
     const docJson = JSON.parse(ioDoc.readOut());
     assert.equal(docJson.dependencies, 0);
     assert.equal(docJson.integrations.exa, true);
@@ -479,7 +479,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
 
     const env = {
       EXA_API_KEY: "exa_k",
-      OPENAI_API_KEY: "sk-test-000000000000",
+      OPENAI_API_KEY: "fixture-openai-key",
       UPSTASH_REDIS_REST_URL: "https://redis.upstash.io",
       UPSTASH_REDIS_REST_TOKEN: "up_t",
       NEON_DATABASE_URL: "postgres://u:pw@ep-test.neon.tech/db",
@@ -511,7 +511,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
     // 2. signal analyze validates --gateway before calling Exa (zero Exa spend on bad gateway)
     let wastedExaCalls = 0;
     const ioBadGw = captureIo(
-      { EXA_API_KEY: "exa_k", OPENAI_API_KEY: "sk-test-12345678901234" },
+      { EXA_API_KEY: "exa_k", OPENAI_API_KEY: "fixture-openai-key" },
       async () => {
         wastedExaCalls++;
         return jsonResponse({ results: [] });
@@ -638,7 +638,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
 
     // 6. Eval judge failure does not abort runExaEval
     const ioEval = captureIo(
-      { EXA_API_KEY: "exa_k", OPENAI_API_KEY: "sk-test-000000000000" },
+      { EXA_API_KEY: "exa_k", OPENAI_API_KEY: "fixture-openai-key" },
       async (url) => {
         if (String(url).startsWith("https://api.exa.ai/search")) {
           return jsonResponse({ results: [{ title: "Exa AI", url: "https://exa.ai/", highlights: ["search"] }] });
@@ -748,7 +748,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
     const emptyRes = await analyzeSignals(
       { query: "nobody", evidence: [] },
       {
-        env: { OPENAI_API_KEY: "sk-test-fixture-00000" },
+        env: { OPENAI_API_KEY: "fixture-openai-key" },
         fetchImpl: async () => {
           llmCalls++;
           return jsonResponse({});
@@ -765,7 +765,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
         evidence: [{ title: "Real", url: "https://acme.dev/real", excerpt: "Real launch" }],
       },
       {
-        env: { OPENAI_API_KEY: "sk-test-fixture-00000" },
+        env: { OPENAI_API_KEY: "fixture-openai-key" },
         fetchImpl: async () =>
           jsonResponse({
             model: "gpt-4.1-mini",
@@ -797,7 +797,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
         judgeEvalCase(
           { evalCase: { id: "c1", mode: "search", query: "exa" }, resultCount: 1, deterministicPassed: true },
           {
-            env: { OPENAI_API_KEY: "sk-test-fixture-00000" },
+            env: { OPENAI_API_KEY: "fixture-openai-key" },
             fetchImpl: async () => jsonResponse({ model: "gpt-4.1-mini", choices: [{ message: { content: "{}" } }] }),
           },
         ),
@@ -806,7 +806,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
 
     // P1: exa eval --judge openai text output never prints "judge undefined/100" on judge error
     const ioEvalErrText = captureIo(
-      { EXA_API_KEY: "exa_k", OPENAI_API_KEY: "sk-test-fixture-00000" },
+      { EXA_API_KEY: "exa_k", OPENAI_API_KEY: "fixture-openai-key" },
       async (url) => {
         if (String(url).includes("/chat/completions")) return jsonResponse({ error: { message: "upstream 503" } }, 503);
         return jsonResponse({
@@ -825,7 +825,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
     const ioEvalOk = captureIo(
       {
         EXA_API_KEY: "exa_k",
-        OPENAI_API_KEY: "sk-test-fixture-00000",
+        OPENAI_API_KEY: "fixture-openai-key",
         NEON_DATABASE_URL: "postgres://u:pw1234@ep-eval.neon.tech/db",
       },
       async (url, init) => {
@@ -875,7 +875,7 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
     const ioPersistFail = captureIo(
       {
         EXA_API_KEY: "exa_k",
-        OPENAI_API_KEY: "sk-test-fixture-00000",
+        OPENAI_API_KEY: "fixture-openai-key",
         NEON_DATABASE_URL: "postgres://u:pw1234@ep-fail.neon.tech/db",
       },
       async (url) => {
@@ -908,5 +908,177 @@ describe("Self-hosted Railway Signal Worker & CLI integration", () => {
     const pfJson = JSON.parse(ioPersistFail.readOut());
     assert.equal(pfJson.signals.length, 1);
     assert.match(pfJson.persisted.error, /relation does not exist/);
+  });
+
+  test("Round 2 panel regressions: pre-truncation redaction, strict analyzeSignals, fabricated-only reset, worker 207 persist preserve, vector array check, and CLI flags", async () => {
+    // P0: credentials spanning the 200-char truncation boundary are redacted BEFORE slicing
+    const boundarySecret = "BOUNDARY_PW_9876543210_SECRET";
+    const padded = `${"x".repeat(190)}${boundarySecret} trailing`;
+    await assert.rejects(
+      () =>
+        neonSql("SELECT 1", [], {
+          env: { NEON_DATABASE_URL: `postgres://u:${boundarySecret}@ep-b.neon.tech/db` },
+          fetchImpl: async () => new Response(padded, { status: 500 }),
+        }),
+      (err) => {
+        assert.ok(!err.message.includes("BOUNDARY_PW"));
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () =>
+        upstashPing({
+          env: { UPSTASH_REDIS_REST_URL: "https://r.upstash.io", UPSTASH_REDIS_REST_TOKEN: boundarySecret },
+          fetchImpl: async () => new Response(padded, { status: 500 }),
+        }),
+      (err) => {
+        assert.ok(!err.message.includes("BOUNDARY_PW"));
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+
+    // P1: analyzeSignals rejects malformed JSON object (e.g. {})
+    await assert.rejects(
+      () =>
+        analyzeSignals(
+          { query: "acme", evidence: [{ title: "T", url: "https://acme.dev/1", excerpt: "e" }] },
+          {
+            env: { OPENAI_API_KEY: "fixture-openai-key" },
+            fetchImpl: async () => jsonResponse({ model: "gpt-4.1-mini", choices: [{ message: { content: "{}" } }] }),
+          },
+        ),
+      /malformed payload/,
+    );
+
+    // P1: when ALL signals cite fabricated URLs, summary & recommendedAction are replaced with neutral insufficient-evidence text
+    const allFake = await analyzeSignals(
+      { query: "acme", evidence: [{ title: "Real", url: "https://acme.dev/1", excerpt: "ok" }] },
+      {
+        env: { OPENAI_API_KEY: "fixture-openai-key" },
+        fetchImpl: async () =>
+          jsonResponse({
+            model: "gpt-4.1-mini",
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Fabricated acquisition rumor",
+                    confidence: 0.99,
+                    recommendedAction: "Act on fabricated rumor immediately",
+                    signals: [{ title: "Fake", category: "funding", urgency: "high", evidenceUrl: "https://invented.example/1", reason: "fake" }],
+                  }),
+                },
+              },
+            ],
+          }),
+      },
+    );
+    assert.equal(allFake.insufficientEvidence, true);
+    assert.equal(allFake.confidence, 0);
+    assert.equal(allFake.signals.length, 0);
+    assert.ok(!allFake.summary.includes("Fabricated acquisition"));
+    assert.ok(!allFake.recommendedAction.includes("fabricated rumor"));
+
+    // P1: upstashVectorQuery rejects non-array result
+    await assert.rejects(
+      () =>
+        upstashVectorQuery("q", { topK: 3 }, {
+          env: { UPSTASH_VECTOR_REST_URL: "https://v.upstash.io", UPSTASH_VECTOR_REST_TOKEN: "tok" },
+          fetchImpl: async () => jsonResponse({ result: null }),
+        }),
+      /expected array/,
+    );
+
+    // P1: worker /api/analyze preserves paid result with HTTP 207 and reports Sentry on Neon save failure
+    let sentryFired = false;
+    const srv = createSignalServer(
+      { version: "0.3.0" },
+      {
+        env: {
+          HEYALGO_SERVER_TOKEN: "tok_207",
+          EXA_API_KEY: "exa_k",
+          OPENAI_API_KEY: "fixture-openai-key",
+          NEON_DATABASE_URL: "postgres://u:pw1234@ep-207.neon.tech/db",
+          HEYALGO_SENTRY_DSN: "https://pub@o1.ingest.sentry.io/99",
+        },
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s.includes("/api/99/envelope/")) {
+            sentryFired = true;
+            return new Response("{}", { status: 200 });
+          }
+          if (s.startsWith("https://api.exa.ai/search")) {
+            return jsonResponse({ results: [{ title: "Acme", url: "https://acme.dev/news", highlights: ["Series A"] }] });
+          }
+          if (s.includes("/chat/completions")) {
+            return jsonResponse({
+              model: "gpt-4.1-mini",
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      summary: "Acme raised Series A.",
+                      confidence: 0.9,
+                      recommendedAction: "Reach out.",
+                      signals: [{ title: "Series A", category: "funding", urgency: "high", evidenceUrl: "https://acme.dev/news", reason: "Fresh" }],
+                    }),
+                  },
+                },
+              ],
+            });
+          }
+          return jsonResponse({ message: "neon write timeout" }, 500);
+        },
+      },
+    );
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/api/analyze`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: "Bearer tok_207" },
+        body: JSON.stringify({ query: "Acme", persist: "neon" }),
+      });
+      assert.equal(resp.status, 207);
+      const body = await resp.json();
+      assert.equal(body.signals.length, 1);
+      assert.match(body.persisted.error, /neon write timeout/);
+      assert.equal(sentryFired, true);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+
+    // P2: neonQueryHistory rejects prototype keys and non-array rows
+    await assert.rejects(
+      () => neonQueryHistory({ table: "toString", limit: 5 }, { env: { NEON_DATABASE_URL: "postgres://u:pw@ep.neon.tech/db" } }),
+      /Invalid --table/,
+    );
+    await assert.rejects(
+      () =>
+        neonQueryHistory(
+          { table: "snapshots", limit: 5 },
+          {
+            env: { NEON_DATABASE_URL: "postgres://u:pw@ep.neon.tech/db" },
+            fetchImpl: async () => jsonResponse({ command: "SELECT", rowCount: 3 }),
+          },
+        ),
+      /missing expected "rows" array/,
+    );
+
+    // P2: empty --judge, empty --port, and top-level --json
+    const ioEmptyJudge = captureIo({ EXA_API_KEY: "exa_k" });
+    assert.equal(await runCli(["exa", "eval", "--judge="], ioEmptyJudge), 1);
+    assert.match(ioEmptyJudge.readErr(), /Unsupported --judge/);
+
+    const ioEmptyPort = captureIo({});
+    assert.equal(await runCli(["serve", "--port="], ioEmptyPort), 1);
+    assert.match(ioEmptyPort.readErr(), /Invalid --port/);
+
+    const ioTopJson = captureIo({});
+    assert.equal(await runCli(["--json"], ioTopJson), 0);
+    assert.equal(JSON.parse(ioTopJson.readOut()).name, "heyalgo");
   });
 });
