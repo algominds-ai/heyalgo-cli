@@ -112,7 +112,7 @@ runs:
             cat "$tmp_md" >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -n "$INPUT_REPORT_PATH" ]; then
-            written_report=$(TMP_MD="$tmp_md" DEST_MD="$INPUT_REPORT_PATH" ACTION_PATH="$ACTION_PATH" node --input-type=module -e '
+            if ! written_report=$(TMP_MD="$tmp_md" DEST_MD="$INPUT_REPORT_PATH" ACTION_PATH="$ACTION_PATH" node --input-type=module -e '
               import { readFileSync } from "node:fs";
               import { join } from "node:path";
               import { pathToFileURL } from "node:url";
@@ -124,7 +124,11 @@ runs:
                 readFileSync(process.env.TMP_MD, "utf8"),
               );
               process.stdout.write(res.relPath);
-            ')
+            '); then
+              echo "::error::Invalid report-path; report could not be written inside GITHUB_WORKSPACE." >&2
+              written_report=""
+              code=1
+            fi
           fi
         elif [ "$code" -eq 0 ]; then
           echo "::error::Requested stargazer Markdown scorecard was not generated." >&2

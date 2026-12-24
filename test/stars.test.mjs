@@ -1094,4 +1094,113 @@ describe("heyalgo stars — GitHub GraphQL/REST fetching, rate limits, Slack, an
     assert.equal(await runCli(["stars", "--since=24h", "--json", "--", "algominds-ai/heyalgo-cli"], io2), 0, io2.readErr());
     assert.equal(JSON.parse(io2.readOut()).since, "24h");
   });
+
+  test("Round 4 regressions: reserve-aware retry, hydration login mismatch, malformed GraphQL connection, connection-string redaction, backtick host, and community cap partial", async () => {
+    // 1. Retryable 429 at rate-limit reserve does NOT retry and preserves reserve
+    let retry429Calls = 0;
+    const atReserve = await fetchStargazers(
+      { repo: "a/b", source: "stargazers", limit: 1, hydrate: 0 },
+      {
+        env: {},
+        rateLimitReserve: 5,
+        sleepImpl: async () => {},
+        maxRetryDelayMs: 1,
+        fetchImpl: async () => {
+          retry429Calls++;
+          return jsonResponse(
+            { message: "rate limit" },
+            429,
+            { "retry-after": "1", "x-ratelimit-remaining": "5", "x-ratelimit-limit": "60" },
+          );
+        },
+      },
+    );
+    assert.equal(retry429Calls, 1, "must NOT retry 429 when remaining <= reserve");
+    assert.equal(atReserve.partial, true);
+
+    // 2. Hydration returning {} or wrong login keeps original identity and marks report partial
+    const badHydrate = await fetchStargazers(
+      { repo: "a/b", source: "forks", limit: 1, hydrate: 1 },
+      {
+        env: {},
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s.includes("/forks?")) {
+            return jsonResponse([{ created_at: "2026-12-24T01:00:00Z", owner: { login: "real-user", type: "User" } }]);
+          }
+          if (s.endsWith("/users/real-user")) {
+            return jsonResponse({});
+          }
+          return jsonResponse({}, 404);
+        },
+      },
+    );
+    assert.equal(badHydrate.partial, true);
+    assert.equal(badHydrate.profiles[0].login, "real-user", "original login must be preserved on malformed hydration");
+    assert.ok(badHydrate.warnings.some((w) => /Profile hydration failed for 1\/1/.test(w)));
+
+    // 3. Malformed GraphQL stargazers connection (missing edges/pageInfo) throws INVALID_RESPONSE instead of fallback
+    await assert.rejects(
+      () =>
+        fetchStargazers(
+          { repo: "me/repo", limit: 5 },
+          {
+            env: { GITHUB_TOKEN: ["test", "tok", "shape"].join("-") },
+            fetchImpl: async () =>
+              jsonResponse({ data: { repository: { stargazerCount: 50, stargazers: {} } } }),
+          },
+        ),
+      /missing required connection or pageInfo/i,
+    );
+
+    // 4. Connection strings with credentials are redacted across JSON, Markdown, table, and Slack; backtick host rejected
+    const connUrl = ["postgresql://", "admin", ":", "supersecretpw", "@127.0.0.1:5432/prod"].join("");
+    const scored = scoreStargazer({
+      login: "db-leaker",
+      name: "Db User",
+      bio: `Founder using ${connUrl}`,
+      websiteUrl: "https://a`*x*`.com",
+      starredAt: "2026-12-24T01:00:00Z",
+    });
+    assert.equal(scored.websiteHost, null, "backtick host must be rejected by safeHost");
+    const report = buildStarsReport({
+      fetchResult: {
+        repo: { owner: "a", repo: "b", fullName: "a/b", url: "https://github.com/a/b" },
+        mode: "graphql",
+        totalStars: 1,
+        since: null,
+        partial: false,
+        partialReason: null,
+        rateLimit: null,
+        warnings: [],
+        profiles: [scored],
+      },
+      scoredStargazers: [scored],
+    });
+    for (const out of [
+      JSON.stringify(report),
+      renderStarsMarkdown(report),
+      renderStarsTable(report),
+      JSON.stringify(buildSlackDigestPayload(report)),
+    ]) {
+      assert.ok(!out.includes("supersecretpw"), "connection string credentials must be redacted");
+    }
+
+    // 5. Community 10-page scan cap with duplicate authors marks partial: true
+    const capped = await fetchStargazers(
+      { repo: "a/b", source: "issues", limit: 5, hydrate: 0 },
+      {
+        env: {},
+        fetchImpl: async () =>
+          jsonResponse(
+            Array.from({ length: 5 }, () => ({
+              created_at: "2026-12-24T01:00:00Z",
+              user: { login: "repeat-author", type: "User" },
+            })),
+          ),
+      },
+    );
+    assert.equal(capped.partial, true);
+    assert.match(capped.partialReason || "", /10-page community activity scan cap/);
+  });
 });

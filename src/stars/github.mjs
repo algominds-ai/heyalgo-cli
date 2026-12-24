@@ -171,7 +171,7 @@ function isRateLimitForbidden(res, rateLimit, retryAfterRaw, bodyText) {
   return /rate limit|secondary rate|abuse detection/i.test(String(bodyText || ""));
 }
 
-async function githubFetch(url, init, { fetchImpl, token, timeoutMs, sleepImpl, maxRetryDelayMs }) {
+async function githubFetch(url, init, { fetchImpl, token, timeoutMs, sleepImpl, maxRetryDelayMs, reserve = RATE_LIMIT_RESERVE, canRetry }) {
   const headers = {
     "User-Agent": "heyalgo-cli",
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -205,7 +205,13 @@ async function githubFetch(url, init, { fetchImpl, token, timeoutMs, sleepImpl, 
     const rateLimit = parseRateLimitHeaders(res.headers);
     const retryAfterRaw = res.headers?.get?.("retry-after");
 
-    if ((res.status === 429 || (res.status === 403 && retryAfterRaw)) && attempt === 1) {
+    const retryableStatus = res.status === 429 || (res.status === 403 && Boolean(retryAfterRaw));
+    const hasReserveForRetry =
+      (typeof rateLimit?.remaining !== "number" || rateLimit.remaining > reserve) &&
+      (typeof canRetry !== "function" || canRetry(rateLimit));
+
+    if (retryableStatus && attempt === 1 && hasReserveForRetry) {
+      await res.body?.cancel?.().catch(() => {});
       const parsedSeconds = Number(retryAfterRaw);
       const waitMs = Number.isFinite(parsedSeconds) && parsedSeconds > 0
         ? Math.min(parsedSeconds * 1000, maxRetryDelayMs)
@@ -214,7 +220,17 @@ async function githubFetch(url, init, { fetchImpl, token, timeoutMs, sleepImpl, 
       continue;
     }
 
-    const rawText = await readBoundedResponseText(res);
+    let rawText;
+    try {
+      rawText = await readBoundedResponseText(res);
+    } catch (err) {
+      if (err?.code === "RESPONSE_TOO_LARGE") throw err;
+      const wrapped = new Error(
+        `GitHub API response read failed: ${redactTokens(err instanceof Error ? err.message : String(err), [token]).slice(0, 200)}`,
+      );
+      wrapped.code = err?.name === "TimeoutError" || err?.name === "AbortError" ? "TIMEOUT" : "NETWORK_ERROR";
+      throw wrapped;
+    }
     let data = null;
     let jsonParseError = false;
     if (rawText) {
@@ -352,10 +368,29 @@ async function hydrateRestProfiles(collected, { hydrate, net, rateLimit, reserve
       if (!item?.login) return;
       try {
         const userUrl = `https://api.github.com/users/${encodeURIComponent(item.login)}`;
-        const resp = await githubFetch(userUrl, { method: "GET", headers: { Accept: "application/vnd.github+json" } }, net);
+        const resp = await githubFetch(
+          userUrl,
+          { method: "GET", headers: { Accept: "application/vnd.github+json" } },
+          {
+            ...net,
+            reserve,
+            canRetry: (rl) => {
+              if (rl) latestRateLimit = mergeRateLimit(latestRateLimit, rl);
+              if (typeof latestRateLimit?.remaining !== "number") return true;
+              // Require strictly > reserve even after accounting for all currently active requests.
+              return latestRateLimit.remaining - active.size > reserve;
+            },
+          },
+        );
         latestRateLimit = mergeRateLimit(latestRateLimit, resp.rateLimit);
-        if (!resp.data || typeof resp.data !== "object" || Array.isArray(resp.data)) {
-          const invalidErr = new Error("GitHub user profile endpoint returned an unexpected JSON shape.");
+        if (
+          !resp.data ||
+          typeof resp.data !== "object" ||
+          Array.isArray(resp.data) ||
+          typeof resp.data.login !== "string" ||
+          resp.data.login.trim().toLowerCase() !== item.login.toLowerCase()
+        ) {
+          const invalidErr = new Error("GitHub user profile endpoint returned an unexpected or mismatched JSON payload.");
           invalidErr.code = "INVALID_RESPONSE";
           throw invalidErr;
         }
@@ -566,7 +601,10 @@ async function fetchPublicActivity({ repo, source, limit, since, hydrate, net, r
 
       if (hitSinceCutoff || rows.length < perPage) break;
       if (page === MAX_COMMUNITY_PAGES && collected.length < limit) {
-        warnings.push(`Reached ${MAX_COMMUNITY_PAGES}-page community activity scan cap for ${ep.kind}s.`);
+        const capMsg = `Reached ${MAX_COMMUNITY_PAGES}-page community activity scan cap for ${ep.kind}s before filling --limit ${limit}.`;
+        warnings.push(capMsg);
+        partial = true;
+        if (!partialReason) partialReason = capMsg;
       }
     }
   }
@@ -622,7 +660,7 @@ export async function fetchStargazers(
   const maxRetryDelayMs = ctx.maxRetryDelayMs ?? MAX_RETRY_AFTER_MS;
   const reserve = ctx.rateLimitReserve ?? RATE_LIMIT_RESERVE;
 
-  const net = { fetchImpl, token, timeoutMs, sleepImpl, maxRetryDelayMs };
+  const net = { fetchImpl, token, timeoutMs, sleepImpl, maxRetryDelayMs, reserve };
   const warnings = [];
   let rateLimit = null;
   let partial = false;
@@ -682,12 +720,17 @@ export async function fetchStargazers(
         throw new Error(`GitHub GraphQL error: ${msg}`);
       }
       const repoNode = resp.data?.data?.repository;
-      if (!repoNode) {
+      if (!repoNode || typeof repoNode !== "object") {
         throw new Error(`GitHub repository "${repo.fullName}" not found.`);
       }
       totalStars = typeof repoNode.stargazerCount === "number" ? repoNode.stargazerCount : totalStars;
-      const conn = repoNode.stargazers || {};
-      const edges = Array.isArray(conn.edges) ? conn.edges : [];
+      const conn = repoNode.stargazers;
+      if (!conn || typeof conn !== "object" || !Array.isArray(conn.edges) || !conn.pageInfo || typeof conn.pageInfo !== "object") {
+        const shapeErr = new Error("GitHub GraphQL stargazers response is missing required connection or pageInfo fields.");
+        shapeErr.code = "INVALID_RESPONSE";
+        throw shapeErr;
+      }
+      const edges = conn.edges;
       if (edges.length > 0) sawAnyEdge = true;
       let hitSinceCutoff = false;
 
@@ -703,8 +746,17 @@ export async function fetchStargazers(
         if (profiles.length >= limit) break;
       }
 
-      hasNext = Boolean(conn.pageInfo?.hasNextPage) && !hitSinceCutoff && edges.length > 0;
-      cursor = conn.pageInfo?.endCursor || null;
+      const rawHasNext = Boolean(conn.pageInfo.hasNextPage);
+      const endCursor = typeof conn.pageInfo.endCursor === "string" && conn.pageInfo.endCursor.length > 0
+        ? conn.pageInfo.endCursor
+        : null;
+      if (rawHasNext && !hitSinceCutoff && edges.length > 0 && profiles.length < limit && !endCursor) {
+        const cursorErr = new Error("GitHub GraphQL stargazers response indicated hasNextPage without an endCursor.");
+        cursorErr.code = "INVALID_RESPONSE";
+        throw cursorErr;
+      }
+      hasNext = rawHasNext && !hitSinceCutoff && edges.length > 0;
+      cursor = endCursor;
 
       if (hasNext && profiles.length < limit && typeof rateLimit?.remaining === "number" && rateLimit.remaining <= reserve) {
         partial = true;
