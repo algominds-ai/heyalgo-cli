@@ -1,0 +1,29 @@
+# Copy to .github/workflows/stargazer-alerts.yml
+# Daily warm community signal monitor for new GitHub stargazers (no emails queried or exported).
+name: Stargazer Signal Alerts
+
+on:
+  schedule:
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heyalgo-stargazer-alerts
+  cancel-in-progress: true
+
+jobs:
+  stars:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: algominds-ai/heyalgo-cli/actions/stargazer-alerts@v0.5.0
+        with:
+          since: 26h
+          min-score: "35"
+          slack: "false" # Set to "true" after adding SLACK_WEBHOOK_URL secret
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

@@ -1,0 +1,149 @@
+name: "HeyAlgo Stargazer-to-Buyer Signal Monitor"
+description: "Rank recent GitHub stargazers by public B2B community signals with zero runtime dependencies, GitHub Step Summary scorecards, and optional Slack digests."
+author: "Algominds"
+branding:
+  icon: "star"
+  color: "green"
+
+inputs:
+  repo:
+    description: "GitHub repository in owner/repo format (defaults to current repository)"
+    required: false
+    default: ""
+  since:
+    description: "Lookback window (e.g. 24h, 7d, 30d, or YYYY-MM-DD)"
+    required: false
+    default: "24h"
+  limit:
+    description: "Maximum recent stargazers to inspect (1..500)"
+    required: false
+    default: "100"
+  min-score:
+    description: "Minimum signal score to include in output (0..100)"
+    required: false
+    default: "35"
+  slack:
+    description: "Set to true to post top-10 digest to SLACK_WEBHOOK_URL env var"
+    required: false
+    default: "false"
+  report-path:
+    description: "Optional workspace-relative path to copy the generated Markdown scorecard"
+    required: false
+    default: ""
+  fail-on-partial:
+    description: "Set to true to fail the job when GitHub rate limits cause a partial result (exit code 2)"
+    required: false
+    default: "false"
+
+outputs:
+  hot-count:
+    description: "Number of hot-tier profiles matched"
+    value: ${{ steps.run-stars.outputs.hot_count }}
+  report-path:
+    description: "Validated workspace-relative path to generated Markdown scorecard when report-path input is set"
+    value: ${{ steps.run-stars.outputs.report_path }}
+  exit-code:
+    description: "CLI exit code (0 = complete, 2 = partial rate-limited result, 1 = error)"
+    value: ${{ steps.run-stars.outputs.exit_code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js 22
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: "22"
+        package-manager-cache: false
+
+    - name: Run HeyAlgo Stargazer Signal Monitor
+      id: run-stars
+      shell: bash
+      env:
+        INPUT_REPO: ${{ inputs.repo }}
+        DEFAULT_REPO: ${{ github.repository }}
+        INPUT_SINCE: ${{ inputs.since }}
+        INPUT_LIMIT: ${{ inputs.limit }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_SLACK: ${{ inputs.slack }}
+        INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        INPUT_FAIL_ON_PARTIAL: ${{ inputs.fail-on-partial }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        tmp_base="${RUNNER_TEMP:-/tmp}"
+        mkdir -p "$tmp_base"
+        tmp_md=$(mktemp "$tmp_base/heyalgo-stars.XXXXXX")
+        tmp_json=$(mktemp "$tmp_base/heyalgo-stars-json.XXXXXX")
+        rm -f "$tmp_md" "$tmp_json"
+        cleanup() {
+          rm -f "$tmp_md" "$tmp_json" || true
+        }
+        trap cleanup EXIT
+
+        target_repo="${INPUT_REPO:-$DEFAULT_REPO}"
+        cli_bin="$ACTION_PATH/../../bin/heyalgo.mjs"
+
+        args=(stars "--since=$INPUT_SINCE" "--limit=$INPUT_LIMIT" "--min-score=$INPUT_MIN_SCORE" --format=json "--markdown=$tmp_md")
+        if [ "$INPUT_SLACK" = "true" ]; then
+          args+=(--slack)
+        fi
+        args+=(-- "$target_repo")
+
+        code=0
+        node "$cli_bin" "${args[@]}" > "$tmp_json" || code=$?
+
+        hot_count="0"
+        if [ -f "$tmp_json" ] && [ -s "$tmp_json" ]; then
+          hot_count=$(TMP_JSON="$tmp_json" node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            try {
+              const d = JSON.parse(readFileSync(process.env.TMP_JSON, "utf8"));
+              const n = Number(d?.summary?.hotCount ?? 0);
+              process.stdout.write(Number.isInteger(n) && n >= 0 ? String(n) : "0");
+            } catch {
+              process.stdout.write("0");
+            }
+          ')
+        fi
+
+        written_report=""
+        if [ -f "$tmp_md" ] && [ ! -L "$tmp_md" ]; then
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$tmp_md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$INPUT_REPORT_PATH" ]; then
+            if ! written_report=$(TMP_MD="$tmp_md" DEST_MD="$INPUT_REPORT_PATH" ACTION_PATH="$ACTION_PATH" node --input-type=module -e '
+              import { readFileSync } from "node:fs";
+              import { join } from "node:path";
+              import { pathToFileURL } from "node:url";
+
+              const { writeWorkspaceReportFile } = await import(pathToFileURL(join(process.env.ACTION_PATH, "../../src/report.mjs")).href);
+              const res = writeWorkspaceReportFile(
+                process.env.GITHUB_WORKSPACE || process.cwd(),
+                process.env.DEST_MD,
+                readFileSync(process.env.TMP_MD, "utf8"),
+              );
+              process.stdout.write(res.relPath);
+            '); then
+              echo "::error::Invalid report-path; report could not be written inside GITHUB_WORKSPACE." >&2
+              written_report=""
+              code=1
+            fi
+          fi
+        elif [ "$code" -eq 0 ]; then
+          echo "::error::Requested stargazer Markdown scorecard was not generated." >&2
+          code=1
+        fi
+
+        eof_delim="HEYALGO_EOF_$(node -e 'process.stdout.write(crypto.randomUUID().replace(/-/g, ""))')"
+        {
+          printf 'hot_count=%s\n' "$hot_count"
+          printf 'report_path<<%s\n%s\n%s\n' "$eof_delim" "$written_report" "$eof_delim"
+          printf 'exit_code=%s\n' "$code"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ "$code" -eq 2 ] && [ "$INPUT_FAIL_ON_PARTIAL" != "true" ]; then
+          echo "::warning::HeyAlgo stargazer signal monitor returned a partial result (exit code 2). Set fail-on-partial: true to fail on partial runs."
+          exit 0
+        fi
+        exit "$code"
