@@ -1,0 +1,18 @@
+name: Feature Request
+description: Propose a new integration, eval capability, or CLI command
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What agent workflow or integration does this unlock?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed CLI UX / design
+      description: Keep in mind heyalgo-cli stays zero-dependency (Node 20+ built-ins only).
+    validations:
+      required: true

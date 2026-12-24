@@ -33,7 +33,9 @@ import {
   neonSaveSnapshot,
   requireNeonConfig,
 } from "./neon.mjs";
-import { analyzeSignals, DEFAULT_OPENAI_MODEL, judgeEvalCase, resolveAiProviderConfig } from "./openai.mjs";
+import { codexDoctor, codexInit } from "./codex.mjs";
+import { analyzeSignals, DEFAULT_OPENAI_MODEL, judgeEvalCase, resolveAiApiMode, resolveAiProviderConfig } from "./openai.mjs";
+import { renderEvalHtml, renderEvalMarkdown, writeReportFile } from "./report.mjs";
 import { captureSentryException } from "./sentry.mjs";
 import { createSignalServer, inspectIntegrationStatus } from "./server.mjs";
 import {
@@ -86,6 +88,8 @@ const BOOLEAN_FLAGS = new Set([
   "summary",
   "with-key",
   "cache",
+  "force",
+  "with-workflow",
 ]);
 const VALUE_FLAGS = new Set([
   "num",
@@ -111,6 +115,9 @@ const VALUE_FLAGS = new Set([
   "judge",
   "model",
   "gateway",
+  "api",
+  "markdown",
+  "html",
   "ttl",
   "id",
   "data",
@@ -139,15 +146,20 @@ const EXA_SUBCOMMAND_FLAGS = {
     "preset", "domains", "exclude-domains", "persist", "json", "help", "h",
   ]),
   diff: new Set(["as-of", "num", "type", "domains", "exclude-domains", "persist", "json", "help", "h"]),
-  eval: new Set(["judge", "model", "gateway", "persist", "json", "help", "h"]),
+  eval: new Set(["judge", "model", "gateway", "api", "persist", "markdown", "html", "json", "help", "h"]),
   "mcp-install": new Set(["tools", "with-key", "json", "help", "h"]),
 };
 
 const SIGNAL_SUBCOMMAND_FLAGS = {
   analyze: new Set([
     "num", "type", "as-of", "domains", "exclude-domains",
-    "model", "gateway", "cache", "cache-ttl", "persist", "json", "help", "h",
+    "model", "gateway", "api", "cache", "cache-ttl", "persist", "json", "help", "h",
   ]),
+};
+
+const CODEX_SUBCOMMAND_FLAGS = {
+  doctor: new Set(["json", "help", "h"]),
+  init: new Set(["force", "with-workflow", "json", "help", "h"]),
 };
 
 const CACHE_SUBCOMMAND_FLAGS = {
@@ -261,10 +273,20 @@ Options:
   eval: `heyalgo exa eval — Run reproducible Exa Search, Decisions & Snapshot quality/latency evals (requires EXA_API_KEY)
 
 Usage:
-  npx heyalgo exa eval [suite.json] [--json]
+  npx heyalgo exa eval [suite.json] [options]
 
 If [suite.json] is omitted, runs the bundled 3-case suite (evals/exa-search-signals.eval.json).
 Exits 0 when all cases pass, 1 when any case fails.
+
+Options:
+  --judge <openai|neon>        Grade each case 0-100 (openai uses Responses API; neon uses Chat Completions)
+  --model <name>               Model ID for LLM judge (default: ${DEFAULT_OPENAI_MODEL})
+  --gateway <openai|neon>      Inference gateway for LLM judge (default: openai)
+  --api <responses|chat>       OpenAI API mode (default: responses for openai, chat for neon)
+  --markdown <path>            Write a Markdown scorecard (written even when eval cases fail)
+  --html <path>                Write a standalone dark-mode HTML scorecard
+  --persist neon               Save run summary and case results to Neon Postgres
+  --json                       Machine-readable JSON output
 
 Suite JSON schema:
   {
@@ -408,7 +430,8 @@ function printHelp(out = process.stdout) {
 
 Usage:
   npx heyalgo exa <subcommand>       Native Exa Search, Contents, Snapshot, Decisions & Evals (BYOK, no login)
-  npx heyalgo signal analyze <q>     OpenAI / Neon AI Gateway buying-signal synthesis grounded in Exa search
+  npx heyalgo signal analyze <q>     OpenAI Responses API / Neon AI Gateway buying-signal synthesis
+  npx heyalgo codex <doctor|init>    OpenAI Codex CLI diagnostics & AGENTS.md + eval/workflow scaffolding
   npx heyalgo cache <subcommand>     Upstash Redis REST caching & Upstash Vector semantic signal store
   npx heyalgo db <init|history>      Neon Serverless Postgres HTTP SQL schema & run history
   npx heyalgo doctor [--json]        Inspect local runtime & configured OSS stack integrations (no secrets)
@@ -422,7 +445,7 @@ Usage:
   npx heyalgo call <tool> [json]     Invoke any HeyAlgo MCP tool directly
   npx heyalgo logout                 Remove stored local credentials
 
-Run \`npx heyalgo exa --help\`, \`signal --help\`, \`cache --help\`, \`db --help\`, or \`serve --help\` for details.
+Run \`npx heyalgo exa --help\`, \`signal --help\`, \`codex --help\`, \`cache --help\`, \`db --help\`, or \`serve --help\` for details.
 
 Options:
   --json                 Machine-readable JSON output (ideal for AI agents)
@@ -1113,12 +1136,22 @@ const isValidSearchCacheEntry = (v) =>
     if (flags.judge !== undefined && judgeMode !== "openai" && judgeMode !== "neon") {
       throw new Error(`Unsupported --judge "${flags.judge}". Use "openai" or "neon".`);
     }
-    if (!judgeMode && (flags.model !== undefined || flags.gateway !== undefined)) {
-      throw new Error("Flags --model and --gateway require --judge <openai|neon> on `heyalgo exa eval`.");
+    if (!judgeMode && (flags.model !== undefined || flags.gateway !== undefined || flags.api !== undefined)) {
+      throw new Error("Flags --model, --gateway, and --api require --judge <openai|neon> on `heyalgo exa eval`.");
     }
     const resolvedGateway = flags.gateway || (judgeMode === "neon" ? "neon" : "openai");
+    let resolvedApi = null;
     if (judgeMode) {
+      resolvedApi = resolveAiApiMode(flags.api, resolvedGateway);
       resolveAiProviderConfig(resolvedGateway, io.env);
+    }
+    const markdownPath = flags.markdown !== undefined ? String(flags.markdown).trim() : null;
+    const htmlPath = flags.html !== undefined ? String(flags.html).trim() : null;
+    if (flags.markdown !== undefined && (!markdownPath || markdownPath.includes("\0"))) {
+      throw new Error("Invalid --markdown path: must be a non-empty file path.");
+    }
+    if (flags.html !== undefined && (!htmlPath || htmlPath.includes("\0"))) {
+      throw new Error("Invalid --html path: must be a non-empty file path.");
     }
     if (flags.persist !== undefined) {
       if (String(flags.persist).trim().toLowerCase() !== "neon") {
@@ -1135,6 +1168,7 @@ const isValidSearchCacheEntry = (v) =>
                 ...info,
                 model: flags.model || DEFAULT_OPENAI_MODEL,
                 gateway: resolvedGateway,
+                api: resolvedApi,
               },
               ctx,
             ),
@@ -1148,6 +1182,7 @@ const isValidSearchCacheEntry = (v) =>
         : null;
       report.judge = {
         provider: resolvedGateway,
+        api: resolvedApi,
         model: flags.model || DEFAULT_OPENAI_MODEL,
         avgScore,
       };
@@ -1157,11 +1192,21 @@ const isValidSearchCacheEntry = (v) =>
         const saved = await neonSaveEvalRun(report, ctx);
         report.persisted = { provider: "neon", id: saved.id };
       } catch (persistErr) {
-        await captureSentryException(persistErr, { command: "exa eval", stage: "neon_persist" }, { env: io.env, fetchImpl: io.fetchImpl, release: `heyalgo-cli@${PKG_VERSION}` });
+        await captureSentryException(persistErr, { command: "exa eval", stage: "neon_persist" }, { env: io.env, fetchImpl: io.fetchImpl, release: `heyalgo-cli@${PKG_VERSION}`, timeoutMs: 2000 });
         report.persisted = {
           provider: "neon",
           error: persistErr instanceof Error ? persistErr.message : String(persistErr),
         };
+      }
+    }
+    if (markdownPath || htmlPath) {
+      const generatedAt = new Date().toISOString();
+      report.reports = {};
+      if (markdownPath) {
+        report.reports.markdown = writeReportFile(markdownPath, renderEvalMarkdown(report, { generatedAt }));
+      }
+      if (htmlPath) {
+        report.reports.html = writeReportFile(htmlPath, renderEvalHtml(report, { generatedAt }));
       }
     }
     const evalExitCode = report.failed === 0 && !report.persisted?.error ? 0 : 1;
@@ -1173,7 +1218,7 @@ const isValidSearchCacheEntry = (v) =>
     const costText = report.totalCostDollars !== null ? ` · $${report.totalCostDollars}` : "";
     const judgeText = report.judge
       ? report.judge.avgScore != null
-        ? ` · LLM Judge ${report.judge.avgScore}/100 (${report.judge.model})`
+        ? ` · LLM Judge ${report.judge.avgScore}/100 (${report.judge.model} via ${report.judge.api})`
         : ` · LLM Judge unavailable (${report.judge.model})`
       : "";
     const persistText = report.persisted
@@ -1203,6 +1248,12 @@ const isValidSearchCacheEntry = (v) =>
       for (const fail of c.failures) {
         io.stdout.write(`         - ${fail}\n`);
       }
+    }
+    if (report.reports?.markdown) {
+      io.stdout.write(`\nMarkdown scorecard written to: ${report.reports.markdown}\n`);
+    }
+    if (report.reports?.html) {
+      io.stdout.write(`HTML scorecard written to: ${report.reports.html}\n`);
     }
     return evalExitCode;
   }
@@ -1265,6 +1316,7 @@ Options:
   --exclude-domains <x.com>    Exclude domains
   --model <name>               Model ID (default: ${DEFAULT_OPENAI_MODEL})
   --gateway <openai|neon>      Inference provider (default: openai; "neon" uses Neon AI Gateway)
+  --api <responses|chat>       OpenAI API mode (default: responses for openai, chat for neon)
   --cache                      Cache Exa search evidence in Upstash Redis (requires UPSTASH_REDIS_REST_*)
   --cache-ttl <seconds>        Upstash Redis TTL in seconds (default: ${DEFAULT_CACHE_TTL_SECONDS})
   --persist neon               Persist synthesized signal snapshot to Neon Postgres (requires NEON_DATABASE_URL)
@@ -1288,7 +1340,8 @@ async function cmdSignal(positional, flags, io) {
     throw new Error("Usage: npx heyalgo signal analyze <query> [--model gpt-4.1-mini] [--gateway openai|neon] [--json]");
   }
   const gateway = flags.gateway || "openai";
-  // Validate provider, cache, and Neon persistence up front before spending Exa credits.
+  // Validate API mode, provider, cache, and Neon persistence up front before spending Exa credits.
+  const resolvedApi = resolveAiApiMode(flags.api, gateway);
   resolveAiProviderConfig(gateway, io.env);
   if (flags.cache === true) {
     requireUpstashRedisConfig(io.env);
@@ -1342,7 +1395,8 @@ async function cmdSignal(positional, flags, io) {
       asOf: flags["as-of"] || null,
       evidence: searchRes.results || [],
       model: flags.model || DEFAULT_OPENAI_MODEL,
-      gateway: flags.gateway || "openai",
+      gateway,
+      api: resolvedApi,
     },
     ctx,
   );
@@ -1382,7 +1436,7 @@ async function cmdSignal(positional, flags, io) {
     return exitCode;
   }
 
-  io.stdout.write(`\nSignal Analysis (${analysis.provider}/${analysis.model}, ${analysis.latencyMs}ms)\n`);
+  io.stdout.write(`\nSignal Analysis (${analysis.provider}/${analysis.model} via ${analysis.api}, ${analysis.latencyMs}ms)\n`);
   io.stdout.write(`Summary: ${analysis.summary || "(none)"} (confidence ${Math.round(analysis.confidence * 100)}%)\n`);
   if (analysis.recommendedAction) {
     io.stdout.write(`Action:  ${analysis.recommendedAction}\n`);
@@ -1410,6 +1464,95 @@ async function cmdSignal(positional, flags, io) {
     }
   }
   return exitCode;
+}
+
+function printCodexHelp(out = process.stdout) {
+  out.write(`heyalgo codex — OpenAI Codex CLI diagnostics & repository scaffolding
+
+Usage:
+  npx heyalgo codex doctor [--json]
+  npx heyalgo codex init [--with-workflow] [--force] [--json]
+
+Subcommands:
+  doctor           Inspect Codex CLI install, ~/.codex/config.toml MCP wiring, AGENTS.md, and env vars (no secrets)
+  init             Scaffold AGENTS.md and .codex/eval-suite.json (non-destructive unless --force is passed)
+
+Options:
+  --with-workflow  Also scaffold .github/workflows/heyalgo-evals.yml (uses step-scoped secrets)
+  --force          Overwrite existing scaffold files
+  --json           Machine-readable JSON output
+`);
+}
+
+async function cmdCodex(positional, flags, io) {
+  const [sub] = positional;
+  if (!sub || sub === "help" || flags.help || flags.h) {
+    printCodexHelp(io.stdout);
+    return 0;
+  }
+  if (!Object.hasOwn(CODEX_SUBCOMMAND_FLAGS, sub)) {
+    throw new Error(`Unknown codex subcommand: "${sub}". Valid: doctor, init. Run \`npx heyalgo codex --help\`.`);
+  }
+  assertAllowedFlags(flags, CODEX_SUBCOMMAND_FLAGS[sub], `heyalgo codex ${sub}`);
+
+  if (sub === "doctor") {
+    const report = codexDoctor({
+      env: io.env,
+      cwd: io.cwd || process.cwd(),
+      home: io.home,
+      exec: io.exec,
+    });
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write("\nOpenAI Codex & HeyAlgo Readiness\n\n");
+    io.stdout.write(
+      `  [${report.codexCli.installed ? "ok" : "missing"}] Codex CLI (${report.codexCli.version || "install with: npm i -g @openai/codex"})\n`,
+    );
+    io.stdout.write(
+      `  [${report.codexConfig.exists ? "ok" : "missing"}] ~/.codex/config.toml (Exa MCP: ${report.codexConfig.hasExaMcp ? "yes" : "no"}, HeyAlgo MCP: ${report.codexConfig.hasHeyalgoMcp ? "yes" : "no"})\n`,
+    );
+    io.stdout.write(
+      `  [${report.repository.hasAgentsMd ? "ok" : "missing"}] AGENTS.md in current directory\n`,
+    );
+    io.stdout.write(
+      `  [${report.integrations.openai ? "ok" : "missing"}] OPENAI_API_KEY (Responses API Structured Outputs)\n`,
+    );
+    io.stdout.write(
+      `  [${report.integrations.exa ? "ok" : "missing"}] EXA_API_KEY (Search / Snapshot / Decisions)\n`,
+    );
+    io.stdout.write(
+      `  [${report.integrations.upstashRedis ? "ok" : "optional"}] Upstash Redis cache\n`,
+    );
+    io.stdout.write(
+      `  [${report.integrations.neonPostgres ? "ok" : "optional"}] Neon Postgres persistence\n`,
+    );
+    io.stdout.write(
+      `  [${report.integrations.neonAiGateway ? "ok" : "optional"}] Neon AI Gateway\n`,
+    );
+    return 0;
+  }
+
+  if (sub === "init") {
+    const res = codexInit({
+      cwd: io.cwd || process.cwd(),
+      force: flags.force === true,
+      includeWorkflow: flags["with-workflow"] === true,
+    });
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write("Scaffolded OpenAI Codex + HeyAlgo starter files:\n");
+    for (const f of res.files) {
+      const note = f.reason ? ` (${f.reason})` : "";
+      io.stdout.write(`  [${f.status}] ${f.path}${note}\n`);
+    }
+    return 0;
+  }
+
+  throw new Error(`Unhandled codex subcommand: "${sub}".`);
 }
 
 function printCacheHelp(out = process.stdout) {
@@ -1633,11 +1776,12 @@ Routes:
   GET  /               Interactive status dashboard HTML (public)
   POST /api/search     {"query","numResults?","type?","asOf?","includeDomains?","excludeDomains?","cache?","cacheTtl?"}
   POST /api/diff       {"query","asOf","numResults?","type?","persist?":"neon"}
-  POST /api/analyze    {"query","numResults?","asOf?","model?","gateway?":"openai|neon","cache?","persist?":"neon"}
+  POST /api/analyze    {"query","numResults?","asOf?","model?","gateway?":"openai|neon","api?":"responses|chat","cache?","persist?":"neon"}
 
 Authentication:
   POST /api/* fails closed (503) unless HEYALGO_SERVER_TOKEN is set.
   Pass header: Authorization: Bearer $HEYALGO_SERVER_TOKEN
+  Set HEYALGO_HIDE_HEALTH_DETAILS=true to hide integration flags on unauthenticated GET /health and /.
 `,
     );
     return 0;
@@ -1694,7 +1838,7 @@ export async function runCli(
     return 0;
   }
 
-  const SUBCOMMAND_HELP_OWNERS = new Set(["exa", "signal", "cache", "db", "doctor", "serve"]);
+  const SUBCOMMAND_HELP_OWNERS = new Set(["exa", "signal", "codex", "cache", "db", "doctor", "serve"]);
   if (!command) {
     const unknownTopFlags = Object.keys(flags).filter(
       (k) => k !== "help" && k !== "h" && k !== "version" && k !== "v" && k !== "json",
@@ -1709,7 +1853,7 @@ export async function runCli(
         `${JSON.stringify({
           name: "heyalgo",
           version: PKG_VERSION,
-          commands: ["exa", "signal", "cache", "db", "doctor", "serve", "check", "play", "login", "status", "upgrade", "tools", "call", "logout"],
+          commands: ["exa", "signal", "codex", "cache", "db", "doctor", "serve", "check", "play", "login", "status", "upgrade", "tools", "call", "logout"],
         }, null, 2)}\n`,
       );
       return 0;
@@ -1725,6 +1869,7 @@ export async function runCli(
   try {
     if (command === "exa") return await cmdExa(rest, flags, io);
     if (command === "signal") return await cmdSignal(rest, flags, io);
+    if (command === "codex") return await cmdCodex(rest, flags, io);
     if (command === "cache") return await cmdCache(rest, flags, io);
     if (command === "db") return await cmdDb(rest, flags, io);
     if (command === "doctor") return await cmdDoctor(flags, io);
@@ -1746,11 +1891,17 @@ export async function runCli(
     return 1;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await captureSentryException(
-      error,
-      { command },
-      { env: io.env, fetchImpl: io.fetchImpl, release: `heyalgo-cli@${PKG_VERSION}` },
-    );
+    const isUserInputError =
+      /^(?:Usage:|Invalid|Missing|Unknown|Unsupported|Unexpected|Flags?\b|Eval suite|Not signed in|Second argument|Refusing to write|Report output path)/i.test(
+        message,
+      );
+    if (!isUserInputError) {
+      await captureSentryException(
+        error,
+        { command },
+        { env: io.env, fetchImpl: io.fetchImpl, release: `heyalgo-cli@${PKG_VERSION}`, timeoutMs: 2000 },
+      );
+    }
     io.stderr.write(flags.json ? `${JSON.stringify({ error: message })}\n` : `Error: ${message}\n`);
     return 1;
   }
