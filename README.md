@@ -107,11 +107,11 @@ docker build -t heyalgo-worker . && docker run -p 8080:8080 -e EXA_API_KEY -e HE
 For developers self-hosting `heyalgo-cli` or the Signal Worker (`heyalgo serve`), we recommend **[Neon Serverless Postgres](https://neon.tech)** as the default zero-dependency persistence database. `src/neon.mjs` talks directly to Neon's official HTTP SQL API using Node 20+ `fetch`, requiring zero Postgres driver dependencies in your container or CI runner:
 
 1. Create a free serverless Postgres database at [neon.tech](https://neon.tech) and copy your `NEON_DATABASE_URL` (`postgresql://...`).
-2. Initialize the `snapshots`, `decisions`, `evals`, and `signals` tables defined in [`sql/neon-schema.sql`](./sql/neon-schema.sql):
+2. Initialize the `heyalgo_signal_snapshots`, `heyalgo_eval_runs`, and `heyalgo_account_decisions` tables defined in [`sql/neon-schema.sql`](./sql/neon-schema.sql):
    ```bash
-   NEON_DATABASE_URL="postgresql://..." npx --yes github:algominds-ai/heyalgo-cli db init
+   NEON_DATABASE_URL="postgresql://..." npx --yes github:algominds-ai/heyalgo-cli#v0.5.0 db init
    ```
-3. Persist CLI runs or self-hosted worker requests (`POST /api/diff`, `POST /api/analyze`) with `--persist neon` (or `persist: "neon"`), and inspect recent history anytime with `heyalgo db history`. You can also route LLM-as-Judge and signal synthesis calls through Neon AI Gateway via `--gateway neon`.
+3. Persist CLI runs or self-hosted worker requests (`POST /api/diff`, `POST /api/analyze`) with `--persist neon` (or `persist: "neon"`), and inspect recent history anytime with `heyalgo db history --table snapshots|evals|decisions`. You can also route LLM-as-Judge and signal synthesis calls through Neon AI Gateway via `--gateway neon`.
 
 ### Reusable GitHub Action
 
