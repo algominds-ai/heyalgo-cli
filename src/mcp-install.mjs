@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -192,6 +192,174 @@ function configureCodexServer(
   }
 }
 
+function validateT3CodeEndpoint(endpoint) {
+  let parsed;
+  try {
+    parsed = new URL(String(endpoint || "").trim());
+  } catch {
+    return { ok: false, reason: "HeyAlgo MCP endpoint must be a valid URL" };
+  }
+  const isLoopback =
+    parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+    return { ok: false, reason: "HeyAlgo MCP endpoint must use HTTPS (or loopback HTTP for local testing)" };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "HeyAlgo MCP endpoint must not include embedded credentials" };
+  }
+  if (parsed.hash) {
+    return { ok: false, reason: "HeyAlgo MCP endpoint must not include a URL fragment" };
+  }
+  for (const [key, value] of parsed.searchParams.entries()) {
+    if (key !== "profile" || !/^[a-z0-9_-]{1,32}$/i.test(value)) {
+      return { ok: false, reason: "HeyAlgo MCP endpoint contains unsupported query parameters" };
+    }
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+function configureT3CodeServer(
+  serverName,
+  buildEntry,
+  home = homedir(),
+  { preserveExisting = false } = {},
+) {
+  const t3RootDir = join(home, ".t3");
+  let rootStat;
+  try {
+    rootStat = lstatSync(t3RootDir);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { client: "t3-code", status: "skipped" };
+    return { client: "t3-code", status: "error", reason: sanitizeExecError(err) };
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return {
+      client: "t3-code",
+      status: "error",
+      reason: "Refusing to write inside symlinked or non-directory ~/.t3",
+    };
+  }
+
+  const t3UserDataDir = join(t3RootDir, "userdata");
+  let dirStat;
+  try {
+    dirStat = lstatSync(t3UserDataDir);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { client: "t3-code", status: "skipped" };
+    return { client: "t3-code", status: "error", reason: sanitizeExecError(err) };
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    return {
+      client: "t3-code",
+      status: "error",
+      reason: "Refusing to write to symlinked or non-directory ~/.t3/userdata",
+    };
+  }
+
+  const built = buildEntry();
+  if (!built.ok) {
+    return { client: "t3-code", status: "error", reason: built.reason };
+  }
+  const entry = built.entry;
+
+  const settingsFile = join(t3UserDataDir, "settings.json");
+  let fileExists = false;
+  try {
+    const fileStat = lstatSync(settingsFile);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      return {
+        client: "t3-code",
+        status: "error",
+        reason: "Refusing to overwrite symlinked or non-regular ~/.t3/userdata/settings.json",
+      };
+    }
+    fileExists = true;
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      return { client: "t3-code", status: "error", reason: sanitizeExecError(err) };
+    }
+  }
+
+  let config = {};
+  if (fileExists) {
+    let raw;
+    try {
+      raw = readFileSync(settingsFile, "utf8");
+    } catch (err) {
+      return { client: "t3-code", status: "error", reason: sanitizeExecError(err) };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!isPlainObject(parsed)) {
+        return {
+          client: "t3-code",
+          status: "error",
+          reason: "Existing ~/.t3/userdata/settings.json must be a JSON object",
+        };
+      }
+      if (parsed.mcpServers !== undefined && !isPlainObject(parsed.mcpServers)) {
+        return {
+          client: "t3-code",
+          status: "error",
+          reason: "Existing ~/.t3/userdata/settings.json has a non-object mcpServers field",
+        };
+      }
+      config = parsed;
+    } catch {
+      return {
+        client: "t3-code",
+        status: "error",
+        reason: "Existing ~/.t3/userdata/settings.json is invalid JSON",
+      };
+    }
+  }
+
+  if (preserveExisting && config.mcpServers && Object.hasOwn(config.mcpServers, serverName)) {
+    return {
+      client: "t3-code",
+      status: "skipped",
+      path: settingsFile,
+      note: `MCP server "${serverName}" is already configured in ${settingsFile}; edit or remove it manually to replace.`,
+    };
+  }
+
+  const next = {
+    ...config,
+    mcpServers: {
+      ...(config.mcpServers || {}),
+      [serverName]: entry,
+    },
+  };
+
+  const tmpFile = `${settingsFile}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    writeFileSync(tmpFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(tmpFile, 0o600);
+      } catch (err) {
+        if (!err || (err.code !== "EOPNOTSUPP" && err.code !== "ENOSYS")) {
+          throw err;
+        }
+      }
+    }
+    renameSync(tmpFile, settingsFile);
+    return {
+      client: "t3-code",
+      status: "configured",
+      path: settingsFile,
+      note: "Open T3 Code (Settings -> Tools) and click Sign in to finish OAuth.",
+    };
+  } catch (err) {
+    try {
+      rmSync(tmpFile, { force: true });
+    } catch {
+      // Ignore temp cleanup failure.
+    }
+    return { client: "t3-code", status: "error", reason: sanitizeExecError(err) };
+  }
+}
+
 /**
  * Safely merges the HeyAlgo MCP server into Cursor's `~/.cursor/mcp.json` if Cursor is installed.
  */
@@ -228,6 +396,33 @@ export function configureCodexMcp(endpoint, exec = execFileSync) {
 }
 
 /**
+ * Safely merges the HeyAlgo OAuth HTTP MCP server into T3 Code's `~/.t3/userdata/settings.json`
+ * when T3 Code is installed (never writes secrets into settings.json; T3 Code handles OAuth 2.1).
+ */
+export function configureT3CodeMcp(endpoint, home = homedir()) {
+  return configureT3CodeServer(
+    "heyalgo",
+    () => {
+      const checked = validateT3CodeEndpoint(endpoint);
+      if (!checked.ok) return checked;
+      return {
+        ok: true,
+        entry: {
+          enabled: true,
+          transport: {
+            type: "http",
+            url: checked.url,
+            headers: [],
+          },
+        },
+      };
+    },
+    home,
+    { preserveExisting: true },
+  );
+}
+
+/**
  * Auto-installs HeyAlgo MCP into detected local AI coding clients.
  */
 export function autoConfigureMcpClients(endpoint, token, home = homedir(), exec = execFileSync) {
@@ -235,6 +430,7 @@ export function autoConfigureMcpClients(endpoint, token, home = homedir(), exec 
     configureClaudeCodeMcp(endpoint, token, exec),
     configureCodexMcp(endpoint, exec),
     configureCursorMcp(endpoint, token, home),
+    configureT3CodeMcp(endpoint, home),
   ];
 }
 

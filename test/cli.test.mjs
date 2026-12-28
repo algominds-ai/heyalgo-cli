@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,7 @@ import {
   configureClaudeCodeMcp,
   configureCodexMcp,
   configureCursorMcp,
+  configureT3CodeMcp,
 } from "../src/mcp-install.mjs";
 
 function captureIo(env) {
@@ -273,6 +274,101 @@ describe("heyalgo CLI", () => {
     if (process.platform !== "win32") {
       assert.equal(statSync(join(cursorDir, "mcp.json")).mode & 0o777, 0o600);
     }
+  });
+
+  test("configureT3CodeMcp skips when absent, merges OAuth HTTP config cleanly, and rejects invalid JSON", () => {
+    const emptyHome = join(tmp, "no-t3-home");
+    mkdirSync(emptyHome, { recursive: true });
+    assert.deepEqual(configureT3CodeMcp("http://non-loopback.example/api/mcp", emptyHome), {
+      client: "t3-code",
+      status: "skipped",
+    });
+
+    const t3Home = join(tmp, "t3-home");
+    const userDataDir = join(t3Home, ".t3", "userdata");
+    const settingsFile = join(userDataDir, "settings.json");
+    mkdirSync(userDataDir, { recursive: true });
+    writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        workflowsEnabled: true,
+        mcpServers: {
+          sentry: {
+            enabled: true,
+            transport: { type: "http", url: "https://mcp.sentry.dev/mcp", headers: [] },
+          },
+        },
+      }),
+    );
+
+    const first = configureT3CodeMcp("https://app.heyalgo.ai/api/mcp", t3Home);
+    assert.equal(first.status, "configured");
+    assert.equal(first.client, "t3-code");
+
+    const written = JSON.parse(readFileSync(settingsFile, "utf8"));
+    assert.equal(written.workflowsEnabled, true);
+    assert.equal(written.mcpServers.sentry.transport.url, "https://mcp.sentry.dev/mcp");
+    assert.deepEqual(written.mcpServers.heyalgo, {
+      enabled: true,
+      transport: { type: "http", url: "https://app.heyalgo.ai/api/mcp", headers: [] },
+    });
+    if (process.platform !== "win32") {
+      assert.equal(statSync(settingsFile).mode & 0o777, 0o600);
+    }
+
+    written.mcpServers.heyalgo.enabled = false;
+    writeFileSync(settingsFile, JSON.stringify(written));
+    const second = configureT3CodeMcp("https://app.heyalgo.ai/api/mcp", t3Home);
+    assert.equal(second.status, "skipped");
+    assert.equal(JSON.parse(readFileSync(settingsFile, "utf8")).mcpServers.heyalgo.enabled, false);
+
+    assert.equal(configureT3CodeMcp("https://user:pass@app.heyalgo.ai/api/mcp", t3Home).status, "error");
+    assert.equal(configureT3CodeMcp("https://app.heyalgo.ai/api/mcp?%74oken=secret", t3Home).status, "error");
+    assert.equal(configureT3CodeMcp("https://app.heyalgo.ai/api/mcp#access_token=secret", t3Home).status, "error");
+    assert.equal(configureT3CodeMcp("http://app.heyalgo.ai/api/mcp", t3Home).status, "error");
+    assert.equal(JSON.parse(readFileSync(settingsFile, "utf8")).mcpServers.heyalgo.transport.url, "https://app.heyalgo.ai/api/mcp");
+
+    const profileHome = join(tmp, "t3-profile-home");
+    mkdirSync(join(profileHome, ".t3", "userdata"), { recursive: true });
+    const profileRes = configureT3CodeMcp("https://app.heyalgo.ai/api/mcp?profile=core", profileHome);
+    assert.equal(profileRes.status, "configured");
+    assert.equal(
+      JSON.parse(readFileSync(join(profileHome, ".t3", "userdata", "settings.json"), "utf8")).mcpServers.heyalgo.transport.url,
+      "https://app.heyalgo.ai/api/mcp?profile=core",
+    );
+
+    writeFileSync(settingsFile, JSON.stringify({ mcpServers: [] }));
+    const badShape = configureT3CodeMcp("https://app.heyalgo.ai/api/mcp", t3Home);
+    assert.equal(badShape.status, "error");
+    assert.match(badShape.reason, /non-object mcpServers/i);
+
+    writeFileSync(settingsFile, "{broken-json");
+    const invalid = configureT3CodeMcp("https://app.heyalgo.ai/api/mcp", t3Home);
+    assert.equal(invalid.status, "error");
+    assert.match(invalid.reason, /invalid JSON/i);
+
+    const symlinkHome = join(tmp, "t3-symlink-home");
+    const symlinkDir = join(symlinkHome, ".t3", "userdata");
+    mkdirSync(symlinkDir, { recursive: true });
+    const outsideTarget = join(tmp, "outside.json");
+    writeFileSync(outsideTarget, JSON.stringify({ untouched: true }));
+    symlinkSync(outsideTarget, join(symlinkDir, "settings.json"));
+    const symlinkRes = configureT3CodeMcp("https://app.heyalgo.ai/api/mcp", symlinkHome);
+    assert.equal(symlinkRes.status, "error");
+    assert.match(symlinkRes.reason, /symlink/i);
+    assert.deepEqual(JSON.parse(readFileSync(outsideTarget, "utf8")), { untouched: true });
+
+    const symlinkParentHome = join(tmp, "t3-symlink-parent-home");
+    const outsideT3 = join(tmp, "outside-t3");
+    mkdirSync(join(outsideT3, "userdata"), { recursive: true });
+    const outsideParentSettings = join(outsideT3, "userdata", "settings.json");
+    writeFileSync(outsideParentSettings, JSON.stringify({ untouched: "parent" }));
+    mkdirSync(symlinkParentHome, { recursive: true });
+    symlinkSync(outsideT3, join(symlinkParentHome, ".t3"));
+    const parentSymlinkRes = configureT3CodeMcp("https://app.heyalgo.ai/api/mcp", symlinkParentHome);
+    assert.equal(parentSymlinkRes.status, "error");
+    assert.match(parentSymlinkRes.reason, /symlink/i);
+    assert.deepEqual(JSON.parse(readFileSync(outsideParentSettings, "utf8")), { untouched: "parent" });
   });
 
   test("parseFlags keeps boolean flags from swallowing subcommands and supports --key=value", () => {
