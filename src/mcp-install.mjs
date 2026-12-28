@@ -207,14 +207,40 @@ function validateT3CodeEndpoint(endpoint) {
   if (parsed.username || parsed.password) {
     return { ok: false, reason: "HeyAlgo MCP endpoint must not include embedded credentials" };
   }
-  if (parsed.search && /(?:token|key|secret|auth|password|sig)=/i.test(parsed.search)) {
-    return { ok: false, reason: "HeyAlgo MCP endpoint must not include credential query parameters" };
+  if (parsed.hash) {
+    return { ok: false, reason: "HeyAlgo MCP endpoint must not include a URL fragment" };
+  }
+  for (const [key, value] of parsed.searchParams.entries()) {
+    if (key !== "profile" || !/^[a-z0-9_-]{1,32}$/i.test(value)) {
+      return { ok: false, reason: "HeyAlgo MCP endpoint contains unsupported query parameters" };
+    }
   }
   return { ok: true, url: parsed.toString() };
 }
 
-function configureT3CodeServer(serverName, entry, home = homedir(), { preserveExisting = false } = {}) {
-  const t3UserDataDir = join(home, ".t3", "userdata");
+function configureT3CodeServer(
+  serverName,
+  buildEntry,
+  home = homedir(),
+  { preserveExisting = false } = {},
+) {
+  const t3RootDir = join(home, ".t3");
+  let rootStat;
+  try {
+    rootStat = lstatSync(t3RootDir);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { client: "t3-code", status: "skipped" };
+    return { client: "t3-code", status: "error", reason: sanitizeExecError(err) };
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return {
+      client: "t3-code",
+      status: "error",
+      reason: "Refusing to write inside symlinked or non-directory ~/.t3",
+    };
+  }
+
+  const t3UserDataDir = join(t3RootDir, "userdata");
   let dirStat;
   try {
     dirStat = lstatSync(t3UserDataDir);
@@ -229,6 +255,12 @@ function configureT3CodeServer(serverName, entry, home = homedir(), { preserveEx
       reason: "Refusing to write to symlinked or non-directory ~/.t3/userdata",
     };
   }
+
+  const built = buildEntry();
+  if (!built.ok) {
+    return { client: "t3-code", status: "error", reason: built.reason };
+  }
+  const entry = built.entry;
 
   const settingsFile = join(t3UserDataDir, "settings.json");
   let fileExists = false;
@@ -368,19 +400,22 @@ export function configureCodexMcp(endpoint, exec = execFileSync) {
  * when T3 Code is installed (never writes secrets into settings.json; T3 Code handles OAuth 2.1).
  */
 export function configureT3CodeMcp(endpoint, home = homedir()) {
-  const checked = validateT3CodeEndpoint(endpoint);
-  if (!checked.ok) {
-    return { client: "t3-code", status: "error", reason: checked.reason };
-  }
   return configureT3CodeServer(
     "heyalgo",
-    {
-      enabled: true,
-      transport: {
-        type: "http",
-        url: checked.url,
-        headers: [],
-      },
+    () => {
+      const checked = validateT3CodeEndpoint(endpoint);
+      if (!checked.ok) return checked;
+      return {
+        ok: true,
+        entry: {
+          enabled: true,
+          transport: {
+            type: "http",
+            url: checked.url,
+            headers: [],
+          },
+        },
+      };
     },
     home,
     { preserveExisting: true },
