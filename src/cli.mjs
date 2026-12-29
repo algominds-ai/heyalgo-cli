@@ -34,6 +34,7 @@ import {
   requireNeonConfig,
 } from "./neon.mjs";
 import { codexDoctor, codexInit } from "./codex.mjs";
+import { INSTALL_HELP, installMcp, renderInstall } from "./install.mjs";
 import { analyzeSignals, DEFAULT_OPENAI_MODEL, judgeEvalCase, resolveAiApiMode, resolveAiProviderConfig } from "./openai.mjs";
 import { renderEvalHtml, renderEvalMarkdown, writeReportFile } from "./report.mjs";
 import { fetchStargazers, parseBoundedInt } from "./stars/github.mjs";
@@ -96,6 +97,7 @@ const BOOLEAN_FLAGS = new Set([
   "with-workflow",
   "slack",
   "slack-dry-run",
+  "dry-run",
 ]);
 const VALUE_FLAGS = new Set([
   "num",
@@ -138,6 +140,7 @@ const VALUE_FLAGS = new Set([
   "out",
   "port",
   "host",
+  "profile",
 ]);
 const REPEATABLE_FLAGS = new Set(["question"]);
 
@@ -353,6 +356,10 @@ function assignFlag(flags, key, value) {
     flags[key].push(value);
     return;
   }
+  if (key === "client" && flags.client !== undefined) {
+    flags.client = [flags.client, value].flat();
+    return;
+  }
   flags[key] = value;
 }
 
@@ -466,6 +473,8 @@ Usage:
   npx heyalgo serve [--port 8080]    Run self-hosted Railway-ready Signal Worker HTTP API & status dashboard
   npx heyalgo check <domain>         Audit any domain's MX/SPF/DMARC/DKIM free (no login)
   npx heyalgo play [slug]            Browse or inspect signal outbound playbooks (no login)
+  npx --yes github:algominds-ai/heyalgo-cli install
+                                     Add HeyAlgo MCP to Claude, Codex, Cursor & T3 Code (no login, keeps your servers)
   npx heyalgo login                  Connect your HeyAlgo account & auto-install MCP
   npx heyalgo status [--json]        Check workspace credits, plan, and canLaunch status
   npx heyalgo upgrade [--tier id]    Open Stripe Checkout and wait until sending unlocks
@@ -473,7 +482,7 @@ Usage:
   npx heyalgo call <tool> [json]     Invoke any HeyAlgo MCP tool directly
   npx heyalgo logout                 Remove stored local credentials
 
-Run \`npx heyalgo exa --help\`, \`signal --help\`, \`codex --help\`, \`stars --help\`, \`cache --help\`, \`db --help\`, or \`serve --help\` for details.
+Run \`npx heyalgo exa --help\`, \`signal --help\`, \`codex --help\`, \`stars --help\`, \`cache --help\`, \`db --help\`, \`serve --help\`, or \`install --help\` for details.
 
 Options:
   --json                 Machine-readable JSON output (ideal for AI agents)
@@ -530,9 +539,29 @@ Options (run \`npx heyalgo exa <subcommand> --help\` for subcommand details & ev
 `);
 }
 
+function cmdInstall(rest, flags, io) {
+  if (flags.help || flags.h) {
+    io.stdout.write(INSTALL_HELP);
+    return 0;
+  }
+  if (rest.length) throw new Error(`Unexpected argument(s) for \`heyalgo install\`: ${rest.join(" ")}. Use --client <name>.`);
+  assertAllowedFlags(flags, new Set(["profile", "client", "dry-run", "json"]), "heyalgo install");
+  const result = installMcp({
+    profile: flags.profile,
+    clients: parseCsvList(flags.client, "--client"),
+    dryRun: Boolean(flags["dry-run"]),
+    home: io.home,
+    env: io.env,
+    exec: io.exec,
+  });
+  io.stdout.write(flags.json ? `${JSON.stringify(result, null, 2)}\n` : renderInstall(result));
+  return result.ok ? 0 : 1;
+}
+
 async function cmdLogin(flags, io) {
   const origin = resolveOrigin(io.env);
-  const clientName = typeof flags.client === "string" ? flags.client : "HeyAlgo CLI";
+  const lastClient = [flags.client].flat().at(-1);
+  const clientName = typeof lastClient === "string" ? lastClient : "HeyAlgo CLI";
   const asJson = Boolean(flags.json);
 
   const reg = await registerAgent(origin, clientName);
@@ -2004,7 +2033,7 @@ export async function runCli(
     return 0;
   }
 
-  const SUBCOMMAND_HELP_OWNERS = new Set(["exa", "signal", "codex", "stars", "cache", "db", "doctor", "serve"]);
+  const SUBCOMMAND_HELP_OWNERS = new Set(["exa", "signal", "codex", "stars", "cache", "db", "doctor", "serve", "install"]);
   if (!command) {
     const unknownTopFlags = Object.keys(flags).filter(
       (k) => k !== "help" && k !== "h" && k !== "version" && k !== "v" && k !== "json",
@@ -2019,7 +2048,7 @@ export async function runCli(
         `${JSON.stringify({
           name: "heyalgo",
           version: PKG_VERSION,
-          commands: ["exa", "signal", "codex", "stars", "cache", "db", "doctor", "serve", "check", "play", "login", "status", "upgrade", "tools", "call", "logout"],
+          commands: ["exa", "signal", "codex", "stars", "cache", "db", "doctor", "serve", "check", "play", "install", "login", "status", "upgrade", "tools", "call", "logout"],
         }, null, 2)}\n`,
       );
       return 0;
@@ -2041,6 +2070,7 @@ export async function runCli(
     if (command === "db") return await cmdDb(rest, flags, io);
     if (command === "doctor") return await cmdDoctor(flags, io);
     if (command === "serve") return await cmdServe(flags, io);
+    if (command === "install") return cmdInstall(rest, flags, io);
     if (command === "login") return await cmdLogin(flags, io);
     if (command === "check") return await cmdCheck(rest, flags, io);
     if (command === "play") return await cmdPlay(rest, flags, io);

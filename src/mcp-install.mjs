@@ -222,7 +222,7 @@ function configureT3CodeServer(
   serverName,
   buildEntry,
   home = homedir(),
-  { preserveExisting = false } = {},
+  { preserveExisting = false, keepMode = false } = {},
 ) {
   const t3RootDir = join(home, ".t3");
   let rootStat;
@@ -264,6 +264,7 @@ function configureT3CodeServer(
 
   const settingsFile = join(t3UserDataDir, "settings.json");
   let fileExists = false;
+  let mode = 0o600;
   try {
     const fileStat = lstatSync(settingsFile);
     if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
@@ -274,6 +275,7 @@ function configureT3CodeServer(
       };
     }
     fileExists = true;
+    if (keepMode) mode = fileStat.mode & 0o777;
   } catch (err) {
     if (!err || err.code !== "ENOENT") {
       return { client: "t3-code", status: "error", reason: sanitizeExecError(err) };
@@ -336,7 +338,7 @@ function configureT3CodeServer(
     writeFileSync(tmpFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     if (process.platform !== "win32") {
       try {
-        chmodSync(tmpFile, 0o600);
+        chmodSync(tmpFile, mode);
       } catch (err) {
         if (!err || (err.code !== "EOPNOTSUPP" && err.code !== "ENOSYS")) {
           throw err;
@@ -398,8 +400,9 @@ export function configureCodexMcp(endpoint, exec = execFileSync) {
 /**
  * Safely merges the HeyAlgo OAuth HTTP MCP server into T3 Code's `~/.t3/userdata/settings.json`
  * when T3 Code is installed (never writes secrets into settings.json; T3 Code handles OAuth 2.1).
+ * An existing file becomes 0600, or keeps its permissions with `keepMode`.
  */
-export function configureT3CodeMcp(endpoint, home = homedir()) {
+export function configureT3CodeMcp(endpoint, home = homedir(), { keepMode = false } = {}) {
   return configureT3CodeServer(
     "heyalgo",
     () => {
@@ -418,7 +421,7 @@ export function configureT3CodeMcp(endpoint, home = homedir()) {
       };
     },
     home,
-    { preserveExisting: true },
+    { preserveExisting: true, keepMode },
   );
 }
 
