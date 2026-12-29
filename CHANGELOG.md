@@ -2,6 +2,11 @@
 
 All notable changes to `heyalgo-cli` are documented here.
 
+## [Unreleased]
+
+### Added
+- **One-command MCP installer (`npx --yes github:algominds-ai/heyalgo-cli install`)**: adds `https://app.heyalgo.ai/api/mcp?profile=core` to Claude Code, Codex, Cursor and T3 Code without a HeyAlgo login, and prints the directory page to open for Claude Desktop. Keeps other servers, makes a dated backup before the first change, refuses invalid, read-only or outside-linked files, and shows the sign-in state only when the app's own command reports it. Options: `--profile`, `--client`, `--dry-run`, `--json`.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

@@ -157,6 +157,31 @@ npx --yes github:algominds-ai/heyalgo-cli stars algominds-ai/heyalgo-cli --since
 
 ## Quick Start (Hosted HeyAlgo MCP)
 
+### One command, no login first
+
+```bash
+npx --yes github:algominds-ai/heyalgo-cli install
+```
+
+This runs straight from GitHub.
+
+Adds `https://app.heyalgo.ai/api/mcp?profile=core` to the AI apps it finds. You sign in later, inside the app (OAuth). No key is written to any file.
+
+| App | What the command does | How you sign in |
+|---|---|---|
+| Claude Code | Runs `claude mcp add` for your user | `claude mcp login heyalgo`, or `/mcp` |
+| Codex | Adds a table to `~/.codex/config.toml` | `codex mcp login heyalgo` |
+| Cursor | Adds an entry to `~/.cursor/mcp.json` | In Cursor's MCP settings |
+| T3 Code | Adds an entry to `~/.t3/userdata/settings.json` | Settings -> Tools -> Sign in |
+| Claude Desktop | Prints the page to open. Claude keeps online servers in your account, not in a file | Connect it on the [directory page](https://claude.ai/directory/heyalgo-ai). On Team and Enterprise plans an owner adds it first |
+
+- **Options:** `--profile <core|research|enterprise|full>`, `--client <name>` (repeat it or use commas), `--dry-run`, `--json`.
+- **Claude Desktop with `--profile`:** the directory page has its own tool set, so you get a [prefilled link](https://claude.com/docs/connectors/building/directory-vs-custom#custom-connector-install-link) for a custom connector instead. The Free plan allows only one.
+- **Your settings are safe:** other servers stay as they are. A file that is invalid, read-only, or linked to a place outside your home folder is not touched, and the exit code is 1. A `heyalgo` entry that is already there is never replaced. If another program saves the same file at the same moment and the check fails, its version stays and you are told where your backup is.
+- **Undo:** each changed file gets a copy next to it, like `mcp.json.heyalgo-backup-2026-12-29T10-11-12`. Copy it back over the file. If your settings folder is inside a git repository, do not commit these copies: they can hold the same keys as the original.
+
+### Or connect with a HeyAlgo login
+
 ```bash
 npx heyalgo login
 ```
@@ -185,6 +210,7 @@ Prefer direct remote MCP without installing a CLI? Connect your MCP client to `h
 | `npx heyalgo db <init\|history>` | Neon Serverless Postgres HTTP SQL migrations & persisted run history (`snapshots`, `evals`, `decisions`) |
 | `npx heyalgo doctor [--json]` | Inspect Node version & configured stack integrations without printing secrets |
 | `npx heyalgo serve [--port 8080]` | Self-hosted Railway-ready Signal Worker HTTP API & status dashboard |
+| `npx --yes github:algominds-ai/heyalgo-cli install [--profile core] [--client <name>] [--dry-run] [--json]` | Add the hosted HeyAlgo MCP to Claude Code, Codex, Cursor & T3 Code, and show the page to open for Claude Desktop (no login) |
 | `npx heyalgo login` | Human-in-the-loop claim ceremony + auto-configure HeyAlgo MCP |
 | `npx heyalgo check <domain> [--json]` | Free live MX/SPF/DMARC/DKIM outbound deliverability audit (no login) |
 | `npx heyalgo play [slug] [--segment saas]` | Browse or inspect curated & community signal playbooks (no login) |
