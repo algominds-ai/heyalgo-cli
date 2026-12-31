@@ -26,6 +26,12 @@ Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all
 - **Agent Docs:** [skill.md](https://heyalgo.ai/skill.md) | [auth.md](https://heyalgo.ai/auth.md) | [llms.txt](https://heyalgo.ai/llms.txt)
 - **Pricing:** [https://heyalgo.ai/pricing](https://heyalgo.ai/pricing)
 
+## Sponsors
+
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](<https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_6145e064be0568e64727125411acf098>)
+
 ## Native Exa AI Search, Snapshot, Decisions & Evals (BYOK, No HeyAlgo Login)
 
 `heyalgo` uses **[Exa](https://exa.ai)** as its default open-source AI web search engine for standalone local research, temporal diffing, structured account qualification, and reproducible search evaluations. Zero runtime dependencies, MIT-licensed, bring your own `EXA_API_KEY` ([get a key](https://dashboard.exa.ai/api-keys)) — no HeyAlgo account required.
