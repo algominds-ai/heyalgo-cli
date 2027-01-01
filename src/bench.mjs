@@ -1,4 +1,4 @@
-import { exaDecide, exaSearch, extractExcerpt, resolveExaBaseUrl, validateIsoDate } from "./exa.mjs";
+import { exaDecide, exaSearch, extractExcerpt, validateIsoDate } from "./exa.mjs";
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -111,11 +111,63 @@ function redactSecret(text, secret) {
   return String(text).split(secret).join("[REDACTED]");
 }
 
+const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(api[_-]?key|key|token|auth|secret|sig|signature|password|passwd|credential|bearer)$/i;
+
+function collectConfiguredSecrets(env = {}) {
+  const secrets = [];
+  for (const id of BENCH_PROVIDER_ORDER) {
+    const val = env?.[BENCH_PROVIDERS[id].envVar]?.trim();
+    if (val) secrets.push(val);
+  }
+  for (const extra of ["OPENAI_API_KEY", "NEON_AI_GATEWAY_KEY"]) {
+    const val = env?.[extra]?.trim();
+    if (val) secrets.push(val);
+  }
+  return secrets;
+}
+
+function redactAllSecrets(text, secrets) {
+  let out = String(text ?? "");
+  for (const secret of secrets) {
+    if (secret) out = out.split(secret).join("[REDACTED]");
+  }
+  return out;
+}
+
+function sanitizeResultUrl(rawUrl, secrets) {
+  const trimmed = String(rawUrl ?? "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = "";
+    parsed.password = "";
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(key)) {
+        parsed.searchParams.set(key, "REDACTED");
+      }
+    }
+    return redactAllSecrets(parsed.toString(), secrets);
+  } catch {
+    return redactAllSecrets(trimmed, secrets);
+  }
+}
+
 function stripMarkup(value) {
-  return String(value ?? "")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const bounded = String(value ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 4);
+  let out = "";
+  let inTag = false;
+  for (let i = 0; i < bounded.length; i++) {
+    const ch = bounded[i];
+    if (ch === "<") {
+      inTag = true;
+      out += " ";
+    } else if (ch === ">" && inTag) {
+      inTag = false;
+    } else if (!inTag) {
+      out += ch;
+    }
+  }
+  return out.replace(/\s+/g, " ").trim();
 }
 
 function validateBaseUrl(rawUrl, envName) {
@@ -139,9 +191,6 @@ function validateBaseUrl(rawUrl, envName) {
 function resolveProviderBaseUrl(providerId, env = process.env) {
   const spec = BENCH_PROVIDERS[providerId];
   if (!spec) throw new Error(`Unsupported benchmark provider "${providerId}".`);
-  if (providerId === "exa") {
-    return validateBaseUrl(resolveExaBaseUrl(env), spec.baseUrlEnvVar);
-  }
   const raw = env?.[spec.baseUrlEnvVar]?.trim() || spec.defaultBaseUrl;
   return validateBaseUrl(raw, spec.baseUrlEnvVar);
 }
@@ -361,7 +410,7 @@ export function validateBenchSuite(suite, ctx = {}) {
   }
 }
 
-export function buildBenchPlan(suite, { providers, judgeMode = null, model = null } = {}, env = process.env) {
+export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = null, api = null, model = null } = {}, env = process.env) {
   validateBenchSuite(suite);
   const selectedIds = resolveSelectedBenchProviders(providers, env, { requireKeys: false });
   const providerPlans = selectedIds.map((id) => {
@@ -393,10 +442,32 @@ export function buildBenchPlan(suite, { providers, judgeMode = null, model = nul
     };
   });
 
+  let judgePlan = null;
+  const missingEnvVars = providerPlans.filter((p) => !p.configured).map((p) => p.envVar);
+  if (judgeMode) {
+    const effGateway = gateway || (judgeMode === "neon" ? "neon" : "openai");
+    const judgeConfigured =
+      effGateway === "neon"
+        ? Boolean(env?.NEON_AI_GATEWAY_URL?.trim() && env?.NEON_AI_GATEWAY_KEY?.trim())
+        : Boolean(env?.OPENAI_API_KEY?.trim());
+    const judgeEnvHint = effGateway === "neon" ? "NEON_AI_GATEWAY_URL + NEON_AI_GATEWAY_KEY" : "OPENAI_API_KEY";
+    if (!judgeConfigured) missingEnvVars.push(judgeEnvHint);
+    judgePlan = {
+      mode: judgeMode,
+      gateway: effGateway,
+      api: api || (effGateway === "neon" ? "chat" : "responses"),
+      model,
+      envVar: judgeEnvHint,
+      configured: judgeConfigured,
+    };
+  }
+
   return {
     suite: suite.name || "AI Agent Search API Benchmark",
     totalCases: suite.cases.length,
-    judge: judgeMode ? { mode: judgeMode, model } : null,
+    ready: missingEnvVars.length === 0 && providerPlans.every((p) => p.totalSearchCalls > 0),
+    missingEnvVars,
+    judge: judgePlan,
     providers: providerPlans,
     totalSearchCalls: providerPlans.reduce((s, p) => s + p.totalSearchCalls, 0),
     totalJudgeCalls: providerPlans.reduce((s, p) => s + p.estimatedJudgeCalls, 0),
@@ -405,17 +476,18 @@ export function buildBenchPlan(suite, { providers, judgeMode = null, model = nul
 
 async function fetchJsonStrict(url, init, apiKey, providerLabel, fetchImpl, timeoutMs) {
   let res;
+  let raw;
   try {
     res = await fetchImpl(url, {
       ...init,
       redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
+    raw = await readBoundedText(res);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`${providerLabel} request failed: ${redactSecret(msg, apiKey).slice(0, 220)}`);
   }
-  const raw = await readBoundedText(res);
   let body = null;
   if (raw) {
     try {
@@ -436,23 +508,29 @@ async function fetchJsonStrict(url, init, apiKey, providerLabel, fetchImpl, time
   return body;
 }
 
-function normalizeItems(items, limit) {
+function normalizeItems(items, limit, secrets = []) {
+  // Enforce the top-N rank cutoff BEFORE skipping invalid entries so a malformed item at rank 1
+  // never promotes an out-of-cutoff item into the scored result set.
+  const sliced = Array.isArray(items) ? items.slice(0, limit) : [];
   const normalized = [];
-  for (const item of items) {
+  for (const item of sliced) {
     if (!item || typeof item.url !== "string" || !item.url.trim()) continue;
-    const title = stripMarkup(item.title || "");
-    const rawExcerpt = stripMarkup(item.excerpt || "");
+    const safeUrl = sanitizeResultUrl(item.url, secrets);
+    const title = redactAllSecrets(stripMarkup(item.title || ""), secrets);
+    const rawExcerpt = redactAllSecrets(stripMarkup(item.excerpt || ""), secrets);
     const excerpt =
       rawExcerpt.length > MAX_BENCH_EXCERPT_CHARS
         ? rawExcerpt.slice(0, MAX_BENCH_EXCERPT_CHARS)
         : rawExcerpt;
     normalized.push({
-      url: item.url.trim(),
+      url: safeUrl,
       title,
       excerpt,
-      publishedDate: typeof item.publishedDate === "string" && item.publishedDate.trim() ? item.publishedDate.trim() : null,
+      publishedDate:
+        typeof item.publishedDate === "string" && item.publishedDate.trim()
+          ? redactAllSecrets(item.publishedDate.trim(), secrets)
+          : null,
     });
-    if (normalized.length >= limit) break;
   }
   return normalized;
 }
@@ -467,6 +545,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
     throw new Error(`Missing ${spec.envVar} for provider "${providerId}".`);
   }
   const baseUrl = resolveProviderBaseUrl(providerId, env);
+  const secrets = collectConfiguredSecrets(env);
   const mode = testCase.mode || "search";
   const numResults = testCase.numResults ?? (mode === "decide" ? 6 : 5);
 
@@ -498,6 +577,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           publishedDate: r.publishedDate ?? null,
         })),
         numResults,
+        secrets,
       );
       return {
         supported: true,
@@ -529,6 +609,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
         publishedDate: r.publishedDate ?? null,
       })),
       numResults,
+      secrets,
     );
     return {
       supported: true,
@@ -561,17 +642,21 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       fetchImpl,
       timeoutMs,
     );
-    const rawItems = Array.isArray(data.results) ? data.results : [];
+    if (data.error || !Array.isArray(data.results)) {
+      const errDetail = data.error ? redactAllSecrets(String(data.error), secrets).slice(0, 200) : 'missing "results" array';
+      throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
+    }
     return {
       supported: true,
       results: normalizeItems(
-        rawItems.map((r) => ({
+        data.results.map((r) => ({
           url: r?.url,
           title: r?.title,
           excerpt: r?.content || r?.raw_content || "",
           publishedDate: r?.published_date ?? null,
         })),
         numResults,
+        secrets,
       ),
       answers: null,
       costDollars: null,
@@ -599,6 +684,12 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       fetchImpl,
       timeoutMs,
     );
+    if (data.error || (data.web !== undefined && !Array.isArray(data?.web?.results))) {
+      const errDetail = data.error
+        ? redactAllSecrets(typeof data.error === "string" ? data.error : JSON.stringify(data.error), secrets).slice(0, 200)
+        : 'malformed "web.results" payload';
+      throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
+    }
     const rawItems = Array.isArray(data?.web?.results) ? data.web.results : [];
     return {
       supported: true,
@@ -612,6 +703,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           publishedDate: r?.page_age ?? r?.age ?? null,
         })),
         numResults,
+        secrets,
       ),
       answers: null,
       costDollars: null,
@@ -638,6 +730,10 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       fetchImpl,
       timeoutMs,
     );
+    if (data.error || (data.organic !== undefined && !Array.isArray(data.organic))) {
+      const errDetail = data.error ? redactAllSecrets(String(data.error), secrets).slice(0, 200) : 'malformed "organic" array';
+      throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
+    }
     const rawItems = Array.isArray(data.organic) ? data.organic : [];
     return {
       supported: true,
@@ -649,6 +745,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           publishedDate: r?.date ?? null,
         })),
         numResults,
+        secrets,
       ),
       answers: null,
       costDollars: null,
@@ -675,11 +772,21 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       fetchImpl,
       timeoutMs,
     );
+    if (data.success === false || data.error) {
+      const errDetail = redactAllSecrets(
+        String(data.error || data.message || "API returned success=false"),
+        secrets,
+      ).slice(0, 200);
+      throw new Error(`${spec.label} returned API error: ${errDetail}`);
+    }
     const rawItems = Array.isArray(data.data)
       ? data.data
       : Array.isArray(data?.data?.web)
         ? data.data.web
-        : [];
+        : null;
+    if (rawItems === null) {
+      throw new Error(`${spec.label} returned malformed response: missing "data" array.`);
+    }
     return {
       supported: true,
       results: normalizeItems(
@@ -690,6 +797,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           publishedDate: r?.metadata?.publishedTime ?? null,
         })),
         numResults,
+        secrets,
       ),
       answers: null,
       costDollars: null,
@@ -716,17 +824,21 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       fetchImpl,
       timeoutMs,
     );
-    const rawItems = Array.isArray(data.results) ? data.results : [];
+    if (data.error || !Array.isArray(data.results)) {
+      const errDetail = data.error ? redactAllSecrets(String(data.error), secrets).slice(0, 200) : 'missing "results" array';
+      throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
+    }
     return {
       supported: true,
       results: normalizeItems(
-        rawItems.map((r) => ({
+        data.results.map((r) => ({
           url: r?.url,
           title: r?.title,
           excerpt: r?.snippet || "",
           publishedDate: r?.date ?? r?.last_updated ?? null,
         })),
         numResults,
+        secrets,
       ),
       answers: null,
       costDollars: null,
@@ -905,16 +1017,30 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
 
       if (judgingRequested && !errored) {
         try {
-          entry.judge = await ctx.judgeCase({
+          const judged = await ctx.judgeCase({
             evalCase: testCase,
             resultCount: results.length,
             sampleUrls: results.slice(0, 5).map((r) => r.url),
             sampleSnippets: results.slice(0, 5).map((r) => r.excerpt.slice(0, 240)).filter(Boolean),
             deterministicPassed: passed,
           });
+          if (
+            !isPlainObject(judged) ||
+            typeof judged.overall !== "number" ||
+            !Number.isFinite(judged.overall) ||
+            judged.overall < 0 ||
+            judged.overall > 100
+          ) {
+            entry.judge = {
+              error: "Judge returned an invalid or incomplete overall score (expected finite 0-100).",
+            };
+          } else {
+            entry.judge = judged;
+          }
         } catch (judgeErr) {
+          const rawMsg = judgeErr instanceof Error ? judgeErr.message : String(judgeErr ?? "");
           entry.judge = {
-            error: judgeErr instanceof Error ? judgeErr.message : String(judgeErr),
+            error: rawMsg.trim() || "Judge invocation failed.",
           };
         }
       }
@@ -952,21 +1078,19 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       ? Math.round(coreExcerptSamples.reduce((a, b) => a + b, 0) / coreExcerptSamples.length)
       : 0;
 
-    const coreJudgeExpected = judgingRequested ? coreCases.filter((c) => !c.errored).length : 0;
+    const coreJudgeExpected = judgingRequested ? coreCases.length : 0;
     const coreJudgeScores = coreCases
       .map((c) => c.judge?.overall)
-      .filter((n) => typeof n === "number" && Number.isFinite(n));
+      .filter((n) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100);
     const avgJudgeScore = coreJudgeScores.length
       ? Number((coreJudgeScores.reduce((a, b) => a + b, 0) / coreJudgeScores.length).toFixed(1))
       : null;
 
     const allJudgeExpected = judgingRequested ? evaluated.filter((c) => !c.errored).length : 0;
     const allJudgeGraded = evaluated.filter(
-      (c) => typeof c.judge?.overall === "number" && Number.isFinite(c.judge.overall),
+      (c) => !c.errored && typeof c.judge?.overall === "number" && Number.isFinite(c.judge.overall) && c.judge.overall >= 0 && c.judge.overall <= 100,
     ).length;
-    const judgeFailedCount = judgingRequested
-      ? evaluated.filter((c) => !c.errored && Boolean(c.judge?.error)).length
-      : 0;
+    const judgeFailedCount = judgingRequested ? Math.max(0, allJudgeExpected - allJudgeGraded) : 0;
 
     const capLatencies = capabilityEvaluated
       .filter((c) => !c.errored && typeof c.latencyMs === "number")

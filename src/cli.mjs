@@ -2119,10 +2119,25 @@ async function cmdBench(positional, flags, io) {
     throw new Error("Flags --model, --gateway, and --api require --judge <openai|neon> on `heyalgo bench`.");
   }
 
+  const resolvedGateway = flags.gateway || (judgeMode === "neon" ? "neon" : "openai");
+  let resolvedApi = null;
+  if (judgeMode) {
+    if (resolvedGateway !== "openai" && resolvedGateway !== "neon") {
+      throw new Error(`Unsupported --gateway "${flags.gateway}". Use "openai" or "neon".`);
+    }
+    resolvedApi = resolveAiApiMode(flags.api, resolvedGateway, io.env);
+  }
+
   if (flags["dry-run"]) {
     const plan = buildBenchPlan(
       suite,
-      { providers: requestedProviders, judgeMode, model: flags.model || DEFAULT_OPENAI_MODEL },
+      {
+        providers: requestedProviders,
+        judgeMode,
+        gateway: judgeMode ? resolvedGateway : null,
+        api: resolvedApi,
+        model: flags.model || DEFAULT_OPENAI_MODEL,
+      },
       io.env,
     );
     if (flags.json) {
@@ -2133,19 +2148,27 @@ async function cmdBench(positional, flags, io) {
     for (const p of plan.providers) {
       const keyState = p.configured ? "key configured" : `missing ${p.envVar}`;
       io.stdout.write(
-        `  ${p.label.padEnd(22)} ${p.totalSearchCalls} search call(s) (${p.coreQueries} core, ${p.capabilityQueries} capability, ${p.unsupportedCases} unsupported)${judgeMode ? ` + ${p.estimatedJudgeCalls} judge call(s)` : ""} [${keyState}]\n`,
+        `  ${p.label.padEnd(22)} ${p.totalSearchCalls} provider request(s) (${p.coreQueries} core, ${p.capabilityQueries} capability, ${p.unsupportedCases} unsupported)${judgeMode ? ` + ${p.estimatedJudgeCalls} judge request(s)` : ""} [${keyState}]\n`,
+      );
+    }
+    if (plan.judge) {
+      const judgeState = plan.judge.configured ? "key configured" : `missing ${plan.judge.envVar}`;
+      io.stdout.write(
+        `  ${"LLM Judge".padEnd(22)} ${plan.judge.gateway}/${plan.judge.model} via ${plan.judge.api} (${plan.totalJudgeCalls} request(s)) [${judgeState}]\n`,
       );
     }
     io.stdout.write(
-      `\nTotal estimated API calls: ${plan.totalSearchCalls} search${judgeMode ? ` + ${plan.totalJudgeCalls} judge (${judgeMode}/${flags.model || DEFAULT_OPENAI_MODEL})` : ""}\n`,
+      `\nTotal estimated requests: ${plan.totalSearchCalls} provider${judgeMode ? ` + ${plan.totalJudgeCalls} judge` : ""}\n`,
+    );
+    io.stdout.write(
+      plan.ready
+        ? "Status: Ready to run.\n"
+        : `Status: Not runnable yet — missing ${plan.missingEnvVars.join(", ")}.\n`,
     );
     return 0;
   }
 
-  const resolvedGateway = flags.gateway || (judgeMode === "neon" ? "neon" : "openai");
-  let resolvedApi = null;
   if (judgeMode) {
-    resolvedApi = resolveAiApiMode(flags.api, resolvedGateway, io.env);
     resolveAiProviderConfig(resolvedGateway, io.env);
   }
   const markdownPath = flags.markdown !== undefined ? String(flags.markdown).trim() : null;
@@ -2185,18 +2208,24 @@ async function cmdBench(positional, flags, io) {
     };
   }
 
+  let reportWriteError = null;
   if (markdownPath || htmlPath) {
     const generatedAt = new Date().toISOString();
     report.reports = {};
-    if (markdownPath) {
-      report.reports.markdown = writeReportFile(markdownPath, renderBenchMarkdown(report, { generatedAt }));
-    }
-    if (htmlPath) {
-      report.reports.html = writeReportFile(htmlPath, renderBenchHtml(report, { generatedAt }));
+    try {
+      if (markdownPath) {
+        report.reports.markdown = writeReportFile(markdownPath, renderBenchMarkdown(report, { generatedAt }));
+      }
+      if (htmlPath) {
+        report.reports.html = writeReportFile(htmlPath, renderBenchHtml(report, { generatedAt }));
+      }
+    } catch (writeErr) {
+      reportWriteError = writeErr instanceof Error ? writeErr.message : String(writeErr);
+      report.reportWriteError = reportWriteError;
     }
   }
 
-  const exitCode = report.allPassed ? 0 : 1;
+  const exitCode = report.allPassed && !reportWriteError ? 0 : 1;
   if (flags.json) {
     io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     return exitCode;
@@ -2249,6 +2278,9 @@ async function cmdBench(positional, flags, io) {
   }
   if (report.reports?.html) {
     io.stdout.write(`HTML benchmark written to: ${report.reports.html}\n`);
+  }
+  if (reportWriteError) {
+    io.stderr.write(`Error writing benchmark report: ${reportWriteError}\n`);
   }
   return exitCode;
 }
@@ -2434,7 +2466,7 @@ export async function runCli(
     const isUserInputError =
       !isRuntimeJsError &&
       !isEnvConfigError &&
-      /^(?:Usage:|Invalid --|Invalid boolean|Invalid date|Missing required|Missing value|Missing API key|Unknown (?:command|benchmark|exa|signal|codex|cache|db|or unsupported)|Unsupported --|Unexpected argument|Flags?\b|Eval suite|Benchmark suite|No search provider|Provider "[^"]+" requested|Not signed in|Second argument|Refusing to write|Report output path)/i.test(
+      /^(?:Usage:|Invalid --|Invalid boolean|Invalid date|Missing required|Missing value|Missing API key|Unknown (?:command|benchmark|exa|signal|codex|cache|db|or unsupported)|Unsupported --|Unexpected argument|Flags?\b|Eval suite|Benchmark suite|Could not load benchmark suite|Duplicate benchmark case|cases\[\d+\]|snapshotDaysAgo must be|No search provider|Provider "[^"]+" requested|Not signed in|Second argument|Refusing to write|Report output path)/i.test(
         message,
       );
     if (!isUserInputError) {

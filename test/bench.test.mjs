@@ -471,6 +471,122 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     const errMsg = errReport.providers[0].cases[0].failures[0];
     assert.equal(errMsg.includes(boundaryKey.slice(0, 12)), false);
     assert.ok(errMsg.includes("[REDACTED]"));
+
+    // 6. Successful response sanitizes credential-bearing URLs, query tokens, and echoed API keys from JSON & judge inputs
+    const echoedKey = ["echo", "sample", "key", "4455"].join("_");
+    let judgeSawUrl = "";
+    let judgeSawSnippet = "";
+    const sanitizeReport = await runSearchBenchmark(
+      { name: "Sanitize", cases: [{ id: "s1", mode: "search", query: "test", numResults: 2 }] },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: echoedKey },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                {
+                  link: `https://alice:topsecret@example.com/doc?api_key=leakme&page=1&k=${echoedKey}`,
+                  title: `Doc ${echoedKey}`,
+                  snippet: `Excerpt with ${echoedKey} and ${"<".repeat(5000)} malformed markup`,
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        judgeCase: async ({ sampleUrls, sampleSnippets }) => {
+          judgeSawUrl = sampleUrls[0] || "";
+          judgeSawSnippet = sampleSnippets[0] || "";
+          return { provider: "openai", api: "responses", model: "gpt-4.1-mini", relevance: 80, freshness: 80, actionability: 80, overall: 80, rationale: "ok" };
+        },
+      },
+    );
+    assert.equal(sanitizeReport.allPassed, true);
+    const jsonDump = JSON.stringify(sanitizeReport);
+    assert.equal(jsonDump.includes("topsecret"), false);
+    assert.equal(jsonDump.includes("leakme"), false);
+    assert.equal(jsonDump.includes(echoedKey), false);
+    assert.equal(judgeSawUrl.includes("topsecret"), false);
+    assert.equal(judgeSawUrl.includes("leakme"), false);
+    assert.equal(judgeSawSnippet.includes(echoedKey), false);
+
+    // 7. Malformed entry at rank 0 must NOT promote rank 2 into numResults=2 cutoff
+    const rankCutoffReport = await runSearchBenchmark(
+      {
+        name: "RankCutoff",
+        cases: [{ id: "rc", mode: "search", query: "test", numResults: 2, expectedAnyDomain: ["target.example"] }],
+      },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                { title: "Missing link", snippet: "bad" },
+                { link: "https://other.example/2", title: "Two", snippet: "b" },
+                { link: "https://target.example/3", title: "Three", snippet: "c" },
+              ],
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    assert.equal(rankCutoffReport.allPassed, false);
+    assert.equal(rankCutoffReport.providers[0].cases[0].resultCount, 1);
+
+    // 8. HTTP 200 with Firecrawl success=false is treated as errored (excluded from latency, judge skipped, fails)
+    let judgeCalledOnApiError = false;
+    const fc200Err = await runSearchBenchmark(
+      { name: "FC200Err", cases: [{ id: "f1", mode: "search", query: "test", minResults: 0 }] },
+      { providers: ["firecrawl"] },
+      {
+        env: { FIRECRAWL_API_KEY: "test_fc" },
+        fetchImpl: async () => new Response(JSON.stringify({ success: false, error: "quota exceeded" }), { status: 200 }),
+        judgeCase: async () => {
+          judgeCalledOnApiError = true;
+          return { overall: 90 };
+        },
+      },
+    );
+    assert.equal(fc200Err.allPassed, false);
+    assert.equal(fc200Err.providers[0].erroredCount, 1);
+    assert.equal(fc200Err.providers[0].p50LatencyMs, null);
+    assert.equal(judgeCalledOnApiError, false);
+
+    // 9. Incomplete/empty judge response object MUST fail allPassed
+    const emptyJudge = await runSearchBenchmark(
+      { name: "EmptyJudge", cases: [{ id: "j1", mode: "search", query: "test" }] },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ organic: [{ link: "https://a.example", title: "A", snippet: "ok" }] }), { status: 200 }),
+        judgeCase: async () => ({}),
+      },
+    );
+    assert.equal(emptyJudge.allPassed, false);
+    assert.equal(emptyJudge.totalJudgeFailed, 1);
+
+    // 10. EXA_BASE_URL malformed value with credentials does not leak
+    const exaBad = makeIo({
+      EXA_API_KEY: "test_exa",
+      EXA_BASE_URL: `bad https://u:${fakeCred}@exa.bad`,
+    });
+    assert.equal(await runCli(["bench", "--providers", "exa", "--json"], exaBad.io), 1);
+    assert.equal((exaBad.stdout + exaBad.stderr).includes(fakeCred), false);
+
+    // 11. Dry-run reports judge readiness and effective gateway accurately
+    const dryJudge = makeIo({});
+    assert.equal(
+      await runCli(["bench", "--providers", "exa", "--judge", "openai", "--gateway", "neon", "--dry-run", "--json"], dryJudge.io),
+      0,
+    );
+    const dj = JSON.parse(dryJudge.stdout);
+    assert.equal(dj.ready, false);
+    assert.equal(dj.judge.gateway, "neon");
+    assert.equal(dj.judge.configured, false);
+    assert.ok(dj.missingEnvVars.includes("NEON_AI_GATEWAY_URL + NEON_AI_GATEWAY_KEY"));
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {
