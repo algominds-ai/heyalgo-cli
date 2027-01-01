@@ -1597,8 +1597,8 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
             category: "cat-https://u:catPass@internal.example/c",
             mode: "search",
             query: "Find technical docs",
-            expectedDomains: ["https://u:domPass@missing.example"],
-            expectedKeywords: [`kw-${cfgKey}-postgres://u:kwPass@db.internal/x`],
+            expectedDomains: ["missing.example"],
+            expectedKeywords: ["unmatched-expected-keyword"],
           },
         ],
       };
@@ -1630,7 +1630,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
         JSON.stringify(metaRun) +
         renderBenchMarkdown(metaRun) +
         renderBenchHtml(metaRun);
-      for (const leaked of ["namePass", "descPass", "idPass", "catPass", "domPass", "kwPass", cfgKey]) {
+      for (const leaked of ["namePass", "descPass", "idPass", "catPass", cfgKey]) {
         assert.equal(metaDump.includes(leaked), false, `suite output must not leak ${leaked}`);
       }
 
@@ -2064,6 +2064,101 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       );
       assert.equal(capturedJudgeEvalCase.privateExtraNote, undefined);
       assert.equal(capturedJudgeEvalCase.query, "docs");
+
+      // 35. Ordinary developer/auth queries accepted by preflight; fragment-nested credential URLs rejected; assertion arrays with secrets rejected before provider/judge calls; common DB password `postgres` does not corrupt postgresql.org or reject lowercase `postgres` queries
+      for (const okDevQuery of [
+        "OpenAI token usage-based billing",
+        "Basic TypeScript tutorial",
+        "JWT token OpenID Connect",
+        "access token OAuth2 flow",
+        "Postgres password: scram-sha-256",
+        "postgres serverless branching",
+      ]) {
+        assert.doesNotThrow(() =>
+          validateBenchSuite(
+            { cases: [{ id: "devq", mode: "search", query: okDevQuery }] },
+            { env: { DATABASE_URL: "postgres://postgres:postgres@localhost:5432/db" } },
+          ),
+        );
+      }
+
+      // Common local DATABASE_URL password `postgres` MUST NOT corrupt https://www.postgresql.org/docs hostname
+      const pgHostReport = await runSearchBenchmark(
+        {
+          name: "PgHost",
+          cases: [{ id: "pg1", mode: "search", query: "postgres docs", expectedDomains: ["postgresql.org"] }],
+        },
+        { providers: ["serper"] },
+        {
+          env: { SERPER_API_KEY: "test_srp", DATABASE_URL: "postgres://postgres:postgres@localhost:5432/db" },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                organic: [{ link: "https://www.postgresql.org/docs", title: "PostgreSQL Docs", snippet: "postgres" }],
+              }),
+              { status: 200 },
+            ),
+        },
+      );
+      assert.equal(pgHostReport.allPassed, true);
+
+      // Credential-bearing URL inside URL fragment AND explicit Authorization: Basic / api_key=<opaque> rejected preflight
+      let fragRejectFetches = 0;
+      for (const badFragOrAuth of [
+        "https://example.org/#https://alice:fragPrivPass@internal.example",
+        "https://example.org/#%2F%2Falice%3AfragRelPass%40internal.example",
+        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+        "api_key=opaqueToken12345678",
+      ]) {
+        await assert.rejects(
+          () =>
+            runSearchBenchmark(
+              { name: "BadFrag", cases: [{ id: "bf", mode: "search", query: badFragOrAuth }] },
+              { providers: ["serper"] },
+              {
+                env: { SERPER_API_KEY: "test_srp" },
+                fetchImpl: async () => {
+                  fragRejectFetches++;
+                  return new Response("{}", { status: 200 });
+                },
+              },
+            ),
+          /query appears to contain credentials/,
+        );
+      }
+      assert.equal(fragRejectFetches, 0);
+
+      // Credentials in expectedDomains, expectedAnyDomain, or expectedKeywords are rejected BEFORE any provider or judge call
+      let assertArrFetches = 0;
+      let assertArrJudge = 0;
+      const arrSec = ["arr", "sec", "tok", "7373"].join("_");
+      for (const badArrField of [
+        { expectedDomains: [`https://u:domSec@example.com/${arrSec}`] },
+        { expectedAnyDomain: [`https://example.com/?token=${arrSec}`] },
+        { expectedKeywords: [`kw-${arrSec}`] },
+      ]) {
+        await assert.rejects(
+          () =>
+            runSearchBenchmark(
+              { name: "BadArr", cases: [{ id: "ba", mode: "search", query: "clean", ...badArrField }] },
+              { providers: ["serper"] },
+              {
+                env: { SERPER_API_KEY: arrSec },
+                fetchImpl: async () => {
+                  assertArrFetches++;
+                  return new Response("{}", { status: 200 });
+                },
+                judgeCase: async () => {
+                  assertArrJudge++;
+                  return { overall: 90 };
+                },
+              },
+            ),
+          /appears to contain credentials/,
+        );
+      }
+      assert.equal(assertArrFetches, 0);
+      assert.equal(assertArrJudge, 0);
     } finally {
       rmSync(dirMeta, { recursive: true, force: true });
     }

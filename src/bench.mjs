@@ -162,6 +162,27 @@ const EXTRA_SECRET_ENV_VARS = [
 const SECRET_ENV_NAME_RE =
   /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|DSN|WEBHOOK_URL|DATABASE_URL)$/i;
 
+const COMMON_DB_PASSWORDS = new Set([
+  "postgres", "password", "root", "admin", "secret", "local", "localhost", "changeme", "database", "test",
+]);
+const STRICT_BEARER_RE =
+  /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+(?=[A-Za-z0-9._~+/=-]*(?:\d|[._/+=])|[A-Za-z0-9._~+/=-]{20,})[^\s,;}"']+/;
+const STRICT_CRED_KV_RE =
+  /(["']?)\b(?:[A-Za-z0-9_-]{1,24}[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|jwt)\b\1\s*[:=]\s*(?:"[^"\s]{8,}"|'[^'\s]{8,}'|[^\s,;}\]&"']{8,})/i;
+const STRICT_ENV_ASSIGN_RE =
+  /\b(?:[A-Za-z0-9_-]{1,24}[_-])?(?:secret|password|passwd|pwd|token)\s*=\s*(?=[A-Za-z0-9._~+/=-]*(?:\d|[a-z][A-Z]|[_/+=]))[^\s,;}\]&"']{12,}/;
+
+function isDistinctivePassword(pw) {
+  if (!pw || pw.length < 12) return false;
+  if (COMMON_DB_PASSWORDS.has(pw.toLowerCase())) return false;
+  const classes =
+    (/[a-z]/.test(pw) ? 1 : 0) +
+    (/[A-Z]/.test(pw) ? 1 : 0) +
+    (/\d/.test(pw) ? 1 : 0) +
+    (/[^A-Za-z0-9]/.test(pw) ? 1 : 0);
+  return classes >= 2;
+}
+
 function collectConfiguredSecrets(env = {}) {
   const seen = new Set();
   const addSecret = (raw) => {
@@ -172,11 +193,11 @@ function collectConfiguredSecrets(env = {}) {
     if (val.includes("://")) {
       try {
         const parsed = new URL(val);
-        if (parsed.password && parsed.password.length >= 4) {
-          seen.add(parsed.password);
+        if (parsed.password) {
+          if (isDistinctivePassword(parsed.password)) seen.add(parsed.password);
           try {
             const dec = decodeURIComponent(parsed.password);
-            if (dec && dec.length >= 4) seen.add(dec);
+            if (isDistinctivePassword(dec)) seen.add(dec);
           } catch {
             // ignore malformed percent encoding
           }
@@ -341,6 +362,13 @@ function sanitizeParsedUri(rawUri, secrets, { httpOnly = false, depth = 0 } = {}
   if (hadCredentials && parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     sanitized = sanitized.replace(`${parsed.protocol}//`, `${parsed.protocol}//[REDACTED]@`);
   }
+  // Avoid substring-redacting the hostname of http(s) URLs so public hosts (e.g. postgresql.org) stay parseable.
+  if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+    const origin = parsed.origin;
+    if (sanitized.startsWith(origin)) {
+      return origin + redactAllSecrets(sanitized.slice(origin.length), secrets);
+    }
+  }
   return redactAllSecrets(sanitized, secrets);
 }
 
@@ -460,7 +488,46 @@ function sanitizeEmbeddedUris(text, secrets, depth = 0) {
   return sanitizeSchemeRelativeUris(afterExplicit, secrets, depth);
 }
 
-function uriContainsCredentials(rawUri, secrets) {
+function hasStrictInlineSecret(str, secrets) {
+  if (!str) return false;
+  if (redactAllSecrets(str, secrets) !== str) return true;
+  KNOWN_KEY_PREFIX_RE.lastIndex = 0;
+  if (KNOWN_KEY_PREFIX_RE.test(str)) {
+    KNOWN_KEY_PREFIX_RE.lastIndex = 0;
+    return true;
+  }
+  KNOWN_KEY_PREFIX_RE.lastIndex = 0;
+  AUTH_HEADER_RE.lastIndex = 0;
+  if (AUTH_HEADER_RE.test(str)) {
+    AUTH_HEADER_RE.lastIndex = 0;
+    return true;
+  }
+  AUTH_HEADER_RE.lastIndex = 0;
+  if (STRICT_BEARER_RE.test(str) || STRICT_CRED_KV_RE.test(str) || STRICT_ENV_ASSIGN_RE.test(str)) {
+    return true;
+  }
+  return false;
+}
+
+function uriPartContainsCredentials(part, secrets, depth) {
+  const str = String(part ?? "");
+  if (!str) return false;
+  if (hasStrictInlineSecret(str, secrets)) return true;
+  let candidate = str;
+  if (/%3a%2f%2f|%2f%2f/i.test(candidate)) {
+    try {
+      candidate = decodeURIComponent(candidate);
+    } catch {
+      return true;
+    }
+  }
+  if (candidate !== str && hasStrictInlineSecret(candidate, secrets)) return true;
+  if (depth < 2 && containsCredentialsOrSecrets(candidate, secrets, depth + 1)) return true;
+  if (/(?:[a-z][a-z0-9+.-]{1,31}:\/\/|\/\/)[^\s"'<>|]*@/i.test(candidate)) return true;
+  return false;
+}
+
+function uriContainsCredentials(rawUri, secrets, depth = 0) {
   const trimmed = String(rawUri ?? "").trim();
   if (!trimmed || trimmed.length > MAX_RESULT_URL_CHARS) return true;
   const normalized = trimmed.replace(/&amp;/gi, "&");
@@ -468,29 +535,23 @@ function uriContainsCredentials(rawUri, secrets) {
   try {
     parsed = new URL(normalized);
   } catch {
-    return (
-      /@/.test(normalized) ||
-      redactAllSecrets(normalized, secrets) !== normalized ||
-      scrubGenericSecrets(normalized) !== normalized
-    );
+    return /@/.test(normalized) || hasStrictInlineSecret(normalized, secrets);
   }
   if (!normalized.toLowerCase().startsWith(`${parsed.protocol}//`)) {
-    return (
-      /@/.test(normalized) ||
-      redactAllSecrets(normalized, secrets) !== normalized ||
-      scrubGenericSecrets(normalized) !== normalized
-    );
+    return /@/.test(normalized) || hasStrictInlineSecret(normalized, secrets) || (depth < 2 && containsCredentialsOrSecrets(normalized.slice(parsed.protocol.length), secrets, depth + 1));
   }
   if (parsed.username || parsed.password) return true;
-  if (
-    parsed.hash &&
-    (redactAllSecrets(parsed.hash, secrets) !== parsed.hash ||
-      scrubGenericSecrets(parsed.hash) !== parsed.hash)
-  ) {
-    return true;
+  if (parsed.hash && parsed.hash.length > 1) {
+    const hashBody = parsed.hash.slice(1);
+    if (uriPartContainsCredentials(hashBody, secrets, depth)) return true;
   }
   if (parsed.pathname && parsed.pathname !== "/") {
     if (/\/\/[^/\s@]+@/.test(parsed.pathname)) return true;
+    if (depth < 2 && EMBEDDED_URI_START_RE.test(parsed.pathname)) {
+      EMBEDDED_URI_START_RE.lastIndex = 0;
+      if (containsCredentialsOrSecrets(parsed.pathname, secrets, depth + 1)) return true;
+    }
+    EMBEDDED_URI_START_RE.lastIndex = 0;
     for (const seg of parsed.pathname.split("/")) {
       if (!seg) continue;
       let decoded = seg;
@@ -499,36 +560,25 @@ function uriContainsCredentials(rawUri, secrets) {
       } catch {
         // inspect raw segment
       }
-      if (redactAllSecrets(decoded, secrets) !== decoded || scrubGenericSecrets(decoded) !== decoded) {
-        return true;
-      }
-      if (/(?:[a-z][a-z0-9+.-]{1,31}:\/\/|\/\/)[^\s"'<>|]*@/i.test(decoded)) return true;
+      if (uriPartContainsCredentials(decoded, secrets, depth)) return true;
     }
   }
   for (const [key, val] of parsed.searchParams.entries()) {
     if (isSensitiveParamName(key)) return true;
-    for (const part of [key, val]) {
-      if (redactAllSecrets(part, secrets) !== part || scrubGenericSecrets(part) !== part) return true;
-      let decodedPart = part;
-      if (/%3a%2f%2f|%2f%2f/i.test(decodedPart)) {
-        try {
-          decodedPart = decodeURIComponent(decodedPart);
-        } catch {
-          return true;
-        }
-      }
-      if (/(?:[a-z][a-z0-9+.-]{1,31}:\/\/|\/\/)[^\s"'<>|]*@/i.test(decodedPart)) return true;
-      if (scrubGenericSecrets(decodedPart) !== decodedPart) return true;
+    if (uriPartContainsCredentials(key, secrets, depth) || uriPartContainsCredentials(val, secrets, depth)) {
+      return true;
     }
   }
   return false;
 }
 
-function containsCredentialsOrSecrets(text, secrets) {
+function containsCredentialsOrSecrets(text, secrets, depth = 0) {
   const str = String(text ?? "");
   if (!str) return false;
-  if (redactAllSecrets(str, secrets) !== str) return true;
-  if (scrubGenericSecrets(str) !== str) return true;
+  if (hasStrictInlineSecret(str, secrets)) return true;
+  if (depth > 2) return /@/.test(str);
+  // Collect URI matches into a local array first so nested recursive calls never corrupt shared RegExp lastIndex.
+  const explicitMatches = [];
   EMBEDDED_URI_START_RE.lastIndex = 0;
   let match;
   while ((match = EMBEDDED_URI_START_RE.exec(str)) !== null) {
@@ -537,25 +587,29 @@ function containsCredentialsOrSecrets(text, secrets) {
     const rawToken = str.slice(start, end);
     const unescaped = rawToken.includes("\\/") ? rawToken.replace(/\\\//g, "/") : rawToken;
     const [core] = splitTrailingPunct(unescaped);
-    if (uriContainsCredentials(core, secrets)) {
-      EMBEDDED_URI_START_RE.lastIndex = 0;
-      return true;
-    }
+    explicitMatches.push(core);
     EMBEDDED_URI_START_RE.lastIndex = end;
   }
   EMBEDDED_URI_START_RE.lastIndex = 0;
+  for (const core of explicitMatches) {
+    if (uriContainsCredentials(core, secrets, depth)) return true;
+  }
+
+  const relMatches = [];
   SCHEME_REL_START_RE.lastIndex = 0;
   while ((match = SCHEME_REL_START_RE.exec(str)) !== null) {
     const start = match.index + match[1].length;
     const end = scanUriExtent(str, start + 2);
     const [core] = splitTrailingPunct(str.slice(start, end));
-    if (/[?#@]/.test(core) && uriContainsCredentials(`https:${core}`, secrets)) {
-      SCHEME_REL_START_RE.lastIndex = 0;
-      return true;
+    if (/[?#@]/.test(core)) {
+      relMatches.push(core);
     }
     SCHEME_REL_START_RE.lastIndex = end;
   }
   SCHEME_REL_START_RE.lastIndex = 0;
+  for (const core of relMatches) {
+    if (uriContainsCredentials(`https:${core}`, secrets, depth)) return true;
+  }
   return false;
 }
 
@@ -1003,6 +1057,11 @@ export function validateBenchSuite(suite, ctx = {}) {
       if (c[arrKey] !== undefined) {
         if (!Array.isArray(c[arrKey]) || c[arrKey].some((v) => typeof v !== "string" || !v.trim())) {
           throw new Error(`${label} (${safeId}) "${arrKey}" must be an array of non-empty strings.`);
+        }
+        if (c[arrKey].some((v) => containsCredentialsOrSecrets(v.trim(), secrets))) {
+          throw new Error(
+            `${label} (${safeId}) "${arrKey}" appears to contain credentials or configured API keys; remove sensitive values before running.`,
+          );
         }
       }
     }
