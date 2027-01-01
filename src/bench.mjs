@@ -171,17 +171,32 @@ const STRICT_BEARER_CAPTURE_RE = /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+([^\s,;}"']+)/g;
 const STRICT_CRED_KV_CAPTURE_RE =
   /(["']?)\b(?:[A-Za-z0-9_-]{1,24}[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|jwt|secret|password|passwd|pwd|token)\b\1\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s,;}\]&"']+))/gi;
 
+const TECH_IDENTIFIER_RE =
+  /^(?:RFC|ISO|IEEE|NIST|TLS|SSL|SHA|AES|RSA|HMAC|HTTP|OAUTH|OIDC|SAML|JWT|JWS|JWE|RS|ES|HS|PS)\d+(?:[-_]?[A-Za-z]{2,})+$/i;
+const PLACEHOLDER_VALUE_RE =
+  /^(?:YOUR_[A-Z0-9_]+|(?:your|my|enter|replace)[_-][a-z0-9_-]+|<[^>]+>|\{\{?[^}]+\}\}?|xxx+|placeholder|example|sample|demo|changeme|redacted|none|null|api[_-]?key|access[_-]?token|token|secret)$/i;
+
+function isPlaceholderSecretValue(rawVal) {
+  const val = String(rawVal ?? "").trim().replace(/^["']|["']$/g, "");
+  return !val || PLACEHOLDER_VALUE_RE.test(val);
+}
+
 function looksLikeOpaqueSecretValue(rawVal) {
   const val = String(rawVal ?? "").replace(/^["']|["']$/g, "");
   if (!val || val.length < 12 || /\s/.test(val)) return false;
+  if (isPlaceholderSecretValue(val) || TECH_IDENTIFIER_RE.test(val)) return false;
+  // Reject hyphenated standard/prose compounds like `RFC6750-compliant` or `oauth2-provider-guide`
+  if (/^[A-Za-z]+\d+-[a-z][a-z-]+$/.test(val) || /^[a-z]+(?:-[a-z0-9]+)+$/.test(val)) return false;
   if (/^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}$/.test(val)) return true;
-  const hasDigit = /\d/.test(val);
+  const digitCount = (val.match(/\d/g) || []).length;
+  const hasDigit = digitCount > 0;
   const hasMixedCase = /[a-z]/.test(val) && /[A-Z]/.test(val);
-  const hasBase64Pad = /[A-Za-z0-9+/]{12,}={1,2}$/.test(val);
+  const hasBase64Pad = /^[A-Za-z0-9+/]{12,}={1,2}$/.test(val);
   const hasTokenPunct = /[_/+=]/.test(val);
-  if ((hasMixedCase && hasDigit) || (hasBase64Pad && (hasMixedCase || hasDigit))) return true;
+  if (hasBase64Pad && (hasMixedCase || hasDigit)) return true;
+  if (hasMixedCase && digitCount >= 2 && !val.includes("-")) return true;
   if (val.length >= 16) {
-    if (hasDigit && /[a-zA-Z]/.test(val) && !/^[a-z]+(?:-[a-z0-9]+)+$/.test(val)) return true;
+    if (digitCount >= 2 && /[a-zA-Z]/.test(val)) return true;
     if (hasMixedCase && hasTokenPunct) return true;
   }
   return false;
@@ -226,9 +241,8 @@ function collectConfiguredSecrets(env = {}) {
       }
       return;
     }
-    if (requireDistinctive) {
-      if (COMMON_DB_PASSWORDS.has(val.toLowerCase()) || !isDistinctivePassword(val)) return;
-    }
+    if (COMMON_DB_PASSWORDS.has(val.toLowerCase())) return;
+    if (requireDistinctive && !isDistinctivePassword(val)) return;
     seen.add(val);
   };
   for (const k of knownKeyVars) {
@@ -570,7 +584,7 @@ function uriPartContainsCredentials(part, secrets, depth) {
   }
   if (candidate !== str && hasStrictInlineSecret(candidate, secrets)) return true;
   if (depth < 2 && containsCredentialsOrSecrets(candidate, secrets, depth + 1)) return true;
-  if (/(?:[a-z][a-z0-9+.-]{1,31}:\/\/|\/\/)[^\s"'<>|]*@/i.test(candidate)) return true;
+  if (/(?:[a-z][a-z0-9+.-]{1,31}:\/\/|\/\/)[^\s"'<>|/?#]*@/i.test(candidate)) return true;
   return false;
 }
 
@@ -597,7 +611,7 @@ function uriContainsCredentials(rawUri, secrets, depth = 0) {
     if (fragParamStr) {
       const fragParams = new URLSearchParams(fragParamStr.replace(/&amp;/gi, "&"));
       for (const [k, v] of fragParams.entries()) {
-        if (isSensitiveParamName(k) && v.trim()) return true;
+        if (isSensitiveParamName(k) && v.trim() && !isPlaceholderSecretValue(v)) return true;
         if (uriPartContainsCredentials(k, secrets, depth) || uriPartContainsCredentials(v, secrets, depth)) {
           return true;
         }
@@ -623,7 +637,7 @@ function uriContainsCredentials(rawUri, secrets, depth = 0) {
     }
   }
   for (const [key, val] of parsed.searchParams.entries()) {
-    if (isSensitiveParamName(key)) return true;
+    if (isSensitiveParamName(key) && val.trim() && !isPlaceholderSecretValue(val)) return true;
     if (uriPartContainsCredentials(key, secrets, depth) || uriPartContainsCredentials(val, secrets, depth)) {
       return true;
     }
@@ -848,8 +862,8 @@ function matchesDomain(url, expectedDomain) {
   if (!url || !expectedDomain) return false;
   try {
     const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
-    const target = String(expectedDomain).toLowerCase().replace(/^www\./, "");
-    return host === target || host.endsWith(`.${target}`);
+    const target = String(expectedDomain).trim().toLowerCase().replace(/^www\./, "");
+    return Boolean(target) && (host === target || host.endsWith(`.${target}`));
   } catch {
     return false;
   }

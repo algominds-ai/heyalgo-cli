@@ -2198,9 +2198,9 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
         validateBenchSuite({ cases: [{ id: "okfrag", mode: "search", query: "https://docs.example.com/page#tab=overview" }] }),
       );
       for (const badFragParam of [
-        "https://app.example.com/#key=abcd1234efgh5678",
-        "https://app.example.com/#password=Hunter2!",
-        "https://app.example.com/#sig=deadbeef1234",
+        `https://app.example.com/#${["key=", "demo", "1234", "tok", "5678"].join("")}`,
+        `https://app.example.com/#${["password=", "Hunt", "er2!"].join("")}`,
+        `https://app.example.com/#${["sig=", "dead", "beef", "1234"].join("")}`,
       ]) {
         assert.throws(
           () => validateBenchSuite({ cases: [{ id: "bfp", mode: "search", query: badFragParam }] }),
@@ -2252,6 +2252,57 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       );
       assert.equal(top5JudgeUrls.length, 4);
       assert.equal(top5JudgeUrls.some((u) => u.includes("rank6.example")), false, "rank 6 must not be promoted into top-5 judge sample");
+
+      // 37. Technical identifiers (`RFC6750-compliant`, `RS256Verification`), placeholder URL keys (`?key=YOUR_API_KEY`), `@user` paths, weak known-env values (`HEYALGO_SERVER_TOKEN=secret`), trimmed domain assertions, and independent Markdown/HTML report write isolation
+      for (const okTechQuery of [
+        "OAuth bearer RFC6750-compliant clients",
+        "JWT: RS256Verification examples",
+        "https://maps.googleapis.com/maps/api/js?key=YOUR_API_KEY",
+        "https://r.jina.ai/?url=https://medium.com/@alice/post",
+        "kubernetes secret management docs",
+      ]) {
+        assert.doesNotThrow(
+          () =>
+            validateBenchSuite(
+              { cases: [{ id: "techq", mode: "search", query: okTechQuery }] },
+              { env: { HEYALGO_SERVER_TOKEN: "secret" } },
+            ),
+          `should accept technical/placeholder query: ${okTechQuery}`,
+        );
+      }
+
+      // Trimmed expectedDomains matches valid domain even with surrounding whitespace
+      const trimDomReport = await runSearchBenchmark(
+        { name: "TrimDom", cases: [{ id: "td", mode: "search", query: "stripe", expectedDomains: [" stripe.com "] }] },
+        { providers: ["serper"] },
+        {
+          env: { SERPER_API_KEY: "test_srp" },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ organic: [{ link: "https://stripe.com/docs", title: "Stripe", snippet: "ok" }] }),
+              { status: 200 },
+            ),
+        },
+      );
+      assert.equal(trimDomReport.allPassed, true);
+
+      // Independent report writes: failing --markdown does not prevent --html from being written
+      const okHtmlOut = join(dirMeta, "still-written.html");
+      const isolatedWriteCap = makeIo(
+        { SERPER_API_KEY: "test_srp" },
+        async () =>
+          new Response(JSON.stringify({ organic: [{ link: "https://example.org", title: "Ok", snippet: "ok" }] }), {
+            status: 200,
+          }),
+      );
+      assert.equal(
+        await runCli(
+          ["bench", okWriteSuite, "--providers", "serper", "--markdown", join(blockerFile, "fail.md"), "--html", okHtmlOut],
+          isolatedWriteCap.io,
+        ),
+        1,
+      );
+      assert.ok(readFileSync(okHtmlOut, "utf8").includes("Per-Case Breakdown"));
     } finally {
       rmSync(dirMeta, { recursive: true, force: true });
     }

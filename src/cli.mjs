@@ -2265,18 +2265,27 @@ async function cmdBench(positional, flags, io) {
   if (markdownPath || htmlPath) {
     const generatedAt = new Date().toISOString();
     report.reports = {};
-    try {
-      if (markdownPath) {
+    const writeErrors = [];
+    if (markdownPath) {
+      try {
         const writtenMd = writeReportFile(markdownPath, renderBenchMarkdown(report, { generatedAt }));
         report.reports.markdown = sanitizeBenchDisplayText(writtenMd, io.env, 240);
+      } catch (writeErr) {
+        const rawWriteErr = writeErr instanceof Error ? writeErr.message : String(writeErr);
+        writeErrors.push(sanitizeBenchDisplayText(rawWriteErr, io.env, 240) || "Failed to write Markdown report.");
       }
-      if (htmlPath) {
+    }
+    if (htmlPath) {
+      try {
         const writtenHtml = writeReportFile(htmlPath, renderBenchHtml(report, { generatedAt }));
         report.reports.html = sanitizeBenchDisplayText(writtenHtml, io.env, 240);
+      } catch (writeErr) {
+        const rawWriteErr = writeErr instanceof Error ? writeErr.message : String(writeErr);
+        writeErrors.push(sanitizeBenchDisplayText(rawWriteErr, io.env, 240) || "Failed to write HTML report.");
       }
-    } catch (writeErr) {
-      const rawWriteErr = writeErr instanceof Error ? writeErr.message : String(writeErr);
-      reportWriteError = sanitizeBenchDisplayText(rawWriteErr, io.env, 240) || "Failed to write benchmark report.";
+    }
+    if (writeErrors.length > 0) {
+      reportWriteError = writeErrors.join("; ");
       report.reportWriteError = reportWriteError;
     }
   }

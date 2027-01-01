@@ -322,9 +322,10 @@ export function renderBenchMarkdown(report, { generatedAt = new Date().toISOStri
   ];
 
   for (const p of providers) {
+    const errNote = (p.erroredCount ?? 0) > 0 ? ` (${p.erroredCount} err)` : "";
     const coreStr =
       p.coreTotal > 0 && p.corePassRate !== null
-        ? `**${p.corePassed}/${p.coreTotal} (${Math.round(p.corePassRate * 100)}%)**`
+        ? `**${p.corePassed}/${p.coreTotal} (${Math.round(p.corePassRate * 100)}%)**${errNote}`
         : "n/a (0 core cases)";
     const domainStr =
       p.domainHitRate !== null && p.domainHitRate !== undefined
@@ -475,7 +476,8 @@ export function renderBenchHtml(report, { generatedAt = new Date().toISOString()
     .map((p) => {
       const hasCore = (p.coreTotal ?? 0) > 0 && p.corePassRate !== null;
       const coreClass = !hasCore ? "muted" : p.corePassed === p.coreTotal ? "ok" : "fail";
-      const coreText = hasCore ? `${p.corePassed}/${p.coreTotal} (${Math.round(p.corePassRate * 100)}%)` : "n/a";
+      const errNote = (p.erroredCount ?? 0) > 0 ? ` · ${p.erroredCount} err` : "";
+      const coreText = hasCore ? `${p.corePassed}/${p.coreTotal} (${Math.round(p.corePassRate * 100)}%)${errNote}` : "n/a";
       let judgeText = "n/a";
       const coreJudgeFailed = p.coreJudgeFailedCount ?? p.judgeFailedCount ?? 0;
       if (coreJudgeFailed > 0 && (p.avgJudgeScore === null || p.avgJudgeScore === undefined)) {
