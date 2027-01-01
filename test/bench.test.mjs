@@ -2159,6 +2159,99 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       }
       assert.equal(assertArrFetches, 0);
       assert.equal(assertArrJudge, 0);
+
+      // 36. Ordinary auth/API docs queries pass preflight AND display verbatim in --list; POSTGRES_PASSWORD=postgres does not abort suites; fragment parameter names rejected; out-of-range noul fails assertions; top-5 judge sampling never promotes rank 6
+      const authDocQueries = [
+        "http bearer 401 unauthorized",
+        "OAuth bearer RFC6750 spec",
+        "nextauth bearer auth.js session",
+        "jwt: authentication best practices",
+        "id_token: validation guide",
+        "Authorization: Bearer header format",
+        "Basic TypeScript tutorial",
+        "OpenAI token usage-based billing",
+        "postgres connection pooling docs",
+      ];
+      const authDocSuitePath = join(dirMeta, "auth-docs.json");
+      writeFileSync(
+        authDocSuitePath,
+        JSON.stringify({
+          name: "Auth Docs Suite",
+          cases: authDocQueries.map((query, idx) => ({ id: `ad-${idx + 1}`, mode: "search", query })),
+        }),
+      );
+      const authListCap = makeIo({
+        EXA_API_KEY: "test_exa",
+        POSTGRES_PASSWORD: "postgres",
+        MYSQL_ROOT_PASSWORD: "password",
+      });
+      assert.equal(await runCli(["bench", authDocSuitePath, "--list", "--json"], authListCap.io), 0);
+      const authListed = JSON.parse(authListCap.stdout);
+      assert.deepEqual(
+        authListed.cases.map((c) => c.query),
+        authDocQueries,
+        "--list must preserve validated developer/auth queries verbatim without [REDACTED]",
+      );
+
+      // Fragment sensitive parameters (#key=..., #password=..., #sig=...) rejected preflight while #tab=overview passes
+      assert.doesNotThrow(() =>
+        validateBenchSuite({ cases: [{ id: "okfrag", mode: "search", query: "https://docs.example.com/page#tab=overview" }] }),
+      );
+      for (const badFragParam of [
+        "https://app.example.com/#key=abcd1234efgh5678",
+        "https://app.example.com/#password=Hunter2!",
+        "https://app.example.com/#sig=deadbeef1234",
+      ]) {
+        assert.throws(
+          () => validateBenchSuite({ cases: [{ id: "bfp", mode: "search", query: badFragParam }] }),
+          /query appears to contain credentials/,
+        );
+      }
+
+      // Out-of-range noul probabilities (< 0 or > 1) fail evaluateCaseAssertions even when numerically >= minNoul
+      const { evaluateCaseAssertions } = await import("../src/bench.mjs");
+      const overNoul = evaluateCaseAssertions(
+        { expectedDecisions: { is_b2b: { minNoul: 0.7 } } },
+        [{ url: "https://example.org", title: "Ok", excerpt: "ok" }],
+        { is_b2b: { type: "noul", noul: 1.2 } },
+      );
+      assert.ok(overNoul.failures.some((f) => f.includes("out-of-range (1.2)")));
+      const underNoul = evaluateCaseAssertions(
+        { expectedDecisions: { is_b2b: { maxNoul: 0.5 } } },
+        [{ url: "https://example.org", title: "Ok", excerpt: "ok" }],
+        { is_b2b: { type: "noul", noul: -0.1 } },
+      );
+      assert.ok(underNoul.failures.some((f) => f.includes("out-of-range (-0.1)")));
+
+      // Invalid URL at rank 1 with numResults=6 MUST NOT promote rank 6 into top-5 judge sample
+      let top5JudgeUrls = [];
+      await runSearchBenchmark(
+        { name: "Rank5Cap", cases: [{ id: "r5c", mode: "search", query: "docs", numResults: 6 }] },
+        { providers: ["serper"] },
+        {
+          env: { SERPER_API_KEY: "test_srp" },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                organic: [
+                  { link: "not-a-valid-url", title: "Bad Rank 1", snippet: "bad" },
+                  { link: "https://rank2.example", title: "R2", snippet: "r2" },
+                  { link: "https://rank3.example", title: "R3", snippet: "r3" },
+                  { link: "https://rank4.example", title: "R4", snippet: "r4" },
+                  { link: "https://rank5.example", title: "R5", snippet: "r5" },
+                  { link: "https://rank6.example", title: "R6", snippet: "r6" },
+                ],
+              }),
+              { status: 200 },
+            ),
+          judgeCase: async ({ sampleUrls }) => {
+            top5JudgeUrls = sampleUrls;
+            return { overall: 88, relevance: 88, freshness: 88, actionability: 88, rationale: "ok" };
+          },
+        },
+      );
+      assert.equal(top5JudgeUrls.length, 4);
+      assert.equal(top5JudgeUrls.some((u) => u.includes("rank6.example")), false, "rank 6 must not be promoted into top-5 judge sample");
     } finally {
       rmSync(dirMeta, { recursive: true, force: true });
     }

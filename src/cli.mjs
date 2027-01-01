@@ -41,6 +41,7 @@ import {
   detectConfiguredBenchProviders,
   runSearchBenchmark,
   sanitizeBenchDisplayText,
+  sanitizeValidatedQueryDisplay,
   validateBenchModel,
   validateBenchProviderNames,
   validateBenchSuite,
@@ -2114,7 +2115,7 @@ async function cmdBench(positional, flags, io) {
         ),
         category: sanitizeBenchDisplayText(c.category || (c.mode === undefined ? "search" : c.mode), io.env, 120),
         mode: c.mode === undefined ? "search" : c.mode,
-        query: sanitizeBenchDisplayText(c.query, io.env, 240),
+        query: sanitizeValidatedQueryDisplay(c.query, io.env, 240),
       })),
     };
     if (flags.json) {

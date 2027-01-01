@@ -165,12 +165,27 @@ const SECRET_ENV_NAME_RE =
 const COMMON_DB_PASSWORDS = new Set([
   "postgres", "password", "root", "admin", "secret", "local", "localhost", "changeme", "database", "test",
 ]);
-const STRICT_BEARER_RE =
-  /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+(?=[A-Za-z0-9._~+/=-]*(?:\d|[._/+=])|[A-Za-z0-9._~+/=-]{20,})[^\s,;}"']+/;
-const STRICT_CRED_KV_RE =
-  /(["']?)\b(?:[A-Za-z0-9_-]{1,24}[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|jwt)\b\1\s*[:=]\s*(?:"[^"\s]{8,}"|'[^'\s]{8,}'|[^\s,;}\]&"']{8,})/i;
-const STRICT_ENV_ASSIGN_RE =
-  /\b(?:[A-Za-z0-9_-]{1,24}[_-])?(?:secret|password|passwd|pwd|token)\s*=\s*(?=[A-Za-z0-9._~+/=-]*(?:\d|[a-z][A-Z]|[_/+=]))[^\s,;}\]&"']{12,}/;
+const STRICT_AUTH_HEADER_CAPTURE_RE =
+  /(["']?)\b(?:Authorization|Proxy-Authorization|X-Api-Key|X-Subscription-Token)\b\1\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|(?:\b(?:Bearer|Basic|Digest|Token|ApiKey)\s+)?([^\s,;}\]]+))/gi;
+const STRICT_BEARER_CAPTURE_RE = /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+([^\s,;}"']+)/g;
+const STRICT_CRED_KV_CAPTURE_RE =
+  /(["']?)\b(?:[A-Za-z0-9_-]{1,24}[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|jwt|secret|password|passwd|pwd|token)\b\1\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s,;}\]&"']+))/gi;
+
+function looksLikeOpaqueSecretValue(rawVal) {
+  const val = String(rawVal ?? "").replace(/^["']|["']$/g, "");
+  if (!val || val.length < 12 || /\s/.test(val)) return false;
+  if (/^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}$/.test(val)) return true;
+  const hasDigit = /\d/.test(val);
+  const hasMixedCase = /[a-z]/.test(val) && /[A-Z]/.test(val);
+  const hasBase64Pad = /[A-Za-z0-9+/]{12,}={1,2}$/.test(val);
+  const hasTokenPunct = /[_/+=]/.test(val);
+  if ((hasMixedCase && hasDigit) || (hasBase64Pad && (hasMixedCase || hasDigit))) return true;
+  if (val.length >= 16) {
+    if (hasDigit && /[a-zA-Z]/.test(val) && !/^[a-z]+(?:-[a-z0-9]+)+$/.test(val)) return true;
+    if (hasMixedCase && hasTokenPunct) return true;
+  }
+  return false;
+}
 
 function isDistinctivePassword(pw) {
   if (!pw || pw.length < 12) return false;
@@ -185,12 +200,16 @@ function isDistinctivePassword(pw) {
 
 function collectConfiguredSecrets(env = {}) {
   const seen = new Set();
-  const addSecret = (raw) => {
+  const knownKeyVars = new Set([
+    ...BENCH_PROVIDER_ORDER.map((id) => BENCH_PROVIDERS[id].envVar),
+    ...EXTRA_SECRET_ENV_VARS,
+  ]);
+  const addSecret = (raw, { requireDistinctive = false } = {}) => {
     if (typeof raw !== "string") return;
     const val = raw.trim();
     if (!val || val.length < 6 || val === "true" || val === "false") return;
-    seen.add(val);
     if (val.includes("://")) {
+      seen.add(val);
       try {
         const parsed = new URL(val);
         if (parsed.password) {
@@ -205,18 +224,22 @@ function collectConfiguredSecrets(env = {}) {
       } catch {
         // ignore unparseable URL
       }
+      return;
     }
+    if (requireDistinctive) {
+      if (COMMON_DB_PASSWORDS.has(val.toLowerCase()) || !isDistinctivePassword(val)) return;
+    }
+    seen.add(val);
   };
-  for (const id of BENCH_PROVIDER_ORDER) {
-    addSecret(env?.[BENCH_PROVIDERS[id].envVar]);
-  }
-  for (const extra of EXTRA_SECRET_ENV_VARS) {
-    addSecret(env?.[extra]);
+  for (const k of knownKeyVars) {
+    addSecret(env?.[k], { requireDistinctive: false });
   }
   if (env && typeof env === "object") {
     for (const [k, v] of Object.entries(env)) {
-      if (SECRET_ENV_NAME_RE.test(k)) {
-        addSecret(v);
+      if (!knownKeyVars.has(k) && SECRET_ENV_NAME_RE.test(k)) {
+        // Require distinctive entropy on generic env-name matches so common local values like POSTGRES_PASSWORD=postgres
+        // never abort queries or redact ordinary words.
+        addSecret(v, { requireDistinctive: true });
       }
     }
   }
@@ -497,15 +520,39 @@ function hasStrictInlineSecret(str, secrets) {
     return true;
   }
   KNOWN_KEY_PREFIX_RE.lastIndex = 0;
-  AUTH_HEADER_RE.lastIndex = 0;
-  if (AUTH_HEADER_RE.test(str)) {
-    AUTH_HEADER_RE.lastIndex = 0;
-    return true;
+
+  // Check Auth headers, Bearer tokens, and credential KV assignments strictly for opaque token-like values
+  // so ordinary docs queries ("http bearer 401", "Authorization: Bearer header format", "jwt: authentication") pass.
+  let m;
+  STRICT_AUTH_HEADER_CAPTURE_RE.lastIndex = 0;
+  while ((m = STRICT_AUTH_HEADER_CAPTURE_RE.exec(str)) !== null) {
+    const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+    const tokenPart = val.replace(/^(?:Bearer|Basic|Digest|Token|ApiKey)\s+/i, "");
+    if (looksLikeOpaqueSecretValue(tokenPart)) {
+      STRICT_AUTH_HEADER_CAPTURE_RE.lastIndex = 0;
+      return true;
+    }
   }
-  AUTH_HEADER_RE.lastIndex = 0;
-  if (STRICT_BEARER_RE.test(str) || STRICT_CRED_KV_RE.test(str) || STRICT_ENV_ASSIGN_RE.test(str)) {
-    return true;
+  STRICT_AUTH_HEADER_CAPTURE_RE.lastIndex = 0;
+
+  STRICT_BEARER_CAPTURE_RE.lastIndex = 0;
+  while ((m = STRICT_BEARER_CAPTURE_RE.exec(str)) !== null) {
+    if (looksLikeOpaqueSecretValue(m[1])) {
+      STRICT_BEARER_CAPTURE_RE.lastIndex = 0;
+      return true;
+    }
   }
+  STRICT_BEARER_CAPTURE_RE.lastIndex = 0;
+
+  STRICT_CRED_KV_CAPTURE_RE.lastIndex = 0;
+  while ((m = STRICT_CRED_KV_CAPTURE_RE.exec(str)) !== null) {
+    const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+    if (looksLikeOpaqueSecretValue(val)) {
+      STRICT_CRED_KV_CAPTURE_RE.lastIndex = 0;
+      return true;
+    }
+  }
+  STRICT_CRED_KV_CAPTURE_RE.lastIndex = 0;
   return false;
 }
 
@@ -544,6 +591,18 @@ function uriContainsCredentials(rawUri, secrets, depth = 0) {
   if (parsed.hash && parsed.hash.length > 1) {
     const hashBody = parsed.hash.slice(1);
     if (uriPartContainsCredentials(hashBody, secrets, depth)) return true;
+    // Also inspect parameter-style fragments (e.g. `#key=...`, `#sig=...`, `#password=...`, `#/cb?token=...`).
+    const qIdx = hashBody.indexOf("?");
+    const fragParamStr = qIdx !== -1 ? hashBody.slice(qIdx + 1) : hashBody.includes("=") ? hashBody : "";
+    if (fragParamStr) {
+      const fragParams = new URLSearchParams(fragParamStr.replace(/&amp;/gi, "&"));
+      for (const [k, v] of fragParams.entries()) {
+        if (isSensitiveParamName(k) && v.trim()) return true;
+        if (uriPartContainsCredentials(k, secrets, depth) || uriPartContainsCredentials(v, secrets, depth)) {
+          return true;
+        }
+      }
+    }
   }
   if (parsed.pathname && parsed.pathname !== "/") {
     if (/\/\/[^/\s@]+@/.test(parsed.pathname)) return true;
@@ -1112,6 +1171,20 @@ export function sanitizeBenchDisplayText(rawText, env = process.env, maxLen = 24
   return sanitizeMarkupAndSecrets(rawText, collectConfiguredSecrets(env), maxLen, 4096);
 }
 
+export function sanitizeValidatedQueryDisplay(rawText, env = process.env, maxLen = 240) {
+  // Display helper for already-validated queries (--list): strips HTML, scrubs credential URIs, configured secrets,
+  // and known key prefixes without applying broad prose patterns to ordinary words like "Basic TypeScript".
+  const secrets = collectConfiguredSecrets(env);
+  const bounded = String(rawText ?? "").slice(0, 4096);
+  const tagStripped = stripKnownHtmlTags(bounded, 4096);
+  const withoutCredUris = sanitizeEmbeddedUris(tagStripped, secrets);
+  const clean = redactAllSecrets(withoutCredUris, secrets)
+    .replace(KNOWN_KEY_PREFIX_RE, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
+}
+
 export function validateBenchModel(rawModel, env = process.env) {
   const trimmed = String(rawModel ?? "").trim();
   if (!trimmed || trimmed.length > 128 || /\s/.test(trimmed) || trimmed.includes("://") || trimmed.includes("//")) {
@@ -1265,15 +1338,16 @@ function normalizeItems(items, limit, secrets = []) {
   // never promotes an out-of-cutoff item into the scored result set.
   const sliced = Array.isArray(items) ? items.slice(0, limit) : [];
   const normalized = [];
-  for (const item of sliced) {
+  for (let rankIdx = 0; rankIdx < sliced.length; rankIdx++) {
+    const item = sliced[rankIdx];
     if (!item || typeof item.url !== "string" || !item.url.trim()) continue;
     const safeUrl = sanitizeResultUrl(item.url, secrets);
     if (!safeUrl) continue;
     const title = sanitizeText(item.title || "", secrets, 500);
     const excerpt = sanitizeText(item.excerpt || "", secrets, MAX_BENCH_EXCERPT_CHARS);
-    // Keep tag-stripped pre-scrub text in a module-private WeakMap strictly for in-memory keyword assertions
-    // and excerpt-length metrics so ordinary prose (e.g. `password: scram-sha-256`) never false-fails assertions
-    // while reports, JSON output, spreads, inspect, and judge requests receive ONLY the scrubbed fields.
+    // Keep tag-stripped pre-scrub text and original 1-based rank in a module-private WeakMap strictly in memory
+    // so ordinary prose never false-fails assertions, judge sampling never promotes rank 6+ into top 5,
+    // and reports/JSON/spreads/inspect receive ONLY the scrubbed fields.
     const rawTitle = normalizePlainText(item.title || "", 500);
     const rawExcerpt = normalizePlainText(item.excerpt || "", MAX_BENCH_EXCERPT_CHARS);
     const entry = {
@@ -1288,6 +1362,7 @@ function normalizeItems(items, limit, secrets = []) {
     RAW_METRICS_MAP.set(entry, {
       corpus: `${rawTitle} ${rawExcerpt}`,
       excerptChars: rawExcerpt.length,
+      originalRank: rankIdx + 1,
     });
     normalized.push(entry);
   }
@@ -1625,7 +1700,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
   throw new Error(`Unsupported benchmark provider "${providerId}".`);
 }
 
-function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
+export function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
   const failures = [];
   const minResults = testCase.minResults ?? 1;
   if (results.length < minResults) {
@@ -1697,13 +1772,16 @@ function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
               : "non-string";
         failures.push(`Decision "${safeQKey}" expected choice "${safeExpectedChoice}", got "${safeChoice}".`);
       }
-      const noulVal = typeof ans.noul === "number" && Number.isFinite(ans.noul) ? ans.noul : null;
-      const scoreVal = typeof ans.score === "number" && Number.isFinite(ans.score) ? ans.score : null;
-      if (rule.minNoul !== undefined && !(noulVal !== null && noulVal >= rule.minNoul)) {
-        failures.push(`Decision "${safeQKey}" expected noul >= ${rule.minNoul}, got ${noulVal ?? "non-numeric"}.`);
+      const noulNumeric = typeof ans.noul === "number" && Number.isFinite(ans.noul) ? ans.noul : null;
+      const noulValid = noulNumeric !== null && noulNumeric >= 0 && noulNumeric <= 1 ? noulNumeric : null;
+      const noulDisplay =
+        noulNumeric === null ? "non-numeric" : noulValid === null ? `out-of-range (${noulNumeric})` : String(noulValid);
+      const scoreVal = typeof ans.score === "number" && Number.isFinite(ans.score) && ans.score >= 0 ? ans.score : null;
+      if (rule.minNoul !== undefined && !(noulValid !== null && noulValid >= rule.minNoul)) {
+        failures.push(`Decision "${safeQKey}" expected noul >= ${rule.minNoul}, got ${noulDisplay}.`);
       }
-      if (rule.maxNoul !== undefined && !(noulVal !== null && noulVal <= rule.maxNoul)) {
-        failures.push(`Decision "${safeQKey}" expected noul <= ${rule.maxNoul}, got ${noulVal ?? "non-numeric"}.`);
+      if (rule.maxNoul !== undefined && !(noulValid !== null && noulValid <= rule.maxNoul)) {
+        failures.push(`Decision "${safeQKey}" expected noul <= ${rule.maxNoul}, got ${noulDisplay}.`);
       }
       if (rule.minScore !== undefined && !(scoreVal !== null && scoreVal >= rule.minScore)) {
         failures.push(`Decision "${safeQKey}" expected score >= ${rule.minScore}, got ${scoreVal ?? "non-numeric"}.`);
@@ -1823,7 +1901,8 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
 
       if (judgingRequested && !errored) {
         try {
-          const sampled = results.slice(0, 5);
+          // Preserve original 1-based result ranks so an invalid entry at rank 1 never promotes rank 6+ into top-5 judge sampling.
+          const sampled = results.filter((r, idx) => (RAW_METRICS_MAP.get(r)?.originalRank ?? idx + 1) <= 5);
           const judgeEvalCase = {
             id: safeId,
             category: safeCategory,
