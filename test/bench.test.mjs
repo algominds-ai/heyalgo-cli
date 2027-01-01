@@ -988,7 +988,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     assert.ok(partialMd.includes("**PARTIAL** (1/2 cap)"), `expected PARTIAL (1/2 cap) in MD:\n${partialMd}`);
     assert.ok(partialHtml.includes("PARTIAL (1/2 cap)"));
     assert.ok(partialMd.includes("--providers exa --judge openai --api responses --model gpt-4.1-mini"));
-    assert.ok(partialMd.includes("<path/to/your-suite.json>"));
+    assert.ok(partialMd.includes("'./your-suite.json'"));
 
     // 23. Apostrophes in URI passwords, excerpt generic/KV/prefixed/quoted/dangling-param redaction, URLSearchParams punctuation key, and judge response sanitization
     const punctSecret = "sec~key!99(a)";
@@ -1735,6 +1735,108 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       // Partial core coverage after provider error annotates (1/2) in Markdown and HTML judge columns
       assert.ok(renderBenchMarkdown(mixReport).includes("**87/100** (1/2)"));
       assert.ok(renderBenchHtml(mixReport).includes("87/100 (1/2)"));
+
+      // 32. ENOENT missing-suite path scrubs configured keys & embedded URLs; falsy invalid modes fail before any fetch; `< b && kw >` comparison code preserved; identical --markdown/--html rejected; report paths & write errors redacted
+      const enoentSecret = ["enoent", "tok", "4242"].join("_");
+      const enoentCap = makeIo({ EXA_API_KEY: enoentSecret });
+      assert.equal(
+        await runCli(["bench", `https://u:enoentPass@host/${enoentSecret}.json`, "--list"], enoentCap.io),
+        1,
+      );
+      assert.equal((enoentCap.stdout + enoentCap.stderr).includes("enoentPass"), false);
+      assert.equal((enoentCap.stdout + enoentCap.stderr).includes(enoentSecret), false);
+
+      // Falsy invalid modes ("", null, false, 0) fail validation before ANY fetch
+      for (const badMode of ["", null, false, 0]) {
+        let badModeFetches = 0;
+        await assert.rejects(
+          () =>
+            runSearchBenchmark(
+              { name: "BadMode", cases: [{ id: "bm", mode: badMode, query: "test" }] },
+              { providers: ["serper"] },
+              {
+                env: { SERPER_API_KEY: "test_srp" },
+                fetchImpl: async () => {
+                  badModeFetches++;
+                  return new Response("{}", { status: 200 });
+                },
+              },
+            ),
+          /unsupported mode/,
+        );
+        assert.equal(badModeFetches, 0);
+      }
+
+      // Code comparison `if (a < b && streamable > 0)` must NOT be stripped as a `<b>` tag
+      const cmpReport = await runSearchBenchmark(
+        {
+          name: "CodeCmp",
+          cases: [{ id: "cmp", mode: "search", query: "streamable", expectedKeywords: ["streamable"] }],
+        },
+        { providers: ["serper"] },
+        {
+          env: { SERPER_API_KEY: "test_srp" },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                organic: [{ link: "https://example.org", title: "Code", snippet: "if (a < b && streamable > 0) return;" }],
+              }),
+              { status: 200 },
+            ),
+        },
+      );
+      assert.equal(cmpReport.allPassed, true);
+
+      // Identical --markdown and --html resolved paths are rejected before any fetch
+      let samePathFetches = 0;
+      const samePath = join(dirMeta, "same-out.md");
+      const samePathCap = makeIo(
+        { SERPER_API_KEY: "test_srp" },
+        async () => {
+          samePathFetches++;
+          return new Response("{}", { status: 200 });
+        },
+      );
+      assert.equal(
+        await runCli(["bench", "--providers", "serper", "--markdown", samePath, "--html", samePath], samePathCap.io),
+        1,
+      );
+      assert.equal(samePathFetches, 0);
+      assert.ok(samePathCap.stderr.includes("cannot resolve to the same file"));
+
+      // Configured secret in --markdown output filename is scrubbed from both successful JSON/CLI output and write-error output
+      const pathSecret = ["path", "out", "tok", "5151"].join("_");
+      const secretMdOut = join(dirMeta, `report-${pathSecret}.md`);
+      const okWriteSuite = join(dirMeta, "ok-write.json");
+      writeFileSync(okWriteSuite, JSON.stringify({ cases: [{ id: "ow1", mode: "search", query: "ok" }] }));
+      const secretWriteCap = makeIo(
+        { SERPER_API_KEY: pathSecret },
+        async () =>
+          new Response(JSON.stringify({ organic: [{ link: "https://example.org", title: "Ok", snippet: "ok" }] }), {
+            status: 200,
+          }),
+      );
+      assert.equal(
+        await runCli(["bench", okWriteSuite, "--providers", "serper", "--markdown", secretMdOut, "--json"], secretWriteCap.io),
+        0,
+      );
+      assert.equal((secretWriteCap.stdout + secretWriteCap.stderr).includes(pathSecret), false);
+
+      // Failing write error (parent is an existing regular file, so ENOTDIR) also scrubs pathSecret
+      const blockerFile = join(dirMeta, `blocker-${pathSecret}`);
+      writeFileSync(blockerFile, "x");
+      const failWriteCap = makeIo(
+        { SERPER_API_KEY: pathSecret },
+        async () =>
+          new Response(JSON.stringify({ organic: [{ link: "https://example.org", title: "Ok", snippet: "ok" }] }), {
+            status: 200,
+          }),
+      );
+      assert.equal(
+        await runCli(["bench", okWriteSuite, "--providers", "serper", "--markdown", join(blockerFile, "out.md"), "--json"], failWriteCap.io),
+        1,
+      );
+      assert.equal((failWriteCap.stdout + failWriteCap.stderr).includes(pathSecret), false);
     } finally {
       rmSync(dirMeta, { recursive: true, force: true });
     }

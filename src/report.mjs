@@ -438,7 +438,7 @@ export function renderBenchMarkdown(report, { generatedAt = new Date().toISOStri
   }
   const cmdParts = ["npx --yes github:algominds-ai/heyalgo-cli bench"];
   if (report?.repro?.customSuite) {
-    cmdParts.push("<path/to/your-suite.json>");
+    cmdParts.push("'./your-suite.json'");
   }
   if (providerIds.length > 0) {
     cmdParts.push(`--providers ${shellQuote(providerIds.join(","))}`);
@@ -460,7 +460,7 @@ export function renderBenchMarkdown(report, { generatedAt = new Date().toISOStri
     "## Reproduce Locally",
     "",
     "```bash",
-    ...(report?.repro?.customSuite ? ["# Replace <path/to/your-suite.json> with your custom benchmark suite file"] : []),
+    ...(report?.repro?.customSuite ? ["# Replace './your-suite.json' with your custom benchmark suite file"] : []),
     ...envExports,
     cmdParts.join(" "),
     "```",

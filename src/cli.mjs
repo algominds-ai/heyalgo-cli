@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { clearConfig, readConfig, resolveOrigin, writeConfig } from "./config.mjs";
 import {
@@ -2057,8 +2058,13 @@ async function cmdBench(positional, flags, io) {
         suitePath && /^(?:list|providers)$/i.test(suitePath.trim())
           ? " Did you mean `npx heyalgo bench --list`?"
           : " Omit the path to run the bundled suite.";
+      const safeDisplayPath = sanitizeBenchDisplayText(
+        suitePath ?? fileURLToPath(DEFAULT_BENCH_SUITE_URL),
+        io.env,
+        160,
+      );
       throw new Error(
-        `Benchmark suite file not found: "${suitePath ?? fileURLToPath(DEFAULT_BENCH_SUITE_URL)}".${listHint}`,
+        `Benchmark suite file not found: "${safeDisplayPath}".${listHint}`,
       );
     }
     const code = err && typeof err === "object" && typeof err.code === "string" ? ` (${err.code})` : "";
@@ -2106,8 +2112,8 @@ async function cmdBench(positional, flags, io) {
           io.env,
           120,
         ),
-        category: sanitizeBenchDisplayText(c.category || c.mode || "search", io.env, 120),
-        mode: c.mode || "search",
+        category: sanitizeBenchDisplayText(c.category || (c.mode === undefined ? "search" : c.mode), io.env, 120),
+        mode: c.mode === undefined ? "search" : c.mode,
         query: sanitizeBenchDisplayText(c.query, io.env, 240),
       })),
     };
@@ -2221,6 +2227,9 @@ async function cmdBench(positional, flags, io) {
   if (flags.html !== undefined && (!htmlPath || htmlPath.includes("\0"))) {
     throw new Error("Invalid --html path: must be a non-empty file path.");
   }
+  if (markdownPath && htmlPath && resolve(markdownPath) === resolve(htmlPath)) {
+    throw new Error("Invalid --html path: --markdown and --html cannot resolve to the same file.");
+  }
 
   const ctx = {
     env: io.env,
@@ -2257,13 +2266,16 @@ async function cmdBench(positional, flags, io) {
     report.reports = {};
     try {
       if (markdownPath) {
-        report.reports.markdown = writeReportFile(markdownPath, renderBenchMarkdown(report, { generatedAt }));
+        const writtenMd = writeReportFile(markdownPath, renderBenchMarkdown(report, { generatedAt }));
+        report.reports.markdown = sanitizeBenchDisplayText(writtenMd, io.env, 240);
       }
       if (htmlPath) {
-        report.reports.html = writeReportFile(htmlPath, renderBenchHtml(report, { generatedAt }));
+        const writtenHtml = writeReportFile(htmlPath, renderBenchHtml(report, { generatedAt }));
+        report.reports.html = sanitizeBenchDisplayText(writtenHtml, io.env, 240);
       }
     } catch (writeErr) {
-      reportWriteError = writeErr instanceof Error ? writeErr.message : String(writeErr);
+      const rawWriteErr = writeErr instanceof Error ? writeErr.message : String(writeErr);
+      reportWriteError = sanitizeBenchDisplayText(rawWriteErr, io.env, 240) || "Failed to write benchmark report.";
       report.reportWriteError = reportWriteError;
     }
   }

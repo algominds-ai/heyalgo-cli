@@ -435,7 +435,7 @@ function stripKnownHtmlTags(value) {
       if (closeIdx !== -1 && closeIdx - i <= 512) {
         const inner = bounded.slice(i + 1, closeIdx);
         if (!inner.includes("<")) {
-          const m = /^\/?\s*([a-z][a-z0-9]{0,15})(?:\s|\/|$)/i.exec(inner.trim());
+          const m = /^\/?([a-z][a-z0-9]{0,15})(?:\s|\/|$)/i.exec(inner);
           const tagName = m ? m[1].toLowerCase() : "";
           if (tagName && HTML_TAG_NAMES.has(tagName)) {
             // Only block tags emit a separating space; inline highlight tags (`<b>`, `<em>`, `<strong>`, `<mark>`, `<span>`)
@@ -744,8 +744,8 @@ export function validateBenchSuite(suite, ctx = {}) {
       throw new Error(`Duplicate benchmark case id "${safeId}".`);
     }
     seenIds.add(id);
-    const mode = c.mode || "search";
-    if (!VALID_CASE_MODES.has(mode)) {
+    const mode = c.mode === undefined ? "search" : c.mode;
+    if (typeof mode !== "string" || !VALID_CASE_MODES.has(mode)) {
       const safeMode = sanitizeErrorString(String(mode), secrets, 40) || "invalid";
       throw new Error(`${label} (${safeId}) has unsupported mode "${safeMode}". Use search, snapshot, or decide.`);
     }
@@ -848,7 +848,7 @@ function summarizeProviderCaseSupport(suite, providerId) {
   let capabilityQueries = 0;
   let unsupportedCases = 0;
   for (const c of suite.cases) {
-    const mode = c.mode || "search";
+    const mode = c.mode === undefined ? "search" : c.mode;
     if (mode === "search") {
       coreQueries++;
     } else if ((mode === "snapshot" && spec.capabilities.snapshot) || (mode === "decide" && spec.capabilities.decisions)) {
@@ -1030,7 +1030,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
   }
   const baseUrl = resolveProviderBaseUrl(providerId, env);
   const secrets = collectConfiguredSecrets(env);
-  const mode = testCase.mode || "search";
+  const mode = testCase.mode === undefined ? "search" : testCase.mode;
   const numResults = testCase.numResults ?? (mode === "decide" ? 6 : 5);
 
   if (mode === "snapshot" && !spec.capabilities.snapshot) {
@@ -1465,7 +1465,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
     for (let i = 0; i < suite.cases.length; i++) {
       const testCase = suite.cases[i];
       const rawId = typeof testCase.id === "string" && testCase.id.trim() ? testCase.id.trim() : `case-${i + 1}`;
-      const mode = testCase.mode || "search";
+      const mode = testCase.mode === undefined ? "search" : testCase.mode;
       const safeId = sanitizeMarkupAndSecrets(rawId, secrets, 120, 4096) || `case-${i + 1}`;
       const safeCategory = sanitizeMarkupAndSecrets(testCase.category || mode, secrets, 120, 4096) || mode;
       const started = now();
@@ -1708,8 +1708,8 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
     description: sanitizeMarkupAndSecrets(suite.description || "", secrets, 400, 4096),
     excerptNormalizationCapChars: MAX_BENCH_EXCERPT_CHARS,
     totalCases: suite.cases.length,
-    coreCaseCount: suite.cases.filter((c) => (c.mode || "search") === "search").length,
-    capabilityCaseCount: suite.cases.filter((c) => (c.mode || "search") !== "search").length,
+    coreCaseCount: suite.cases.filter((c) => (c.mode === undefined ? "search" : c.mode) === "search").length,
+    capabilityCaseCount: suite.cases.filter((c) => (c.mode === undefined ? "search" : c.mode) !== "search").length,
     providers: providerSummaries,
     totalJudgeFailed: totalJudgeFailedAcrossProviders,
     anyProviderUnevaluated,
