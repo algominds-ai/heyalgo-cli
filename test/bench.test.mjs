@@ -1225,6 +1225,92 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     assert.equal(r26.providers[0].cases[1].passed, false);
     assert.equal(r26.providers[0].cases[2].passed, false);
     assert.ok(r26.providers[0].cases[2].failures[0].includes("postgres://[REDACTED]@db.example/app"));
+
+    // 27. URL path token & nested-URI scrubbing, scheme-relative nested URLs, base URL query/fragment rejection, and in-memory keyword matching on scrubbed prose
+    let judgeUrls27 = [];
+    let judgeSnips27 = [];
+    const r27 = await runSearchBenchmark(
+      {
+        name: "PathRelAndProseKw",
+        cases: [
+          {
+            id: "prk1",
+            mode: "search",
+            query: "postgres auth",
+            numResults: 3,
+            expectedKeywords: ["scram-sha-256"],
+          },
+        ],
+      },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                {
+                  link: "https://example.org/download/sk-pathTokenSecret123456",
+                  title: "Path Token",
+                  snippet: "Postgres config uses password: scram-sha-256 in pg_hba.conf",
+                },
+                {
+                  link: "https://example.org/redirect?next=%2F%2Falice%3AschemeRelPass%40internal.example%2F",
+                  title: "Scheme Relative",
+                  snippet: "redirect",
+                },
+                {
+                  link: "https://example.org/proxy/https%3A%2F%2Fbob%3ApathNestedPass%40db.internal%2F",
+                  title: "Nested Path URI",
+                  snippet: "proxy",
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        judgeCase: async ({ sampleUrls, sampleSnippets }) => {
+          judgeUrls27 = sampleUrls;
+          judgeSnips27 = sampleSnippets;
+          return { overall: 90, relevance: 90, freshness: 90, actionability: 90, rationale: "ok" };
+        },
+      },
+    );
+    assert.equal(r27.allPassed, true, "keyword scram-sha-256 must pass even when scrubbed from judge snippets");
+    assert.equal(judgeSnips27[0].includes("scram-sha-256"), false, "judge snippet must remain scrubbed");
+    const dump27 =
+      JSON.stringify(r27) +
+      judgeUrls27.map((u) => {
+        try {
+          return `${u} ${decodeURIComponent(u)}`;
+        } catch {
+          return u;
+        }
+      }).join(" ") +
+      judgeSnips27.join(" ");
+    for (const leaked of ["sk-pathTokenSecret123456", "schemeRelPass", "pathNestedPass"]) {
+      assert.equal(dump27.includes(leaked), false, `must not leak ${leaked}`);
+    }
+
+    // Base URLs with query strings or fragments are rejected in BOTH --dry-run and live runs before any fetch
+    let fetchedBadBase = false;
+    const dryBadFrag = makeIo({
+      BRAVE_API_KEY: "test_brv",
+      BRAVE_BASE_URL: "https://proxy.example/api#section",
+    });
+    assert.equal(await runCli(["bench", "--providers", "brave", "--dry-run", "--json"], dryBadFrag.io), 0);
+    const dryBadFragJson = JSON.parse(dryBadFrag.stdout);
+    assert.equal(dryBadFragJson.ready, false);
+    assert.ok(dryBadFragJson.invalidEndpoints.some((e) => e.includes("query strings and fragments")));
+
+    const liveBadQuery = makeIo(
+      { TAVILY_API_KEY: "test_tav", TAVILY_BASE_URL: "https://proxy.example/api?foo=1" },
+      async () => {
+        fetchedBadBase = true;
+        return new Response("{}", { status: 200 });
+      },
+    );
+    assert.equal(await runCli(["bench", "--providers", "tavily"], liveBadQuery.io), 1);
+    assert.equal(fetchedBadBase, false, "must reject query-bearing base URL before fetching");
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {

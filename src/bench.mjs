@@ -8,6 +8,7 @@ export const MAX_BENCH_EXCERPT_CHARS = 2_000;
 const VALID_CASE_MODES = new Set(["search", "snapshot", "decide"]);
 const VALID_DECISION_RULE_KEYS = new Set(["choice", "minNoul", "maxNoul", "minScore", "maxScore"]);
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const RAW_METRICS_SYM = Symbol("benchRawMetrics");
 
 export const BENCH_PROVIDER_ORDER = ["exa", "tavily", "brave", "serper", "firecrawl", "perplexity"];
 
@@ -170,7 +171,13 @@ function sanitizeQueryParamValue(val, secrets, depth) {
   const candidate = String(val ?? "");
   let decodedForNested = candidate;
   EMBEDDED_URI_START_RE.lastIndex = 0;
-  if (!EMBEDDED_URI_START_RE.test(decodedForNested) && /%3a%2f%2f/i.test(decodedForNested)) {
+  const hasExplicitScheme = EMBEDDED_URI_START_RE.test(decodedForNested);
+  EMBEDDED_URI_START_RE.lastIndex = 0;
+  if (
+    !hasExplicitScheme &&
+    !/^\s*\/\//.test(decodedForNested) &&
+    (/%3a%2f%2f/i.test(decodedForNested) || /^\s*%2f%2f/i.test(decodedForNested))
+  ) {
     try {
       decodedForNested = decodeURIComponent(decodedForNested);
     } catch {
@@ -191,6 +198,21 @@ function sanitizeQueryParamValue(val, secrets, depth) {
     );
   }
   EMBEDDED_URI_START_RE.lastIndex = 0;
+  // Scheme-relative nested URLs (e.g. //alice:pass@internal.example/ or //[::1]/doc?token=...)
+  if (/^\s*\/\//.test(decodedForNested)) {
+    if (depth >= 2) return "[REDACTED_URL]";
+    const trimmedRel = decodedForNested.trim();
+    const asHttps = sanitizeParsedUri(`https:${trimmedRel}`, secrets, {
+      httpOnly: false,
+      depth: depth + 1,
+    });
+    if (!asHttps) return "[REDACTED_URL]";
+    const restored = asHttps.replace(/^https:/i, "");
+    return scrubGenericSecrets(redactAllSecrets(restored, secrets));
+  }
+  if (/(?:^|[\s"'(\[])\/\/[^\s"'<>|]*@/.test(decodedForNested)) {
+    return "[REDACTED_URL]";
+  }
   return scrubGenericSecrets(redactAllSecrets(candidate, secrets));
 }
 
@@ -212,6 +234,35 @@ function sanitizeParsedUri(rawUri, secrets, { httpOnly = false, depth = 0 } = {}
   parsed.username = "";
   parsed.password = "";
   parsed.hash = "";
+  if (parsed.pathname && parsed.pathname !== "/") {
+    let workingPath = parsed.pathname;
+    EMBEDDED_URI_START_RE.lastIndex = 0;
+    if (EMBEDDED_URI_START_RE.test(workingPath)) {
+      EMBEDDED_URI_START_RE.lastIndex = 0;
+      workingPath = depth >= 2 ? "/[REDACTED_URL]" : sanitizeEmbeddedUris(workingPath, secrets, depth + 1);
+    } else {
+      EMBEDDED_URI_START_RE.lastIndex = 0;
+    }
+    if (/(?:^|\/)\/\/[^/\s]*@/.test(workingPath)) {
+      workingPath = "/[REDACTED_URL]";
+    }
+    const cleanSegments = workingPath.split("/").map((seg) => {
+      if (!seg) return seg;
+      let decoded = seg;
+      let decodeFailed = false;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        decodeFailed = true;
+      }
+      const cleaned = sanitizeQueryParamValue(decoded, secrets, depth);
+      if (decodeFailed) {
+        return cleaned !== seg ? encodeURIComponent(cleaned) : seg;
+      }
+      return cleaned !== decoded ? encodeURIComponent(cleaned) : seg;
+    });
+    parsed.pathname = cleanSegments.join("/");
+  }
   if (parsed.search) {
     // Rebuild query parameters in a single O(n) pass, redacting secrets and nested credential-bearing URIs before re-encoding.
     const rebuilt = new URLSearchParams();
@@ -349,6 +400,12 @@ function stripKnownHtmlTags(value) {
   return out.replace(/\s+/g, " ").trim();
 }
 
+function normalizePlainText(rawText, maxLen = MAX_BENCH_EXCERPT_CHARS) {
+  const boundedForScan = String(rawText ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 8);
+  const clean = stripKnownHtmlTags(boundedForScan).replace(/\s+/g, " ").trim();
+  return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
+}
+
 function sanitizeText(rawText, secrets, maxLen = MAX_BENCH_EXCERPT_CHARS) {
   // Strip known HTML highlight tags FIRST so markup cannot split or cloak tokens/keys, then sanitize URIs and secrets BEFORE truncation.
   const boundedForScan = String(rawText ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 8);
@@ -432,6 +489,9 @@ function validateBaseUrl(rawUrl, envName) {
   const isLocal = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal)) {
     throw new Error(`Invalid ${envName}: only https:// endpoints are allowed (got "${parsed.protocol}").`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`Invalid ${envName}: query strings and fragments are not allowed in base URLs.`);
   }
   return parsed.toString().replace(/\/+$/, "");
 }
@@ -674,7 +734,15 @@ export function validateSafeJudgeConfig(gateway, env = process.env, { requireKey
       ? { ...env, NEON_AI_GATEWAY_KEY: env?.NEON_AI_GATEWAY_KEY?.trim() || "probe" }
       : { ...env, OPENAI_API_KEY: env?.OPENAI_API_KEY?.trim() || "probe" };
   try {
-    return resolveAiProviderConfig(effGateway, probeEnv);
+    const cfg = resolveAiProviderConfig(effGateway, probeEnv);
+    if (cfg?.baseUrl) {
+      const parsed = new URL(cfg.baseUrl);
+      if (parsed.search || parsed.hash) {
+        const envName = effGateway === "neon" ? "NEON_AI_GATEWAY_URL" : "OPENAI_BASE_URL";
+        throw new Error(`Invalid ${envName}: query strings and fragments are not allowed in base URLs.`);
+      }
+    }
+    return cfg;
   } catch (err) {
     const envName = effGateway === "neon" ? "NEON_AI_GATEWAY_URL" : "OPENAI_BASE_URL";
     const rawErr = err instanceof Error ? err.message : String(err);
@@ -826,7 +894,12 @@ function normalizeItems(items, limit, secrets = []) {
     if (!safeUrl) continue;
     const title = sanitizeText(item.title || "", secrets, 500);
     const excerpt = sanitizeText(item.excerpt || "", secrets, MAX_BENCH_EXCERPT_CHARS);
-    normalized.push({
+    // Keep tag-stripped pre-scrub text in a non-enumerable Symbol strictly for in-memory keyword assertions
+    // and excerpt-length metrics so ordinary prose (e.g. `password: scram-sha-256`) never false-fails assertions
+    // while reports, JSON output, and judge requests receive ONLY the scrubbed fields.
+    const rawTitle = normalizePlainText(item.title || "", 500);
+    const rawExcerpt = normalizePlainText(item.excerpt || "", MAX_BENCH_EXCERPT_CHARS);
+    const entry = {
       url: safeUrl,
       title,
       excerpt,
@@ -834,7 +907,12 @@ function normalizeItems(items, limit, secrets = []) {
         typeof item.publishedDate === "string" && item.publishedDate.trim()
           ? sanitizeText(item.publishedDate.trim(), secrets, 64)
           : null,
-    });
+    };
+    entry[RAW_METRICS_SYM] = {
+      corpus: `${rawTitle} ${safeUrl} ${rawExcerpt}`,
+      excerptChars: rawExcerpt.length,
+    };
+    normalized.push(entry);
   }
   return normalized;
 }
@@ -1203,7 +1281,7 @@ function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
   let keywordMatched = null;
   if (Array.isArray(testCase.expectedKeywords) && testCase.expectedKeywords.length > 0) {
     const corpus = results
-      .map((r) => `${r.title} ${r.url} ${r.excerpt}`)
+      .map((r) => r[RAW_METRICS_SYM]?.corpus ?? `${r.title} ${r.url} ${r.excerpt}`)
       .join("\n")
       .toLowerCase();
     let allKw = true;
@@ -1327,7 +1405,10 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
         : evaluateCaseAssertions(testCase, results, outcome?.answers, secrets);
       const failures = evalMetrics.failures;
       const passed = failures.length === 0;
-      const totalExcerptChars = results.reduce((sum, r) => sum + (r.excerpt?.length || 0), 0);
+      const totalExcerptChars = results.reduce(
+        (sum, r) => sum + (r[RAW_METRICS_SYM]?.excerptChars ?? (r.excerpt?.length || 0)),
+        0,
+      );
       const avgExcerptChars = results.length ? Math.round(totalExcerptChars / results.length) : 0;
 
       const entry = {
