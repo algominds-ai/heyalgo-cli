@@ -12,7 +12,7 @@ Instructions for OpenAI Codex CLI, Claude Code, and coding agents in this reposi
 
 \`\`\`bash
 # Run deterministic + OpenAI Responses API LLM-as-Judge evals
-npx heyalgo exa eval .codex/eval-suite.json --judge openai --markdown eval-scorecard.md
+npx --yes github:algominds-ai/heyalgo-cli exa eval .codex/eval-suite.json --judge openai --markdown eval-scorecard.md
 \`\`\`
 `;
 

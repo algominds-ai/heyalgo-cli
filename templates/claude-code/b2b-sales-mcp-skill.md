@@ -11,7 +11,7 @@ Use the hosted HeyAlgo Streamable HTTP MCP server (`https://app.heyalgo.ai/api/m
 ```bash
 claude mcp add --transport http heyalgo https://app.heyalgo.ai/api/mcp
 ```
-Or run `npx heyalgo login` to authenticate and auto-configure Claude Code, Cursor, and Codex.
+Or run `npx --yes github:algominds-ai/heyalgo-cli login` to authenticate and auto-configure Claude Code, Cursor, and Codex.
 
 ## Workflow
 1. **Load workspace context:** Call `list_workspaces`, `get_knowledge_base`, and `list_accounts` to verify connected sending channels.

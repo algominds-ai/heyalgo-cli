@@ -79,7 +79,7 @@ export async function mcpRpc(endpoint, token, method, params = {}) {
   });
 
   if (res.status === 401) {
-    throw new Error("Not authenticated. Run `npx heyalgo login` first.");
+    throw new Error("Not authenticated. Run `npx --yes github:algominds-ai/heyalgo-cli login` first.");
   }
 
   const text = await res.text();

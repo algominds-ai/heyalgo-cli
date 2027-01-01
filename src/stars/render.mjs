@@ -104,7 +104,7 @@ export function buildStarsReport({
     profiles: filtered,
     stargazers: filtered,
     nextSteps: {
-      cliLogin: "npx heyalgo login",
+      cliLogin: "npx --yes github:algominds-ai/heyalgo-cli login",
       openSourceProgram: HEYALGO_OSS_CLI_URL,
     },
   };
@@ -166,7 +166,7 @@ export function renderStarsTable(report) {
 
   lines.push("");
   lines.push("Privacy note: public GitHub profile metadata only (no emails queried or exported).");
-  lines.push(`Next: run \`npx heyalgo login\` or learn about HeyAlgo for Open Source at ${HEYALGO_OSS_CLI_URL}`);
+  lines.push(`Next: run \`npx --yes github:algominds-ai/heyalgo-cli login\` or learn about HeyAlgo for Open Source at ${HEYALGO_OSS_CLI_URL}`);
   lines.push("");
   return lines.join("\n");
 }
@@ -242,7 +242,7 @@ export function renderStarsMarkdown(report) {
   }
 
   lines.push("");
-  lines.push(`> Warm community signal monitor by \`heyalgo-cli\` (no emails queried or exported). Run \`npx heyalgo login\` or learn about HeyAlgo for Open Source at ${HEYALGO_OSS_CLI_URL}.`);
+  lines.push(`> Warm community signal monitor by \`heyalgo-cli\` (no emails queried or exported). Run \`npx --yes github:algominds-ai/heyalgo-cli login\` or learn about HeyAlgo for Open Source at ${HEYALGO_OSS_CLI_URL}.`);
   lines.push("");
   return lines.join("\n");
 }

@@ -487,7 +487,7 @@ describe("heyalgo CLI", () => {
     const detailIo = captureIo(env);
     assert.equal(await runCli(["play", "pricing-page-buyers"], detailIo), 0);
     assert.match(detailIo.readOut(), /Pricing Page Buyers/);
-    assert.match(detailIo.readOut(), /npx heyalgo login/);
+    assert.match(detailIo.readOut(), /npx --yes github:algominds-ai\/heyalgo-cli login/);
 
     const missingIo = captureIo(env);
     assert.equal(await runCli(["play", "missing-slug"], missingIo), 1);
