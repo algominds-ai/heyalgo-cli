@@ -113,13 +113,18 @@ const SENSITIVE_QUERY_PARAM_RE =
 // Scheme opener matcher (no leading \b so _https://... matches; up to 32-char DSN schemes like postgresql+psycopg2://;
 // supports standard :// and JSON-escaped :\/\/). Actual URI extent is scanned linearly in sanitizeEmbeddedUris.
 const EMBEDDED_URI_START_RE = /[a-z][a-z0-9+.-]{1,31}:(?:\/\/|\\\/\\\/)/gi;
-const URI_STOP_CHARS = new Set([" ", "\t", "\r", "\n", '"', "'", "<", ">", "|"]);
+const URI_STOP_CHARS = new Set([" ", "\t", "\r", "\n", '"', "<", ">", "|"]);
 const TRAILING_PUNCT_CHARS = new Set([",", ".", ";", ":", "!", "?", "`", "*"]);
-const BEARER_OR_AUTH_RE = /\b(Bearer|Basic|Token)\s+[^\s,;}"']+/gi;
 const AUTH_HEADER_RE =
-  /\b(Authorization|Proxy-Authorization|X-Api-Key|X-Subscription-Token)\s*[:=]\s*(?:"[^"]*"|'[^']*'|(?:\b(?:Bearer|Basic|Digest|Token|ApiKey)\s+)?[^\s,;}\]]+)/gi;
+  /(["']?)\b(Authorization|Proxy-Authorization|X-Api-Key|X-Subscription-Token)\b\1\s*[:=]\s*(?:"[^"]*"|'[^']*'|(?:\b(?:Bearer|Basic|Digest|Token|ApiKey)\s+)?[^\s,;}\]]+)/gi;
+// Case-sensitive regexes so `[a-z][A-Z]` detects genuine mixed-case tokens/base64 without matching ordinary lowercase words.
+const BEARER_SCHEME_RE =
+  /\b([Bb][Ee][Aa][Rr][Ee][Rr])\s+(?=[A-Za-z0-9._~+/=-]*(?:\d|[a-z][A-Z]|[_./+=-])|[A-Za-z0-9._~+/=-]{12,})[^\s,;}"']+/g;
+const AUTH_SCHEME_TOKEN_RE =
+  /\b(Basic|basic|BASIC|Token|token|TOKEN)\s+(?=[A-Za-z0-9._~+/=-]*(?:\d|[a-z][A-Z]|[_/+=-])|[A-Za-z0-9._~+/=-]{16,})[A-Za-z0-9._~+/=-]+/g;
 const SENSITIVE_KV_RE =
-  /(["']?)\b(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|password|passwd|pwd|secret|token|jwt|credential)\b\1\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+  /(["']?)\b((?:[A-Za-z0-9_-]{1,24}[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|password|passwd|pwd|secret|token|jwt|credential)(?:[_-][A-Za-z0-9]{1,12})?)\b\1\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]&]+)/gi;
+const DANGLING_QUERY_PARAM_RE = /([?&]|&amp;)([A-Za-z0-9_.-]{1,64})=([^\s"'<>|&#]+)/gi;
 const KNOWN_KEY_PREFIX_RE =
   /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|fc-[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,}|pplx-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{12,})\b/g;
 const HTML_TAG_NAMES = new Set([
@@ -180,10 +185,12 @@ function sanitizeParsedUri(rawUri, secrets, { httpOnly = false } = {}) {
   parsed.password = "";
   parsed.hash = "";
   if (parsed.search) {
-    // Rebuild query parameters in a single O(n) pass and assign once to avoid quadratic URLSearchParams mutations.
+    // Rebuild query parameters in a single O(n) pass and redact decoded keys/values before URLSearchParams re-encodes them.
     const rebuilt = new URLSearchParams();
     for (const [key, val] of parsed.searchParams.entries()) {
-      rebuilt.append(key, isSensitiveParamName(key) ? "REDACTED" : val);
+      const safeKey = redactAllSecrets(key, secrets);
+      const safeVal = isSensitiveParamName(key) ? "REDACTED" : redactAllSecrets(val, secrets);
+      rebuilt.append(safeKey, safeVal);
     }
     parsed.search = rebuilt.toString();
   }
@@ -199,12 +206,20 @@ function sanitizeResultUrl(rawUrl, secrets) {
 }
 
 function findAuthorityAtIndex(str, fromIdx) {
-  // Single linear scan up to authority end so unbalanced `)` / `]` checks inside the URI scanner are O(1).
+  // Single linear scan up to authority end so unbalanced `)` / `]` and apostrophe checks in the URI scanner are O(1).
   let lastAt = -1;
   for (let i = fromIdx; i < str.length; i++) {
     const ch = str[i];
     if (ch === "@") {
       lastAt = i;
+      continue;
+    }
+    if (ch === "'") {
+      // Stop on a closing quote followed by separator/whitespace/EOF, but keep scanning through apostrophes inside userinfo.
+      const next = str[i + 1];
+      if (next === undefined || next === "," || next === ";" || URI_STOP_CHARS.has(next)) {
+        break;
+      }
       continue;
     }
     if (
@@ -244,6 +259,7 @@ function sanitizeEmbeddedUris(text, secrets) {
     while (end < str.length) {
       const ch = str[end];
       if (URI_STOP_CHARS.has(ch)) break;
+      if (ch === "'" && end >= authorityAtIdx) break;
       if (ch === "(") {
         openParen++;
       } else if (ch === ")") {
@@ -277,10 +293,14 @@ function sanitizeEmbeddedUris(text, secrets) {
 
 function scrubGenericSecrets(text) {
   return String(text ?? "")
-    .replace(BEARER_OR_AUTH_RE, "$1 [REDACTED]")
-    .replace(AUTH_HEADER_RE, "$1: [REDACTED]")
+    .replace(AUTH_HEADER_RE, "$2: [REDACTED]")
+    .replace(BEARER_SCHEME_RE, "$1 [REDACTED]")
+    .replace(AUTH_SCHEME_TOKEN_RE, "$1 [REDACTED]")
     .replace(SENSITIVE_KV_RE, "$2=[REDACTED]")
-    .replace(KNOWN_KEY_PREFIX_RE, "[REDACTED]");
+    .replace(KNOWN_KEY_PREFIX_RE, "[REDACTED]")
+    .replace(DANGLING_QUERY_PARAM_RE, (full, sep, name) =>
+      isSensitiveParamName(name) ? `${sep}${name}=REDACTED` : full,
+    );
 }
 
 function stripKnownHtmlTags(value) {
@@ -309,11 +329,12 @@ function stripKnownHtmlTags(value) {
 }
 
 function sanitizeText(rawText, secrets, maxLen = MAX_BENCH_EXCERPT_CHARS) {
-  // Sanitize embedded URIs/connection strings and configured secrets BEFORE truncation.
+  // Sanitize embedded URIs/connection strings, configured keys, and generic auth/KV credentials BEFORE truncation.
   const boundedForScan = String(rawText ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 8);
   const withoutCredUris = sanitizeEmbeddedUris(boundedForScan, secrets);
   const redacted = redactAllSecrets(withoutCredUris, secrets);
-  const clean = stripKnownHtmlTags(redacted);
+  const withoutGenericSecrets = scrubGenericSecrets(redacted);
+  const clean = stripKnownHtmlTags(withoutGenericSecrets);
   return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
 }
 
@@ -1308,18 +1329,33 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
             sampleSnippets: sampled.map((r) => r.excerpt.slice(0, 240)),
             deterministicPassed: passed,
           });
-          if (
-            !isPlainObject(judged) ||
-            typeof judged.overall !== "number" ||
-            !Number.isFinite(judged.overall) ||
-            judged.overall < 0 ||
-            judged.overall > 100
-          ) {
+          const isValidScore = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
+          if (!isPlainObject(judged) || !isValidScore(judged.overall)) {
             entry.judge = {
               error: "Judge returned an invalid or incomplete overall score (expected finite 0-100).",
             };
           } else {
-            entry.judge = judged;
+            // Allowlist and sanitize persisted judge fields so raw extra properties or echoed secrets never reach output.
+            entry.judge = {
+              ...(typeof judged.provider === "string" && judged.provider.trim()
+                ? { provider: sanitizeErrorString(judged.provider, secrets, 60) }
+                : {}),
+              ...(typeof judged.api === "string" && judged.api.trim()
+                ? { api: sanitizeErrorString(judged.api, secrets, 40) }
+                : {}),
+              ...(typeof judged.model === "string" && judged.model.trim()
+                ? { model: sanitizeErrorString(judged.model, secrets, 100) }
+                : {}),
+              overall: Number(judged.overall.toFixed(1)),
+              ...(isValidScore(judged.relevance) ? { relevance: Number(judged.relevance.toFixed(1)) } : {}),
+              ...(isValidScore(judged.freshness) ? { freshness: Number(judged.freshness.toFixed(1)) } : {}),
+              ...(isValidScore(judged.actionability)
+                ? { actionability: Number(judged.actionability.toFixed(1)) }
+                : {}),
+              ...(typeof judged.rationale === "string" && judged.rationale.trim()
+                ? { rationale: sanitizeErrorString(judged.rationale, secrets, 400) }
+                : {}),
+            };
           }
         } catch (judgeErr) {
           const rawMsg = judgeErr instanceof Error ? judgeErr.message : String(judgeErr ?? "");
@@ -1362,7 +1398,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       ? Math.round(coreExcerptSamples.reduce((a, b) => a + b, 0) / coreExcerptSamples.length)
       : 0;
 
-    const coreJudgeExpected = judgingRequested ? coreCases.length : 0;
+    const coreJudgeExpected = judgingRequested ? coreCases.filter((c) => !c.errored).length : 0;
     const coreJudgeScores = coreCases
       .map((c) => c.judge?.overall)
       .filter((n) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100);

@@ -967,6 +967,114 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     assert.ok(partialHtml.includes("PARTIAL (1/2 cap)"));
     assert.ok(partialMd.includes("--providers exa --judge openai --api responses --model gpt-4.1-mini"));
     assert.ok(partialMd.includes("<path/to/your-suite.json>"));
+
+    // 23. Apostrophes in URI passwords, excerpt generic/KV/prefixed/quoted/dangling-param redaction, URLSearchParams punctuation key, and judge response sanitization
+    const punctSecret = "sec~key!99(a)";
+    let capturedSnippets23 = [];
+    const r23 = await runSearchBenchmark(
+      { name: "ExcerptsAndJudgeSanitize", cases: [{ id: "ej1", mode: "search", query: "test", numResults: 2 }] },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: punctSecret },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                {
+                  link: `https://example.com/p?note=${encodeURIComponent(punctSecret)}&ok=1`,
+                  title: "Doc",
+                  snippet:
+                    "db postgres://user:pa'ssWord9@db.example/prod and Authorization: Bearer excerptBearer99 provider_api_key=prefixedSec1 \"x-api-key\":\"quotedHdr2\" https://x.example/?filter=a|b&access_token=pipeTok3 )&key=parenTok4",
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        judgeCase: async ({ sampleSnippets }) => {
+          capturedSnippets23 = sampleSnippets;
+          return {
+            provider: "openai",
+            api: "responses",
+            model: "gpt-4.1-mini",
+            overall: 91,
+            relevance: 92,
+            freshness: 90,
+            actionability: 91,
+            rationale:
+              "Good results, echoed postgres://ops:judgeRatPass@db.internal/app and Authorization: Bearer judgeRatBearer",
+            leakedExtraField: "mustNotPersistExtraSecret",
+          };
+        },
+      },
+    );
+    const dump23 = JSON.stringify(r23) + capturedSnippets23.join(" ");
+    for (const leaked of [
+      punctSecret,
+      "sec%7Ekey%2199",
+      "pa'ssWord9",
+      "excerptBearer99",
+      "prefixedSec1",
+      "quotedHdr2",
+      "pipeTok3",
+      "parenTok4",
+      "judgeRatPass",
+      "judgeRatBearer",
+      "mustNotPersistExtraSecret",
+      "leakedExtraField",
+    ]) {
+      assert.equal(dump23.includes(leaked), false, `must not leak ${leaked}`);
+    }
+    assert.equal(r23.providers[0].cases[0].judge.overall, 91);
+
+    // 24. Ordinary diagnostic prose ("Invalid token provided", "Basic plan does not include search") is preserved while apostrophe passwords in error bodies are scrubbed
+    const proseErr = await runSearchBenchmark(
+      { name: "ProseErr", cases: [{ id: "pe1", mode: "search", query: "test" }] },
+      { providers: ["tavily"] },
+      {
+        env: { TAVILY_API_KEY: "test_tav" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              message:
+                "Invalid token provided. Basic plan does not include search. Failed on postgres://u:errApo'strophe@db.example/app",
+            }),
+            { status: 403 },
+          ),
+      },
+    );
+    const proseMsg = proseErr.providers[0].cases[0].failures[0];
+    assert.ok(proseMsg.includes("Invalid token provided"), `preserved prose got: ${proseMsg}`);
+    assert.ok(proseMsg.includes("Basic plan does not include search"), `preserved prose got: ${proseMsg}`);
+    assert.equal(proseMsg.includes("errApo'strophe"), false);
+
+    // 25. Mixed provider-error + graded core run keeps coreJudgeExpected consistent with judgeExpectedCount
+    let mixCalls = 0;
+    const mixReport = await runSearchBenchmark(
+      {
+        name: "MixJudge",
+        cases: [
+          { id: "m1", mode: "search", query: "first" },
+          { id: "m2", mode: "search", query: "second" },
+        ],
+      },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () => {
+          mixCalls++;
+          if (mixCalls === 1) return new Response("upstream timeout", { status: 504 });
+          return new Response(
+            JSON.stringify({ organic: [{ link: "https://example.com", title: "Ok", snippet: "ok" }] }),
+            { status: 200 },
+          );
+        },
+        judgeCase: async () => ({ overall: 87, relevance: 87, freshness: 87, actionability: 87, rationale: "ok" }),
+      },
+    );
+    assert.equal(mixReport.providers[0].coreJudgeGraded, 1);
+    assert.equal(mixReport.providers[0].coreJudgeExpected, 1);
+    assert.equal(mixReport.providers[0].judgeExpectedCount, 1);
+    assert.equal(mixReport.providers[0].coreJudgeFailedCount, 0);
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {
