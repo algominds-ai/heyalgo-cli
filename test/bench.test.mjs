@@ -1311,6 +1311,123 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     );
     assert.equal(await runCli(["bench", "--providers", "tavily"], liveBadQuery.io), 1);
     assert.equal(fetchedBadBase, false, "must reject query-bearing base URL before fetching");
+
+    // 28. Query parameter name scrubbing, scheme-relative credentials in excerpts/errors/judge rationale, empty `?`/`#` base URLs, ordinary slugs (`fc-barcelona`, `sk-learn-tutorial`), non-empty path `//user:pass@`, and opaque `jdbc:`/`view-source:` URIs
+    let judgeUrls28 = [];
+    let judgeSnips28 = [];
+    const r28 = await runSearchBenchmark(
+      { name: "Round5Hardening", cases: [{ id: "r5", mode: "search", query: "test", numResults: 5 }] },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                {
+                  link: "https://example.org/download?sk-queryKeySecret123456=1&https%3A%2F%2Falice%3AqKeyPass%40host.internal=2",
+                  title: "Query Key",
+                  snippet: "Mirror: //alice:excerptRelPass@internal.example/docs and //TODO comment",
+                },
+                {
+                  link: "https://example.org/fc-barcelona/sk-learn-tutorial",
+                  title: "Normal Slugs",
+                  snippet: "Football club fc-barcelona and sk-learn-tutorial guide",
+                },
+                {
+                  link: "https://example.org/redirect//alice:pathSegRelPass@internal.example/doc",
+                  title: "Path Double Slash",
+                  snippet: "redirect",
+                },
+                {
+                  link: "https://example.org/?dsn=jdbc:postgresql://alice:jdbcSecretPass@db.example/app&src=view-source:https://bob:viewSrcPass@site.example/",
+                  title: "Opaque Nested",
+                  snippet: "opaque",
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        judgeCase: async ({ sampleUrls, sampleSnippets }) => {
+          judgeUrls28 = sampleUrls;
+          judgeSnips28 = sampleSnippets;
+          return {
+            overall: 90,
+            relevance: 90,
+            freshness: 90,
+            actionability: 90,
+            rationale: "Mirror //bob:judgeRelPass@internal.example/ok looks good",
+          };
+        },
+      },
+    );
+    const errRel28 = await runSearchBenchmark(
+      { name: "ErrRel28", cases: [{ id: "er28", mode: "search", query: "test" }] },
+      { providers: ["tavily"] },
+      {
+        env: { TAVILY_API_KEY: "test_tav" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ message: "Upstream //alice:errRelPass@internal.example/fail failed" }),
+            { status: 502 },
+          ),
+      },
+    );
+    assert.ok(judgeUrls28.includes("https://example.org/fc-barcelona/sk-learn-tutorial"), `slugs must survive: ${judgeUrls28.join(", ")}`);
+    assert.ok(judgeSnips28[0].includes("//TODO"), `harmless //TODO must survive: ${judgeSnips28[0]}`);
+    const dump28 =
+      JSON.stringify(r28) +
+      JSON.stringify(errRel28) +
+      judgeUrls28.map((u) => {
+        try {
+          return `${u} ${decodeURIComponent(u)}`;
+        } catch {
+          return u;
+        }
+      }).join(" ") +
+      judgeSnips28.join(" ");
+    for (const leaked of [
+      "sk-queryKeySecret123456",
+      "qKeyPass",
+      "excerptRelPass",
+      "pathSegRelPass",
+      "jdbcSecretPass",
+      "viewSrcPass",
+      "judgeRelPass",
+      "errRelPass",
+    ]) {
+      assert.equal(dump28.includes(leaked), false, `must not leak ${leaked}`);
+    }
+
+    // Empty trailing `#` and `?` on provider AND judge base URLs are rejected in both --dry-run and live runs
+    const dryEmptyHash = makeIo({
+      TAVILY_API_KEY: "test_tav",
+      TAVILY_BASE_URL: "https://api.tavily.com#",
+    });
+    assert.equal(await runCli(["bench", "--providers", "tavily", "--dry-run", "--json"], dryEmptyHash.io), 0);
+    assert.equal(JSON.parse(dryEmptyHash.stdout).ready, false);
+
+    const dryEmptyQueryJudge = makeIo({
+      EXA_API_KEY: "test_exa",
+      OPENAI_API_KEY: "test_oai",
+      OPENAI_BASE_URL: "https://api.openai.com/v1?",
+    });
+    assert.equal(
+      await runCli(["bench", "--providers", "exa", "--judge", "openai", "--dry-run", "--json"], dryEmptyQueryJudge.io),
+      0,
+    );
+    assert.equal(JSON.parse(dryEmptyQueryJudge.stdout).ready, false);
+
+    let fetchedEmptyDelim = false;
+    const liveEmptyHash = makeIo(
+      { TAVILY_API_KEY: "test_tav", TAVILY_BASE_URL: "https://api.tavily.com#" },
+      async () => {
+        fetchedEmptyDelim = true;
+        return new Response("{}", { status: 200 });
+      },
+    );
+    assert.equal(await runCli(["bench", "--providers", "tavily"], liveEmptyHash.io), 1);
+    assert.equal(fetchedEmptyDelim, false);
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {

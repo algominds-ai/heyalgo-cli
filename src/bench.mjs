@@ -126,8 +126,11 @@ const AUTH_SCHEME_TOKEN_RE =
 const SENSITIVE_KV_RE =
   /(["']?)\b((?:[A-Za-z0-9_-]{1,24}[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|password|passwd|pwd|secret|token|jwt|credential)(?:[_-][A-Za-z0-9]{1,12})?)\b\1\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]&]+)/gi;
 const DANGLING_QUERY_PARAM_RE = /([?&]|&amp;)([A-Za-z0-9_.-]{1,64})=([^\s"'<>|&#]+)/gi;
+// Require token-like entropy (digit, mixed-case, or underscore) on ambiguous 2-letter prefixes (`sk-`, `fc-`)
+// so ordinary URL slugs like `fc-barcelona` or `sk-learn-tutorial` are never falsely redacted.
 const KNOWN_KEY_PREFIX_RE =
-  /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|fc-[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,}|pplx-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{12,})\b/g;
+  /\b(?:(?:sk|fc)-(?=[A-Za-z0-9_-]*(?:\d|[a-z][A-Z]|_))[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|tvly-[A-Za-z0-9_-]{8,}|pplx-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{12,})\b/g;
+const SCHEME_REL_START_RE = /(^|[\s(["',;=])(\/\/)(?=[^\s"'<>|])/g;
 const HTML_TAG_NAMES = new Set([
   "a", "b", "br", "code", "div", "em", "h1", "h2", "h3", "h4", "h5", "h6",
   "i", "li", "mark", "ol", "p", "pre", "small", "span", "strong", "sub", "sup", "u", "ul",
@@ -230,6 +233,11 @@ function sanitizeParsedUri(rawUri, secrets, { httpOnly = false, depth = 0 } = {}
   if (httpOnly && parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     return "";
   }
+  // Reject opaque-path URIs (e.g. `jdbc:postgresql://...`, `view-source:https://...`) where WHATWG URL
+  // ignores pathname mutations so callers fall back to scanning embedded hierarchical URIs.
+  if (!normalized.toLowerCase().startsWith(`${parsed.protocol}//`)) {
+    return "";
+  }
   const hadCredentials = Boolean(parsed.username || parsed.password);
   parsed.username = "";
   parsed.password = "";
@@ -243,8 +251,9 @@ function sanitizeParsedUri(rawUri, secrets, { httpOnly = false, depth = 0 } = {}
     } else {
       EMBEDDED_URI_START_RE.lastIndex = 0;
     }
-    if (/(?:^|\/)\/\/[^/\s]*@/.test(workingPath)) {
-      workingPath = "/[REDACTED_URL]";
+    // Redact scheme-relative userinfo anywhere in path (e.g. `/redirect//alice:pass@internal/`), without touching `/@user` or `//@user`.
+    if (/\/\/[^/\s@]+@/.test(workingPath)) {
+      workingPath = workingPath.replace(/\/\/[^/\s@]+@/g, "//[REDACTED]@");
     }
     const cleanSegments = workingPath.split("/").map((seg) => {
       if (!seg) return seg;
@@ -264,11 +273,13 @@ function sanitizeParsedUri(rawUri, secrets, { httpOnly = false, depth = 0 } = {}
     parsed.pathname = cleanSegments.join("/");
   }
   if (parsed.search) {
-    // Rebuild query parameters in a single O(n) pass, redacting secrets and nested credential-bearing URIs before re-encoding.
+    // Rebuild query parameters in a single O(n) pass, sanitizing BOTH parameter names and values
+    // (while classifying sensitivity against the original key name before redaction).
     const rebuilt = new URLSearchParams();
     for (const [key, val] of parsed.searchParams.entries()) {
-      const safeKey = redactAllSecrets(key, secrets);
-      const safeVal = isSensitiveParamName(key) ? "REDACTED" : sanitizeQueryParamValue(val, secrets, depth);
+      const sensitive = isSensitiveParamName(key);
+      const safeKey = sanitizeQueryParamValue(key, secrets, depth);
+      const safeVal = sensitive ? "REDACTED" : sanitizeQueryParamValue(val, secrets, depth);
       rebuilt.append(safeKey, safeVal);
     }
     parsed.search = rebuilt.toString();
@@ -315,6 +326,65 @@ function splitTrailingPunct(token) {
   return [token.slice(0, end), token.slice(end)];
 }
 
+function scanUriExtent(str, startAfterScheme) {
+  let end = startAfterScheme;
+  const authorityAtIdx = findAuthorityAtIndex(str, end);
+  let openParen = 0;
+  let openBracket = 0;
+  while (end < str.length) {
+    const ch = str[end];
+    if (URI_STOP_CHARS.has(ch)) break;
+    if (ch === "'" && end >= authorityAtIdx) break;
+    if (ch === "(") {
+      openParen++;
+    } else if (ch === ")") {
+      if (openParen > 0) {
+        openParen--;
+      } else if (end >= authorityAtIdx) {
+        break;
+      }
+    } else if (ch === "[") {
+      openBracket++;
+    } else if (ch === "]") {
+      if (openBracket > 0) {
+        openBracket--;
+      } else if (end >= authorityAtIdx) {
+        break;
+      }
+    }
+    end++;
+  }
+  return end;
+}
+
+function sanitizeSchemeRelativeUris(text, secrets, depth = 0) {
+  const str = String(text ?? "");
+  SCHEME_REL_START_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let match;
+  while ((match = SCHEME_REL_START_RE.exec(str)) !== null) {
+    const prefixLen = match[1].length;
+    const start = match.index + prefixLen;
+    if (start < cursor) continue;
+    const end = scanUriExtent(str, start + 2);
+    const rawToken = str.slice(start, end);
+    const [core, trail] = splitTrailingPunct(rawToken);
+    // Only rewrite scheme-relative references carrying credentials, query params, fragments, or recognizable tokens.
+    const needsSanitize = /[?#@]/.test(core) || scrubGenericSecrets(core) !== core || redactAllSecrets(core, secrets) !== core;
+    if (needsSanitize) {
+      const sanitizedHttps =
+        depth >= 2 ? "" : sanitizeParsedUri(`https:${core}`, secrets, { httpOnly: false, depth: depth + 1 });
+      const replacement = sanitizedHttps ? `${sanitizedHttps.replace(/^https:/i, "")}${trail}` : `[REDACTED_URL]${trail}`;
+      out += str.slice(cursor, start) + replacement;
+      cursor = end;
+    }
+    SCHEME_REL_START_RE.lastIndex = end;
+  }
+  if (cursor === 0) return str;
+  return out + str.slice(cursor);
+}
+
 function sanitizeEmbeddedUris(text, secrets, depth = 0) {
   const str = String(text ?? "");
   EMBEDDED_URI_START_RE.lastIndex = 0;
@@ -324,33 +394,7 @@ function sanitizeEmbeddedUris(text, secrets, depth = 0) {
   while ((match = EMBEDDED_URI_START_RE.exec(str)) !== null) {
     const start = match.index;
     if (start < cursor) continue;
-    let end = start + match[0].length;
-    const authorityAtIdx = findAuthorityAtIndex(str, end);
-    let openParen = 0;
-    let openBracket = 0;
-    while (end < str.length) {
-      const ch = str[end];
-      if (URI_STOP_CHARS.has(ch)) break;
-      if (ch === "'" && end >= authorityAtIdx) break;
-      if (ch === "(") {
-        openParen++;
-      } else if (ch === ")") {
-        if (openParen > 0) {
-          openParen--;
-        } else if (end >= authorityAtIdx) {
-          break;
-        }
-      } else if (ch === "[") {
-        openBracket++;
-      } else if (ch === "]") {
-        if (openBracket > 0) {
-          openBracket--;
-        } else if (end >= authorityAtIdx) {
-          break;
-        }
-      }
-      end++;
-    }
+    const end = scanUriExtent(str, start + match[0].length);
     const rawToken = str.slice(start, end);
     const unescaped = rawToken.includes("\\/") ? rawToken.replace(/\\\//g, "/") : rawToken;
     const [core, trail] = splitTrailingPunct(unescaped);
@@ -359,8 +403,8 @@ function sanitizeEmbeddedUris(text, secrets, depth = 0) {
     cursor = end;
     EMBEDDED_URI_START_RE.lastIndex = end;
   }
-  if (cursor === 0) return str;
-  return out + str.slice(cursor);
+  const afterExplicit = cursor === 0 ? str : out + str.slice(cursor);
+  return sanitizeSchemeRelativeUris(afterExplicit, secrets, depth);
 }
 
 function scrubGenericSecrets(text) {
@@ -490,7 +534,7 @@ function validateBaseUrl(rawUrl, envName) {
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal)) {
     throw new Error(`Invalid ${envName}: only https:// endpoints are allowed (got "${parsed.protocol}").`);
   }
-  if (parsed.search || parsed.hash) {
+  if (parsed.search || parsed.hash || rawUrl.includes("?") || rawUrl.includes("#")) {
     throw new Error(`Invalid ${envName}: query strings and fragments are not allowed in base URLs.`);
   }
   return parsed.toString().replace(/\/+$/, "");
@@ -734,11 +778,15 @@ export function validateSafeJudgeConfig(gateway, env = process.env, { requireKey
       ? { ...env, NEON_AI_GATEWAY_KEY: env?.NEON_AI_GATEWAY_KEY?.trim() || "probe" }
       : { ...env, OPENAI_API_KEY: env?.OPENAI_API_KEY?.trim() || "probe" };
   try {
+    const envName = effGateway === "neon" ? "NEON_AI_GATEWAY_URL" : "OPENAI_BASE_URL";
+    const rawConfiguredUrl = effGateway === "neon" ? env?.NEON_AI_GATEWAY_URL?.trim() : env?.OPENAI_BASE_URL?.trim();
+    if (rawConfiguredUrl && (rawConfiguredUrl.includes("?") || rawConfiguredUrl.includes("#"))) {
+      throw new Error(`Invalid ${envName}: query strings and fragments are not allowed in base URLs.`);
+    }
     const cfg = resolveAiProviderConfig(effGateway, probeEnv);
     if (cfg?.baseUrl) {
       const parsed = new URL(cfg.baseUrl);
-      if (parsed.search || parsed.hash) {
-        const envName = effGateway === "neon" ? "NEON_AI_GATEWAY_URL" : "OPENAI_BASE_URL";
+      if (parsed.search || parsed.hash || cfg.baseUrl.includes("?") || cfg.baseUrl.includes("#")) {
         throw new Error(`Invalid ${envName}: query strings and fragments are not allowed in base URLs.`);
       }
     }
