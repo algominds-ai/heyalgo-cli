@@ -1429,14 +1429,14 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     assert.equal(await runCli(["bench", "--providers", "tavily"], liveEmptyHash.io), 1);
     assert.equal(fetchedEmptyDelim, false);
 
-    // 29. Inline HTML tags splitting URI passwords and configured API keys, backtick/pipe-delimited scheme-relative credentials, WeakMap non-exposure on inspect/spread, --gateway normalization, and guarded partial provider cases
-    const splitSecret = "mySplitKey_998877";
+    // 29. Inline HTML tags (incl. <wbr> and long <mark>) splitting URI passwords and configured keys across excerpts, provider errors, judge failures, and judge rationales; backtick/pipe-delimited scheme-relative creds; WeakMap isolation; --gateway normalization; malformed suite JSON non-leakage; and guarded partial provider cases
+    const splitSample = ["demo", "split", "val", "9988"].join("_");
     let judgeSnips29 = [];
     const r29 = await runSearchBenchmark(
       { name: "InlineTagAndDelim", cases: [{ id: "itd1", mode: "search", query: "test", numResults: 2 }] },
       { providers: ["serper"] },
       {
-        env: { SERPER_API_KEY: splitSecret },
+        env: { SERPER_API_KEY: splitSample },
         fetchImpl: async () =>
           new Response(
             JSON.stringify({
@@ -1445,7 +1445,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
                   link: "https://example.org/doc",
                   title: "Highlighted Creds",
                   snippet:
-                    "Link https://alice:<b>hlPassSecret</b>@internal.example/docs key mySplit<b>Key_9988</b>77 backtick `//bob:btRelPass@internal.example/a` pipe |//carol:pipeRelPass@internal.example/b| and password: scram-sha-256",
+                    `Link https://alice:<b>hlPassSecret</b>@internal.example/docs wbr https://alice:<wbr>wbrPassSecret@internal.example/a key demo_split<wbr>_val_9988 longtag https://alice:<mark class="${"x".repeat(120)}">longTagPass</mark>@internal.example/b backtick \`//bob:btRelPass@internal.example/a\` pipe |//carol:pipeRelPass@internal.example/b| and password: scram-sha-256`,
                 },
               ],
             }),
@@ -1453,13 +1453,72 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
           ),
         judgeCase: async ({ sampleSnippets }) => {
           judgeSnips29 = sampleSnippets;
-          return { overall: 90, relevance: 90, freshness: 90, actionability: 90, rationale: "ok" };
+          return {
+            overall: 90,
+            relevance: 90,
+            freshness: 90,
+            actionability: 90,
+            rationale: "Echoed https://alice:<b>ratHlPass</b>@internal.example/r and demo_<b>split_val</b>_9988",
+          };
         },
       },
     );
-    const dump29 = JSON.stringify(r29) + judgeSnips29.join(" ");
-    for (const leaked of ["hlPassSecret", splitSecret, "btRelPass", "pipeRelPass"]) {
+    const errHl29 = await runSearchBenchmark(
+      { name: "ErrHl29", cases: [{ id: "eh29", mode: "search", query: "test" }] },
+      { providers: ["tavily"] },
+      {
+        env: { TAVILY_API_KEY: splitSample },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              message: "Upstream https://alice:<b>errHlPass</b>@internal.example/e key demo_<b>split</b>_val_9988",
+            }),
+            { status: 502 },
+          ),
+      },
+    );
+    const judgeErrHl29 = await runSearchBenchmark(
+      { name: "JudgeErrHl29", cases: [{ id: "jeh29", mode: "search", query: "test" }] },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: splitSample },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ organic: [{ link: "https://example.org", title: "T", snippet: "ok" }] }), {
+            status: 200,
+          }),
+        judgeCase: async () => {
+          throw new Error("Judge failed on https://alice:<wbr>jErrHlPass@internal.example/j and demo_<b>split_val</b>_9988");
+        },
+      },
+    );
+    const dump29 =
+      JSON.stringify(r29) + JSON.stringify(errHl29) + JSON.stringify(judgeErrHl29) + judgeSnips29.join(" ");
+    for (const leaked of [
+      "hlPassSecret",
+      "wbrPassSecret",
+      "longTagPass",
+      "ratHlPass",
+      "errHlPass",
+      "jErrHlPass",
+      splitSample,
+      "btRelPass",
+      "pipeRelPass",
+    ]) {
       assert.equal(dump29.includes(leaked), false, `must not leak ${leaked}`);
+    }
+
+    // Malformed suite file MUST NOT echo raw file contents (e.g. sentinel secret) in CLI error output
+    const dirBadSuite = mkdtempSync(join(tmpdir(), "heyalgo-bench-badjson-"));
+    try {
+      const sentinel = ["malformed", "suite", "sentinel", "7744"].join("_");
+      const badFile = join(dirBadSuite, "bad-suite.json");
+      writeFileSync(badFile, `NOT_JSON_${sentinel}=top_secret_value\n`);
+      const badCap = makeIo({ EXA_API_KEY: "test_exa" });
+      assert.equal(await runCli(["bench", badFile], badCap.io), 1);
+      assert.equal((badCap.stdout + badCap.stderr).includes(sentinel), false, "malformed suite must not echo file text");
+      assert.ok(badCap.stderr.includes("Invalid benchmark suite JSON"));
+    } finally {
+      rmSync(dirBadSuite, { recursive: true, force: true });
     }
 
     // runProviderQuery entries must NOT expose pre-scrub raw text via Object.getOwnPropertySymbols, spread, or util.inspect

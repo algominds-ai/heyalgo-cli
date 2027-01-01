@@ -2044,12 +2044,11 @@ async function cmdBench(positional, flags, io) {
     throw new Error("Benchmark suite path cannot be empty.");
   }
 
-  let suite;
+  let raw;
   try {
-    const raw = hasExplicitPath
+    raw = hasExplicitPath
       ? readFileSync(suitePath.trim(), "utf8")
       : readFileSync(DEFAULT_BENCH_SUITE_URL, "utf8");
-    suite = JSON.parse(raw);
   } catch (err) {
     if (err && typeof err === "object" && err.code === "ENOENT") {
       const listHint =
@@ -2060,7 +2059,24 @@ async function cmdBench(positional, flags, io) {
         `Benchmark suite file not found: "${suitePath ?? fileURLToPath(DEFAULT_BENCH_SUITE_URL)}".${listHint}`,
       );
     }
-    throw new Error(`Could not load benchmark suite: ${err instanceof Error ? err.message : String(err)}`);
+    const code = err && typeof err === "object" && typeof err.code === "string" ? ` (${err.code})` : "";
+    throw new Error(`Could not read benchmark suite file${code}.`);
+  }
+
+  let suite;
+  try {
+    suite = JSON.parse(raw);
+  } catch (err) {
+    // Never echo raw JSON.parse error messages, which in Node 20+ may quote fragments of sensitive non-JSON files.
+    const rawMsg = err instanceof Error ? err.message : "";
+    const lineColMatch = /\bline\s+(\d+)\s+column\s+(\d+)\b/i.exec(rawMsg);
+    const posMatch = /\bposition\s+(\d+)\b/i.exec(rawMsg);
+    const loc = lineColMatch
+      ? ` (line ${lineColMatch[1]}, column ${lineColMatch[2]})`
+      : posMatch
+        ? ` (position ${posMatch[1]})`
+        : "";
+    throw new Error(`Invalid benchmark suite JSON${loc}: expected valid JSON object with a "cases" array.`);
   }
 
   validateBenchSuite(suite);

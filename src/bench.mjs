@@ -133,8 +133,10 @@ const KNOWN_KEY_PREFIX_RE =
   /\b(?:(?:sk|fc)-(?=[A-Za-z0-9_-]*(?:\d|[a-z][A-Z]|_))[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|tvly-[A-Za-z0-9_-]{8,}|pplx-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{12,})\b/g;
 const SCHEME_REL_START_RE = /(^|[^A-Za-z0-9+.\-:/\\])(\/\/)(?=[^\s"'<>|])/g;
 const HTML_TAG_NAMES = new Set([
-  "a", "b", "br", "code", "div", "em", "h1", "h2", "h3", "h4", "h5", "h6",
-  "i", "li", "mark", "ol", "p", "pre", "small", "span", "strong", "sub", "sup", "u", "ul",
+  "a", "abbr", "b", "br", "cite", "code", "del", "div", "em", "font",
+  "h1", "h2", "h3", "h4", "h5", "h6", "i", "ins", "kbd", "li", "mark",
+  "ol", "p", "pre", "q", "s", "samp", "small", "span", "strong", "sub",
+  "sup", "tt", "u", "ul", "var", "wbr",
 ]);
 const HTML_BLOCK_TAG_NAMES = new Set([
   "br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ol", "p", "pre", "ul",
@@ -430,7 +432,7 @@ function stripKnownHtmlTags(value) {
   while (i < bounded.length) {
     if (bounded[i] === "<") {
       const closeIdx = bounded.indexOf(">", i + 1);
-      if (closeIdx !== -1 && closeIdx - i <= 80) {
+      if (closeIdx !== -1 && closeIdx - i <= 512) {
         const inner = bounded.slice(i + 1, closeIdx);
         if (!inner.includes("<")) {
           const m = /^\/?\s*([a-z][a-z0-9]{0,15})(?:\s|\/|$)/i.exec(inner.trim());
@@ -459,22 +461,23 @@ function normalizePlainText(rawText, maxLen = MAX_BENCH_EXCERPT_CHARS) {
   return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
 }
 
-function sanitizeText(rawText, secrets, maxLen = MAX_BENCH_EXCERPT_CHARS) {
-  // Strip known HTML highlight tags FIRST so markup cannot split or cloak tokens/keys, then sanitize URIs and secrets BEFORE truncation.
-  const boundedForScan = String(rawText ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 8);
-  const tagStripped = stripKnownHtmlTags(boundedForScan);
+function sanitizeMarkupAndSecrets(rawStr, secrets, maxLen, scanLimit) {
+  // Shared markup-aware redaction pipeline used across search excerpts, provider errors, judge failures, and judge rationales:
+  // collapse inline HTML tags first so highlight markup (`<b>`, `<wbr>`, `<mark>`, etc.) cannot split URIs or API keys.
+  const bounded = String(rawStr ?? "").slice(0, scanLimit);
+  const tagStripped = stripKnownHtmlTags(bounded);
   const withoutCredUris = sanitizeEmbeddedUris(tagStripped, secrets);
-  const redacted = redactAllSecrets(withoutCredUris, secrets);
-  const clean = scrubGenericSecrets(redacted).replace(/\s+/g, " ").trim();
+  const withoutKnownSecrets = redactAllSecrets(withoutCredUris, secrets);
+  const clean = scrubGenericSecrets(withoutKnownSecrets).replace(/\s+/g, " ").trim();
   return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
 }
 
+function sanitizeText(rawText, secrets, maxLen = MAX_BENCH_EXCERPT_CHARS) {
+  return sanitizeMarkupAndSecrets(rawText, secrets, maxLen, MAX_BENCH_EXCERPT_CHARS * 8);
+}
+
 function sanitizeErrorString(rawStr, secrets, maxLen = 220) {
-  const bounded = String(rawStr ?? "").slice(0, 4096);
-  const withoutCredUris = sanitizeEmbeddedUris(bounded, secrets);
-  const withoutKnownSecrets = redactAllSecrets(withoutCredUris, secrets);
-  const withoutGenericSecrets = scrubGenericSecrets(withoutKnownSecrets);
-  return withoutGenericSecrets.replace(/\s+/g, " ").trim().slice(0, maxLen);
+  return sanitizeMarkupAndSecrets(rawStr, secrets, maxLen, 4096);
 }
 
 function extractSafeErrorDetail(value, secrets, maxLen = 220, depth = 0) {
