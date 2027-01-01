@@ -2,7 +2,7 @@
 
 Generated: `2027-01-01T14:11:55.626Z` · LLM Judge: `openai/gpt-4.1-mini via responses`
 
-> **Methodology & Disclosure:** Zero-dependency reproducible run via `heyalgo-cli`. All head-to-head metrics (Core Search Pass, Domain Hit, Avg Excerpt, p50/p95 Latency, and Core LLM Judge) are aggregated strictly over identical core web search queries, truncated to each case's `numResults` and normalized to a shared 2000-character excerpt cap per result. Capability checks (date-pinned Snapshot `as_of` and typed Decisions) are reported separately so providers without those native APIs are marked `unsupported` rather than penalized. Algominds participates in Exa for Open Source (receiving free monthly Exa API credits); every number below is measured live and reproducible with your own BYOK keys.
+> **Methodology & Disclosure:** Zero-dependency reproducible run via `heyalgo-cli`. All head-to-head metrics (Core Search Pass, Domain Hit, Avg Excerpt, p50/p95 Latency, and Core LLM Judge) are aggregated strictly over identical core web search queries, truncated to each case's `numResults` and normalized to a shared 2000-character excerpt cap per result; when enabled, the blind LLM Judge scores the top 5 returned URLs and first 240 characters per excerpt. Capability checks (date-pinned Snapshot `as_of` and typed Decisions) are reported separately so providers without those native APIs are marked `unsupported` rather than penalized. Algominds participates in Exa for Open Source (receiving free monthly Exa API credits); every number below is measured live and reproducible with your own BYOK keys.
 
 ## Head-to-Head Core Search Summary
 

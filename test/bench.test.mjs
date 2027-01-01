@@ -1596,7 +1596,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
             id: "case-https://u:idPass@internal.example/b",
             category: "cat-https://u:catPass@internal.example/c",
             mode: "search",
-            query: `Find https://u:queryPass@internal.example/q ${cfgKey}`,
+            query: "Find technical docs",
             expectedDomains: ["https://u:domPass@missing.example"],
             expectedKeywords: [`kw-${cfgKey}-postgres://u:kwPass@db.internal/x`],
           },
@@ -1630,7 +1630,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
         JSON.stringify(metaRun) +
         renderBenchMarkdown(metaRun) +
         renderBenchHtml(metaRun);
-      for (const leaked of ["namePass", "descPass", "idPass", "catPass", "queryPass", "domPass", "kwPass", cfgKey]) {
+      for (const leaked of ["namePass", "descPass", "idPass", "catPass", "domPass", "kwPass", cfgKey]) {
         assert.equal(metaDump.includes(leaked), false, `suite output must not leak ${leaked}`);
       }
 
@@ -1837,6 +1837,108 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
         1,
       );
       assert.equal((failWriteCap.stdout + failWriteCap.stderr).includes(pathSecret), false);
+
+      // 33. Credential-bearing queries, misplaced/conflicting snapshot fields, display-ID collisions (markup & truncation), and URL-only keyword non-match all enforced cleanly
+      const querySecret = ["qry", "secret", "tok", "9090"].join("_");
+      let secretQueryFetches = 0;
+      let secretQueryJudge = 0;
+      for (const badQ of [
+        `search for ${querySecret}`,
+        "find postgres://u:qCredPass@db.internal/prod",
+        "check Authorization: Bearer qBearerSecret99",
+      ]) {
+        await assert.rejects(
+          () =>
+            runSearchBenchmark(
+              { name: "CredQ", cases: [{ id: "cq", mode: "search", query: badQ }] },
+              { providers: ["serper"] },
+              {
+                env: { SERPER_API_KEY: querySecret },
+                fetchImpl: async () => {
+                  secretQueryFetches++;
+                  return new Response("{}", { status: 200 });
+                },
+                judgeCase: async () => {
+                  secretQueryJudge++;
+                  return { overall: 90 };
+                },
+              },
+            ),
+          (err) => {
+            assert.ok(err.message.includes("query appears to contain credentials"));
+            assert.equal(err.message.includes(querySecret), false);
+            assert.equal(err.message.includes("qCredPass"), false);
+            assert.equal(err.message.includes("qBearerSecret99"), false);
+            return true;
+          },
+        );
+      }
+      assert.equal(secretQueryFetches, 0);
+      assert.equal(secretQueryJudge, 0);
+
+      // Misplaced snapshotDaysAgo on default search mode AND conflicting snapshotAsOf+snapshotDaysAgo both fail before any fetch
+      let snapMisplacedFetches = 0;
+      for (const badSnapCase of [
+        { id: "s1", query: "example", snapshotDaysAgo: 21 },
+        { id: "s2", mode: "search", query: "example", snapshotAsOf: "2026-01-01" },
+        { id: "s3", mode: "snapshot", query: "example", snapshotAsOf: "2026-01-01", snapshotDaysAgo: 7 },
+      ]) {
+        await assert.rejects(
+          () =>
+            runSearchBenchmark(
+              { name: "BadSnap", cases: [badSnapCase] },
+              { providers: ["exa"] },
+              {
+                env: { EXA_API_KEY: "test_exa" },
+                fetchImpl: async () => {
+                  snapMisplacedFetches++;
+                  return new Response("{}", { status: 200 });
+                },
+              },
+            ),
+          /snapshotAsOf/,
+        );
+      }
+      assert.equal(snapMisplacedFetches, 0);
+
+      // Display-ID collisions (markup `docs` vs `<b>docs</b>` and >120-char shared prefix) are rejected during validation
+      assert.throws(
+        () =>
+          validateBenchSuite({
+            cases: [
+              { id: "docs", mode: "search", query: "a" },
+              { id: "<b>docs</b>", mode: "search", query: "b" },
+            ],
+          }),
+        /Duplicate benchmark case id/,
+      );
+      const longPrefix = "a".repeat(125);
+      assert.throws(
+        () =>
+          validateBenchSuite({
+            cases: [
+              { id: `${longPrefix}-1`, mode: "search", query: "a" },
+              { id: `${longPrefix}-2`, mode: "search", query: "b" },
+            ],
+          }),
+        /Duplicate benchmark case id/,
+      );
+
+      // Keyword assertion must NOT pass on result URL alone when title and excerpt lack the keyword
+      const urlOnlyKw = await runSearchBenchmark(
+        { name: "UrlOnlyKw", cases: [{ id: "uk1", mode: "search", query: "stripe", expectedKeywords: ["stripe"] }] },
+        { providers: ["serper"] },
+        {
+          env: { SERPER_API_KEY: "test_srp" },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ organic: [{ link: "https://stripe.com/docs", title: "Billing API", snippet: "Usage meters" }] }),
+              { status: 200 },
+            ),
+        },
+      );
+      assert.equal(urlOnlyKw.allPassed, false);
+      assert.equal(urlOnlyKw.providers[0].cases[0].keywordMatched, false);
     } finally {
       rmSync(dirMeta, { recursive: true, force: true });
     }

@@ -425,8 +425,8 @@ function scrubGenericSecrets(text) {
     );
 }
 
-function stripKnownHtmlTags(value) {
-  const bounded = String(value ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 4);
+function stripKnownHtmlTags(value, scanLimit = MAX_BENCH_EXCERPT_CHARS * 4) {
+  const bounded = String(value ?? "").slice(0, scanLimit);
   let out = "";
   let i = 0;
   while (i < bounded.length) {
@@ -456,8 +456,9 @@ function stripKnownHtmlTags(value) {
 }
 
 function normalizePlainText(rawText, maxLen = MAX_BENCH_EXCERPT_CHARS) {
-  const boundedForScan = String(rawText ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 8);
-  const clean = stripKnownHtmlTags(boundedForScan).replace(/\s+/g, " ").trim();
+  const scanLimit = MAX_BENCH_EXCERPT_CHARS * 8;
+  const boundedForScan = String(rawText ?? "").slice(0, scanLimit);
+  const clean = stripKnownHtmlTags(boundedForScan, scanLimit).replace(/\s+/g, " ").trim();
   return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
 }
 
@@ -465,7 +466,7 @@ function sanitizeMarkupAndSecrets(rawStr, secrets, maxLen, scanLimit) {
   // Shared markup-aware redaction pipeline used across search excerpts, provider errors, judge failures, and judge rationales:
   // collapse inline HTML tags first so highlight markup (`<b>`, `<wbr>`, `<mark>`, etc.) cannot split URIs or API keys.
   const bounded = String(rawStr ?? "").slice(0, scanLimit);
-  const tagStripped = stripKnownHtmlTags(bounded);
+  const tagStripped = stripKnownHtmlTags(bounded, scanLimit);
   const withoutCredUris = sanitizeEmbeddedUris(tagStripped, secrets);
   const withoutKnownSecrets = redactAllSecrets(withoutCredUris, secrets);
   const clean = scrubGenericSecrets(withoutKnownSecrets).replace(/\s+/g, " ").trim();
@@ -732,6 +733,7 @@ export function validateBenchSuite(suite, ctx = {}) {
   }
   const secrets = collectConfiguredSecrets(ctx.env ?? process.env);
   const seenIds = new Set();
+  const seenDisplayIds = new Set();
   for (let i = 0; i < suite.cases.length; i++) {
     const c = suite.cases[i];
     const label = `cases[${i}]`;
@@ -740,10 +742,12 @@ export function validateBenchSuite(suite, ctx = {}) {
     }
     const id = typeof c.id === "string" && c.id.trim() ? c.id.trim() : `case-${i + 1}`;
     const safeId = sanitizeErrorString(id, secrets, 60) || `case-${i + 1}`;
-    if (seenIds.has(id)) {
+    const displayId = sanitizeMarkupAndSecrets(id, secrets, 120, 4096) || `case-${i + 1}`;
+    if (seenIds.has(id) || seenDisplayIds.has(displayId)) {
       throw new Error(`Duplicate benchmark case id "${safeId}".`);
     }
     seenIds.add(id);
+    seenDisplayIds.add(displayId);
     const mode = c.mode === undefined ? "search" : c.mode;
     if (typeof mode !== "string" || !VALID_CASE_MODES.has(mode)) {
       const safeMode = sanitizeErrorString(String(mode), secrets, 40) || "invalid";
@@ -751,6 +755,18 @@ export function validateBenchSuite(suite, ctx = {}) {
     }
     if (typeof c.query !== "string" || !c.query.trim()) {
       throw new Error(`${label} (${safeId}) requires a non-empty string "query".`);
+    }
+    // Reject queries that contain configured API keys, credential-bearing URIs, or generic secret assignments
+    // before any search provider or external judge request can be sent.
+    const qTrimmed = c.query.trim();
+    if (
+      redactAllSecrets(qTrimmed, secrets) !== qTrimmed ||
+      sanitizeEmbeddedUris(qTrimmed, secrets) !== qTrimmed ||
+      scrubGenericSecrets(qTrimmed) !== qTrimmed
+    ) {
+      throw new Error(
+        `${label} (${safeId}) query appears to contain credentials or configured API keys; remove sensitive values before running.`,
+      );
     }
     const effectiveNumResults = c.numResults ?? (mode === "decide" ? 6 : 5);
     if (c.numResults !== undefined && (!Number.isInteger(c.numResults) || c.numResults < 1 || c.numResults > 20)) {
@@ -762,7 +778,17 @@ export function validateBenchSuite(suite, ctx = {}) {
     if (c.minResults !== undefined && c.minResults > effectiveNumResults) {
       throw new Error(`${label} (${safeId}) minResults (${c.minResults}) cannot exceed numResults (${effectiveNumResults}).`);
     }
-    if (c.snapshotAsOf !== undefined) {
+    const hasSnapshotAsOf = c.snapshotAsOf !== undefined;
+    const hasSnapshotDaysAgo = c.snapshotDaysAgo !== undefined;
+    if (mode !== "snapshot" && (hasSnapshotAsOf || hasSnapshotDaysAgo)) {
+      throw new Error(`${label} (${safeId}) snapshotAsOf/snapshotDaysAgo are only supported when mode is "snapshot".`);
+    }
+    if (mode === "snapshot" && hasSnapshotAsOf && hasSnapshotDaysAgo) {
+      throw new Error(
+        `${label} (${safeId}) with mode "snapshot" cannot set both snapshotAsOf and snapshotDaysAgo; provide exactly one.`,
+      );
+    }
+    if (hasSnapshotAsOf) {
       try {
         validateIsoDate(c.snapshotAsOf, `${label} snapshotAsOf`, { allowFuture: false, todayUtc: ctx.todayUtc });
       } catch (err) {
@@ -770,10 +796,10 @@ export function validateBenchSuite(suite, ctx = {}) {
         throw new Error(sanitizeErrorString(msg, secrets, 160) || `${label} snapshotAsOf must be a valid YYYY-MM-DD date.`);
       }
     }
-    if (c.snapshotDaysAgo !== undefined) {
+    if (hasSnapshotDaysAgo) {
       resolveDaysAgoUtc(c.snapshotDaysAgo, ctx.todayUtc);
     }
-    if (mode === "snapshot" && c.snapshotAsOf === undefined && c.snapshotDaysAgo === undefined) {
+    if (mode === "snapshot" && !hasSnapshotAsOf && !hasSnapshotDaysAgo) {
       throw new Error(`${label} (${safeId}) with mode "snapshot" requires snapshotAsOf or snapshotDaysAgo.`);
     }
     for (const arrKey of ["expectedDomains", "expectedAnyDomain", "expectedKeywords"]) {
@@ -1004,7 +1030,7 @@ function normalizeItems(items, limit, secrets = []) {
           : null,
     };
     RAW_METRICS_MAP.set(entry, {
-      corpus: `${rawTitle} ${safeUrl} ${rawExcerpt}`,
+      corpus: `${rawTitle} ${rawExcerpt}`,
       excerptChars: rawExcerpt.length,
     });
     normalized.push(entry);
@@ -1378,7 +1404,7 @@ function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
   let keywordMatched = null;
   if (Array.isArray(testCase.expectedKeywords) && testCase.expectedKeywords.length > 0) {
     const corpus = results
-      .map((r) => RAW_METRICS_MAP.get(r)?.corpus ?? `${r.title} ${r.url} ${r.excerpt}`)
+      .map((r) => RAW_METRICS_MAP.get(r)?.corpus ?? `${r.title} ${r.excerpt}`)
       .join("\n")
       .toLowerCase();
     let allKw = true;
