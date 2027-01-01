@@ -14,7 +14,7 @@ body:
     attributes:
       label: Command & reproduction steps
       description: Include the exact command (never paste API keys or secrets).
-      placeholder: "npx heyalgo exa search \"...\" --json"
+      placeholder: "npx --yes github:algominds-ai/heyalgo-cli exa search \"...\" --json"
     validations:
       required: true
   - type: input

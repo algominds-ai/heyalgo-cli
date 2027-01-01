@@ -1,5 +1,5 @@
 -- HeyAlgo CLI v0.3.0 — Neon Serverless Postgres Schema
--- Apply via: npx heyalgo db init  (or psql "$NEON_DATABASE_URL" -f sql/neon-schema.sql)
+-- Apply via: npx --yes github:algominds-ai/heyalgo-cli db init  (or psql "$NEON_DATABASE_URL" -f sql/neon-schema.sql)
 
 CREATE TABLE IF NOT EXISTS heyalgo_signal_snapshots (
   id BIGSERIAL PRIMARY KEY,

@@ -975,7 +975,7 @@ export function resolveSelectedBenchProviders(requestedList, env = process.env, 
     if (!requireKeys) return [...BENCH_PROVIDER_ORDER];
     const allVars = BENCH_PROVIDER_ORDER.map((id) => BENCH_PROVIDERS[id].envVar).join(", ");
     throw new Error(
-      `No search provider API keys detected. Set any of: ${allVars} — or run \`npx heyalgo bench --list\` to inspect providers and cases with zero keys.`,
+      `No search provider API keys detected. Set any of: ${allVars} — or run \`npx --yes github:algominds-ai/heyalgo-cli bench --list\` to inspect providers and cases with zero keys.`,
     );
   }
   return auto;

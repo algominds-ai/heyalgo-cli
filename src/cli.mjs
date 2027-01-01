@@ -246,7 +246,7 @@ const EXA_SUBCOMMAND_HELP = {
   search: `heyalgo exa search — Live AI web search powered by Exa (requires EXA_API_KEY)
 
 Usage:
-  npx heyalgo exa search <query> [options]
+  heyalgo exa search <query> [options]
 
 Options:
   -n, --num <1-100>            Number of results (default: 5)
@@ -267,7 +267,7 @@ Options:
   contents: `heyalgo exa contents — Extract clean page text, highlights, or summaries (requires EXA_API_KEY)
 
 Usage:
-  npx heyalgo exa contents <url...> [options]
+  heyalgo exa contents <url...> [options]
 
 Options:
   --as-of <YYYY-MM-DD>         Fetch the stored Exa Snapshot version as of UTC date
@@ -279,7 +279,7 @@ Options:
   snapshot: `heyalgo exa snapshot — Search the web as it existed on a past UTC date (requires EXA_API_KEY)
 
 Usage:
-  npx heyalgo exa snapshot <query> --as-of YYYY-MM-DD [options]
+  heyalgo exa snapshot <query> --as-of YYYY-MM-DD [options]
 
 Options:
   --as-of <YYYY-MM-DD>         Required UTC cutoff date (today or earlier)
@@ -294,7 +294,7 @@ Options:
   decide: `heyalgo exa decide — Structured typed answers via Exa Decisions (requires EXA_API_KEY)
 
 Usage:
-  npx heyalgo exa decide <query> [options]
+  heyalgo exa decide <query> [options]
 
 Behavior:
   - With no --question or --decisions-file, runs the 4-question B2B \`qualify\` preset
@@ -320,7 +320,7 @@ Options:
   diff: `heyalgo exa diff — Compare top-N live Exa search results vs. an earlier Exa Snapshot (requires EXA_API_KEY)
 
 Usage:
-  npx heyalgo exa diff <query> --as-of YYYY-MM-DD [options]
+  heyalgo exa diff <query> --as-of YYYY-MM-DD [options]
 
 Compares the top-N live results against the top-N stored results as of --as-of,
 grouping URLs into added, changed (title and page-text/highlight diff), removed, and unchanged.
@@ -336,7 +336,7 @@ Options:
   eval: `heyalgo exa eval — Run reproducible Exa Search, Decisions & Snapshot quality/latency evals (requires EXA_API_KEY)
 
 Usage:
-  npx heyalgo exa eval [suite.json] [options]
+  heyalgo exa eval [suite.json] [options]
 
 If [suite.json] is omitted, runs the bundled 3-case suite (evals/exa-search-signals.eval.json).
 Exits 0 when all cases pass, 1 when any case fails.
@@ -372,7 +372,7 @@ Suite JSON schema:
   "mcp-install": `heyalgo exa mcp-install — Auto-configure Exa hosted MCP (https://mcp.exa.ai/mcp)
 
 Usage:
-  npx heyalgo exa mcp-install [options]
+  heyalgo exa mcp-install [options]
 
 Configures Claude Code, OpenAI Codex CLI, and Cursor (when detected).
 
@@ -499,28 +499,31 @@ export function parseFlags(argv) {
 function printHelp(out = process.stdout) {
   out.write(`heyalgo — Official HeyAlgo CLI, Open-Source AI Agent Stack & MCP Installer
 
-Usage:
-  npx heyalgo bench [suite.json]     Multi-provider AI Search API benchmark (Exa vs Tavily/Brave/Serper/Firecrawl/Perplexity)
-  npx heyalgo exa <subcommand>       Native Exa Search, Contents, Snapshot, Decisions & Evals (BYOK, no login)
-  npx heyalgo signal analyze <q>     OpenAI Responses API / Neon AI Gateway buying-signal synthesis
-  npx heyalgo codex <doctor|init>    OpenAI Codex CLI diagnostics & AGENTS.md + eval/workflow scaffolding
-  npx heyalgo stars <owner/repo>     Warm GitHub stargazer community signal monitor (no emails, BYOK token)
-  npx heyalgo cache <subcommand>     Upstash Redis REST caching & Upstash Vector semantic signal store
-  npx heyalgo db <init|history>      Neon Serverless Postgres HTTP SQL schema & run history
-  npx heyalgo doctor [--json]        Inspect local runtime & configured OSS stack integrations (no secrets)
-  npx heyalgo serve [--port 8080]    Run self-hosted Railway-ready Signal Worker HTTP API & status dashboard
-  npx heyalgo check <domain>         Audit any domain's MX/SPF/DMARC/DKIM free (no login)
-  npx heyalgo play [slug]            Browse or inspect signal outbound playbooks (no login)
-  npx --yes github:algominds-ai/heyalgo-cli install
-                                     Add HeyAlgo MCP to Claude, Codex, Cursor & T3 Code (no login, keeps your servers)
-  npx heyalgo login                  Connect your HeyAlgo account & auto-install MCP
-  npx heyalgo status [--json]        Check workspace credits, plan, and canLaunch status
-  npx heyalgo upgrade [--tier id]    Open Stripe Checkout and wait until sending unlocks
-  npx heyalgo tools [--json]         List all 150+ hosted HeyAlgo MCP tools
-  npx heyalgo call <tool> [json]     Invoke any HeyAlgo MCP tool directly
-  npx heyalgo logout                 Remove stored local credentials
+Run a command without installing:  npx --yes github:algominds-ai/heyalgo-cli <command>
+Or install it once:                npm install -g github:algominds-ai/heyalgo-cli
 
-Run \`npx heyalgo bench --help\`, \`exa --help\`, \`signal --help\`, \`codex --help\`, \`stars --help\`, \`cache --help\`, \`db --help\`, \`serve --help\`, or \`install --help\` for details.
+Usage:
+  heyalgo bench [suite.json]     Multi-provider AI Search API benchmark (Exa vs Tavily/Brave/Serper/Firecrawl/Perplexity)
+  heyalgo exa <subcommand>       Native Exa Search, Contents, Snapshot, Decisions & Evals (BYOK, no login)
+  heyalgo signal analyze <q>     OpenAI Responses API / Neon AI Gateway buying-signal synthesis
+  heyalgo codex <doctor|init>    OpenAI Codex CLI diagnostics & AGENTS.md + eval/workflow scaffolding
+  heyalgo stars <owner/repo>     Warm GitHub stargazer community signal monitor (no emails, BYOK token)
+  heyalgo cache <subcommand>     Upstash Redis REST caching & Upstash Vector semantic signal store
+  heyalgo db <init|history>      Neon Serverless Postgres HTTP SQL schema & run history
+  heyalgo doctor [--json]        Inspect local runtime & configured OSS stack integrations (no secrets)
+  heyalgo serve [--port 8080]    Run self-hosted Railway-ready Signal Worker HTTP API & status dashboard
+  heyalgo check <domain>         Audit any domain's MX/SPF/DMARC/DKIM free (no login)
+  heyalgo play [slug]            Browse or inspect signal outbound playbooks (no login)
+  npx --yes github:algominds-ai/heyalgo-cli install
+                                 Add HeyAlgo MCP to Claude, Codex, Cursor & T3 Code (no login, keeps your servers)
+  heyalgo login                  Connect your HeyAlgo account & auto-install MCP
+  heyalgo status [--json]        Check workspace credits, plan, and canLaunch status
+  heyalgo upgrade [--tier id]    Open Stripe Checkout and wait until sending unlocks
+  heyalgo tools [--json]         List all 150+ hosted HeyAlgo MCP tools
+  heyalgo call <tool> [json]     Invoke any HeyAlgo MCP tool directly
+  heyalgo logout                 Remove stored local credentials
+
+Run \`heyalgo bench --help\`, \`exa --help\`, \`signal --help\`, \`codex --help\`, \`stars --help\`, \`cache --help\`, \`db --help\`, \`serve --help\`, or \`install --help\` for details.
 
 Options:
   --json                 Machine-readable JSON output (ideal for AI agents)
@@ -545,15 +548,15 @@ Requires EXA_API_KEY (except \`mcp-install\`). No HeyAlgo account required.
 Get a key at https://dashboard.exa.ai/api-keys
 
 Usage:
-  npx heyalgo exa search <query> [options]        Live AI web search with highlights, text, or summary
-  npx heyalgo exa contents <url...> [options]     Extract clean page contents/highlights for URLs
-  npx heyalgo exa snapshot <query> --as-of DATE   Search the web as it existed on YYYY-MM-DD (Exa Snapshot)
-  npx heyalgo exa decide <query> [options]        Typed probability answers via Exa Decisions (default: B2B qualify)
-  npx heyalgo exa diff <query> --as-of DATE       Compare live web vs. Exa Snapshot to surface buying/doc changes
-  npx heyalgo exa eval [suite.json] [--json]      Run search, Decisions & Snapshot quality/latency eval suite
-  npx heyalgo exa mcp-install [options]           Install Exa hosted MCP into Claude Code, Codex, and Cursor
+  heyalgo exa search <query> [options]        Live AI web search with highlights, text, or summary
+  heyalgo exa contents <url...> [options]     Extract clean page contents/highlights for URLs
+  heyalgo exa snapshot <query> --as-of DATE   Search the web as it existed on YYYY-MM-DD (Exa Snapshot)
+  heyalgo exa decide <query> [options]        Typed probability answers via Exa Decisions (default: B2B qualify)
+  heyalgo exa diff <query> --as-of DATE       Compare live web vs. Exa Snapshot to surface buying/doc changes
+  heyalgo exa eval [suite.json] [--json]      Run search, Decisions & Snapshot quality/latency eval suite
+  heyalgo exa mcp-install [options]           Install Exa hosted MCP into Claude Code, Codex, and Cursor
 
-Options (run \`npx heyalgo exa <subcommand> --help\` for subcommand details & eval schema):
+Options (run \`heyalgo exa <subcommand> --help\` for subcommand details & eval schema):
   -n, --num <1-100>            Number of results (default: 5; decide: 8)
   --type <mode>                Search mode: auto, fast, deep, lite, neural (Snapshot: auto, lite)
   --category <name>            Exa category filter (e.g. company, news, research paper, people)
@@ -636,7 +639,7 @@ async function cmdLogin(flags, io) {
     }
 
     if (poll.status === "expired") {
-      throw new Error(poll.message || "Claim link expired. Run `npx heyalgo login` again.");
+      throw new Error(poll.message || "Claim link expired. Run `npx --yes github:algominds-ai/heyalgo-cli login` again.");
     }
 
     const savedPath = writeConfig(
@@ -673,19 +676,19 @@ async function cmdLogin(flags, io) {
           io.stdout.write(`  ✓ Auto-configured MCP for ${item.client}${suffix}\n`);
         }
       }
-      io.stdout.write(`\nNext: run \`npx heyalgo status\` or open Claude Code and start finding buyers.\n`);
+      io.stdout.write(`\nNext: run \`npx --yes github:algominds-ai/heyalgo-cli status\` or open Claude Code and start finding buyers.\n`);
     }
 
     return 0;
   }
 
-  throw new Error("Timed out waiting for approval. Run `npx heyalgo login` again.");
+  throw new Error("Timed out waiting for approval. Run `npx --yes github:algominds-ai/heyalgo-cli login` again.");
 }
 
 function requireAuth(env) {
   const cfg = readConfig(env);
   if (!cfg.accessToken) {
-    throw new Error("Not signed in. Run `npx heyalgo login` first.");
+    throw new Error("Not signed in. Run `npx --yes github:algominds-ai/heyalgo-cli login` first.");
   }
   return cfg;
 }
@@ -704,7 +707,7 @@ async function cmdStatus(flags, io) {
 
   const d = res.data || {};
   io.stdout.write(`Workspace:  ${d.workspaceId}\n`);
-  io.stdout.write(`Can launch: ${d.canLaunch ? "yes" : "no (run `npx heyalgo upgrade`)"}\n`);
+  io.stdout.write(`Can launch: ${d.canLaunch ? "yes" : "no (run `npx --yes github:algominds-ai/heyalgo-cli upgrade`)"}\n`);
   io.stdout.write(`Plan:       ${d.subscription?.currentTier?.id ?? "free"}\n`);
   io.stdout.write(`Credits:    ${d.credits?.available ?? "unknown"}\n`);
   return 0;
@@ -776,7 +779,7 @@ async function cmdCall(positional, flags, io) {
   const cfg = requireAuth(io.env);
   const [toolName, rawJson] = positional;
   if (!toolName) {
-    throw new Error("Usage: npx heyalgo call <toolName> ['{\"key\":\"value\"}']");
+    throw new Error("Usage: heyalgo call <toolName> ['{\"key\":\"value\"}']");
   }
 
   let args = {};
@@ -801,7 +804,7 @@ async function cmdCall(positional, flags, io) {
 async function cmdCheck(positional, flags, io) {
   const [domain] = positional;
   if (!domain) {
-    throw new Error("Usage: npx heyalgo check <domain> [--json]");
+    throw new Error("Usage: heyalgo check <domain> [--json]");
   }
 
   const origin = resolveOrigin(io.env);
@@ -830,7 +833,7 @@ async function cmdCheck(positional, flags, io) {
     `\nFull shareable report: ${origin}/check?domain=${encodeURIComponent(report.domain)}\n`,
   );
   io.stdout.write(
-    "Next: run `npx heyalgo login` to spin up pre-warmed sending domains or find 10 buyers free.\n",
+    "Next: run `npx --yes github:algominds-ai/heyalgo-cli login` to spin up pre-warmed sending domains or find 10 buyers free.\n",
   );
   return 0;
 }
@@ -853,7 +856,7 @@ async function cmdPlay(positional, flags, io) {
     io.stdout.write(`Channels: ${(playbook.channels ?? []).join(", ")}\n`);
     io.stdout.write(`Share:    ${playbook.shareUrl}\n\n`);
     io.stdout.write(`Agent prompt:\n${playbook.claudePrompt}\n\n`);
-    io.stdout.write("Run `npx heyalgo login` to execute this playbook inside Claude Code, Cursor, or Codex.\n");
+    io.stdout.write("Run `npx --yes github:algominds-ai/heyalgo-cli login` to execute this playbook inside Claude Code, Cursor, or Codex.\n");
     return 0;
   }
 
@@ -876,7 +879,7 @@ async function cmdPlay(positional, flags, io) {
     const tag = item.kind === "community" ? "community" : "curated";
     io.stdout.write(`  ${item.slug.padEnd(32)} [${item.segment}/${tag}] ${item.title}\n`);
   }
-  io.stdout.write("\nInspect any playbook: npx heyalgo play <slug>\n");
+  io.stdout.write("\nInspect any playbook: npx --yes github:algominds-ai/heyalgo-cli play <slug>\n");
   return 0;
 }
 
@@ -949,7 +952,7 @@ async function cmdExa(positional, flags, io) {
 
   if (!Object.hasOwn(EXA_SUBCOMMAND_FLAGS, sub)) {
     const valid = Object.keys(EXA_SUBCOMMAND_FLAGS).join(", ");
-    throw new Error(`Unknown exa subcommand: "${sub}". Valid subcommands: ${valid}. Run \`npx heyalgo exa --help\` for usage.`);
+    throw new Error(`Unknown exa subcommand: "${sub}". Valid subcommands: ${valid}. Run \`heyalgo exa --help\` for usage.`);
   }
 
   assertAllowedFlags(flags, EXA_SUBCOMMAND_FLAGS[sub], `heyalgo exa ${sub}`);
@@ -965,8 +968,8 @@ async function cmdExa(positional, flags, io) {
     if (!query) {
       throw new Error(
         sub === "snapshot"
-          ? "Usage: npx heyalgo exa snapshot <query> --as-of YYYY-MM-DD [--num 5] [--json]"
-          : "Usage: npx heyalgo exa search <query> [--num 5] [--type auto] [--json]",
+          ? "Usage: heyalgo exa snapshot <query> --as-of YYYY-MM-DD [--num 5] [--json]"
+          : "Usage: heyalgo exa search <query> [--num 5] [--type auto] [--json]",
       );
     }
     const asOf = flags["as-of"];
@@ -1066,7 +1069,7 @@ const isValidSearchCacheEntry = (v) =>
     const query = rest.join(" ").trim();
     if (!query) {
       throw new Error(
-        'Usage: npx heyalgo exa decide <query> [--domain acme.com] [--preset qualify] [--question "key:question"] [--decisions-file rubric.json] [--persist neon] [--json]',
+        'Usage: heyalgo exa decide <query> [--domain acme.com] [--preset qualify] [--question "key:question"] [--decisions-file rubric.json] [--persist neon] [--json]',
       );
     }
     if (flags.persist !== undefined) {
@@ -1208,7 +1211,7 @@ const isValidSearchCacheEntry = (v) =>
 
   if (sub === "eval") {
     if (rest.length > 1) {
-      throw new Error("Usage: npx heyalgo exa eval [suite.json] [--json] (at most one suite path).");
+      throw new Error("Usage: heyalgo exa eval [suite.json] [--json] (at most one suite path).");
     }
     const hasExplicitPath = rest.length === 1;
     const suitePath = hasExplicitPath ? rest[0] : null;
@@ -1401,7 +1404,7 @@ function printSignalHelp(out = process.stdout) {
 Requires EXA_API_KEY plus OPENAI_API_KEY (or NEON_AI_GATEWAY_URL + NEON_AI_GATEWAY_KEY with --gateway neon).
 
 Usage:
-  npx heyalgo signal analyze <query> [options]
+  heyalgo signal analyze <query> [options]
 
 Options:
   -n, --num <1-100>            Exa evidence results (default: 5)
@@ -1426,13 +1429,13 @@ async function cmdSignal(positional, flags, io) {
     return 0;
   }
   if (!Object.hasOwn(SIGNAL_SUBCOMMAND_FLAGS, sub)) {
-    throw new Error(`Unknown signal subcommand: "${sub}". Valid: analyze. Run \`npx heyalgo signal --help\`.`);
+    throw new Error(`Unknown signal subcommand: "${sub}". Valid: analyze. Run \`heyalgo signal --help\`.`);
   }
   assertAllowedFlags(flags, SIGNAL_SUBCOMMAND_FLAGS[sub], `heyalgo signal ${sub}`);
 
   const query = rest.join(" ").trim();
   if (!query) {
-    throw new Error("Usage: npx heyalgo signal analyze <query> [--model gpt-4.1-mini] [--gateway openai|neon] [--json]");
+    throw new Error("Usage: heyalgo signal analyze <query> [--model gpt-4.1-mini] [--gateway openai|neon] [--json]");
   }
   const gateway = flags.gateway || "openai";
   // Validate API mode, provider, cache, and Neon persistence up front before spending Exa credits.
@@ -1565,8 +1568,8 @@ function printCodexHelp(out = process.stdout) {
   out.write(`heyalgo codex — OpenAI Codex CLI diagnostics & repository scaffolding
 
 Usage:
-  npx heyalgo codex doctor [--json]
-  npx heyalgo codex init [--with-workflow] [--force] [--json]
+  heyalgo codex doctor [--json]
+  heyalgo codex init [--with-workflow] [--force] [--json]
 
 Subcommands:
   doctor           Inspect Codex CLI install, ~/.codex/config.toml MCP wiring, AGENTS.md, and env vars (no secrets)
@@ -1586,7 +1589,7 @@ async function cmdCodex(positional, flags, io) {
     return 0;
   }
   if (!Object.hasOwn(CODEX_SUBCOMMAND_FLAGS, sub)) {
-    throw new Error(`Unknown codex subcommand: "${sub}". Valid: doctor, init. Run \`npx heyalgo codex --help\`.`);
+    throw new Error(`Unknown codex subcommand: "${sub}". Valid: doctor, init. Run \`heyalgo codex --help\`.`);
   }
   assertAllowedFlags(flags, CODEX_SUBCOMMAND_FLAGS[sub], `heyalgo codex ${sub}`);
 
@@ -1659,7 +1662,7 @@ when unauthenticated (60 req/hr) or on third-party repos, --source auto switches
 forks and recent issue/PR contributors. Runs 100% locally — zero data is sent to HeyAlgo.
 
 Usage:
-  npx heyalgo stars <owner/repo> [options]
+  heyalgo stars <owner/repo> [options]
 
 Options:
   --source <mode>              auto | stargazers | forks | issues (default: auto)
@@ -1688,11 +1691,11 @@ async function cmdStars(positional, flags, io) {
     return 0;
   }
   if (positional.length === 0) {
-    throw new Error('Missing required repository argument. Usage: npx heyalgo stars <owner/repo> [options] (run `heyalgo stars --help`).');
+    throw new Error('Missing required repository argument. Usage: heyalgo stars <owner/repo> [options] (run `heyalgo stars --help`).');
   }
   assertAllowedFlags(flags, STARS_FLAGS, "heyalgo stars");
   if (positional.length > 1) {
-    throw new Error("Usage: npx heyalgo stars <owner/repo> [options] (expected a single repository argument).");
+    throw new Error("Usage: heyalgo stars <owner/repo> [options] (expected a single repository argument).");
   }
 
   const rawFormat = flags.json ? "json" : String(flags.format ?? "table").trim().toLowerCase();
@@ -1794,12 +1797,12 @@ function printCacheHelp(out = process.stdout) {
 Requires UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (and UPSTASH_VECTOR_REST_* for vector commands).
 
 Usage:
-  npx heyalgo cache status [--json]
-  npx heyalgo cache get <key> [--json]
-  npx heyalgo cache set <key> <value> [--ttl 3600] [--json]
-  npx heyalgo cache del <key> [--json]
-  npx heyalgo cache vector-upsert --id <id> --data <text> [--metadata '{"company":"Acme"}'] [--json]
-  npx heyalgo cache vector-query <query> [--top-k 5] [--json]
+  heyalgo cache status [--json]
+  heyalgo cache get <key> [--json]
+  heyalgo cache set <key> <value> [--ttl 3600] [--json]
+  heyalgo cache del <key> [--json]
+  heyalgo cache vector-upsert --id <id> --data <text> [--metadata '{"company":"Acme"}'] [--json]
+  heyalgo cache vector-query <query> [--top-k 5] [--json]
 `);
 }
 
@@ -1810,7 +1813,7 @@ async function cmdCache(positional, flags, io) {
     return 0;
   }
   if (!Object.hasOwn(CACHE_SUBCOMMAND_FLAGS, sub)) {
-    throw new Error(`Unknown cache subcommand: "${sub}". Run \`npx heyalgo cache --help\`.`);
+    throw new Error(`Unknown cache subcommand: "${sub}". Run \`heyalgo cache --help\`.`);
   }
   assertAllowedFlags(flags, CACHE_SUBCOMMAND_FLAGS[sub], `heyalgo cache ${sub}`);
   const ctx = { env: io.env, fetchImpl: io.fetchImpl };
@@ -1850,7 +1853,7 @@ async function cmdCache(positional, flags, io) {
     const [key, ...valParts] = rest;
     const value = valParts.join(" ");
     if (!key || !value) {
-      throw new Error("Usage: npx heyalgo cache set <key> <value> [--ttl 3600]");
+      throw new Error("Usage: heyalgo cache set <key> <value> [--ttl 3600]");
     }
     const ttl = parseCacheTtl(flags.ttl, DEFAULT_CACHE_TTL_SECONDS, "--ttl");
     const result = await upstashSet(key, value, ttl, ctx, "--ttl");
@@ -1915,8 +1918,8 @@ function printDbHelp(out = process.stdout) {
 Requires NEON_DATABASE_URL (https://neon.com).
 
 Usage:
-  npx heyalgo db init [--json]
-  npx heyalgo db history [--table snapshots|evals|decisions] [--limit 10] [--json]
+  heyalgo db init [--json]
+  heyalgo db history [--table snapshots|evals|decisions] [--limit 10] [--json]
 `);
 }
 
@@ -1970,25 +1973,25 @@ head-to-head on latency, domain hit rate, excerpt richness (normalized to 2,000 
 blind LLM-as-Judge relevance, and native agent capabilities (Snapshot & Decisions).
 
 Usage:
-  npx heyalgo bench [suite.json] [options]
-  npx heyalgo bench --list [--providers a,b] [--json]
-  npx heyalgo bench --dry-run [--providers a,b] [--judge openai] [--json]
+  heyalgo bench [suite.json] [options]
+  heyalgo bench --list [--providers a,b] [--json]
+  heyalgo bench --dry-run [--providers a,b] [--judge openai] [--json]
 
 Examples:
   # Inspect providers and the bundled 8-case suite with zero API keys
-  npx heyalgo bench --list
+  heyalgo bench --list
 
   # Preview exact request counts and cost scope before calling paid APIs
-  npx heyalgo bench --providers exa,serper --dry-run
+  heyalgo bench --providers exa,serper --dry-run
 
   # Run head-to-head and write Markdown + dark-mode HTML scorecards
-  npx heyalgo bench --providers exa,tavily --markdown bench.md --html bench.html
+  heyalgo bench --providers exa,tavily --markdown bench.md --html bench.html
 
   # Add blind LLM-as-Judge relevance grading (requires OPENAI_API_KEY or NEON_AI_GATEWAY_*)
-  npx heyalgo bench --providers exa,serper --judge openai --model ${DEFAULT_OPENAI_MODEL}
+  heyalgo bench --providers exa,serper --judge openai --model ${DEFAULT_OPENAI_MODEL}
 
   # Run a custom benchmark suite JSON file
-  npx heyalgo bench ./my-suite.json --json
+  heyalgo bench ./my-suite.json --json
 
 Supported Providers & Environment Variables:
 ${providerList}
@@ -2039,7 +2042,7 @@ async function cmdBench(positional, flags, io) {
   }
   assertAllowedFlags(flags, BENCH_FLAGS, "heyalgo bench");
   if (positional.length > 1) {
-    throw new Error("Usage: npx heyalgo bench [suite.json] [options] (at most one suite path).");
+    throw new Error("Usage: heyalgo bench [suite.json] [options] (at most one suite path).");
   }
 
   const hasExplicitPath = positional.length === 1;
@@ -2057,7 +2060,7 @@ async function cmdBench(positional, flags, io) {
     if (err && typeof err === "object" && err.code === "ENOENT") {
       const listHint =
         suitePath && /^(?:list|providers)$/i.test(suitePath.trim())
-          ? " Did you mean `npx heyalgo bench --list`?"
+          ? " Did you mean `heyalgo bench --list`?"
           : " Omit the path to run the bundled suite.";
       const safeDisplayPath = sanitizeBenchDisplayText(
         suitePath ?? fileURLToPath(DEFAULT_BENCH_SUITE_URL),
@@ -2374,7 +2377,7 @@ const DOCTOR_ENV_HINTS = {
 
 async function cmdDoctor(flags, io) {
   if (flags.help || flags.h) {
-    io.stdout.write("Usage: npx heyalgo doctor [--json]\nInspect Node runtime and configured OSS stack integrations (never prints secrets).\n");
+    io.stdout.write("Usage: heyalgo doctor [--json]\nInspect Node runtime and configured OSS stack integrations (never prints secrets).\n");
     return 0;
   }
   assertAllowedFlags(flags, DOCTOR_FLAGS, "heyalgo doctor");
@@ -2404,7 +2407,7 @@ async function cmdServe(flags, io) {
       `heyalgo serve — Self-hosted Railway-ready Signal Worker HTTP server
 
 Usage:
-  npx heyalgo serve [--port 8080] [--host 0.0.0.0]
+  heyalgo serve [--port 8080] [--host 0.0.0.0]
 
 Routes:
   GET  /health         JSON health & configured integration booleans (public)
@@ -2479,7 +2482,7 @@ export async function runCli(
       (k) => k !== "help" && k !== "h" && k !== "version" && k !== "v" && k !== "json",
     );
     if (unknownTopFlags.length > 0) {
-      const msg = `Unknown top-level flag "--${unknownTopFlags[0]}". Run \`npx heyalgo --help\`.`;
+      const msg = `Unknown top-level flag "--${unknownTopFlags[0]}". Run \`heyalgo --help\`.`;
       io.stderr.write(flags.json ? `${JSON.stringify({ error: msg })}\n` : `Error: ${msg}\n`);
       return 1;
     }

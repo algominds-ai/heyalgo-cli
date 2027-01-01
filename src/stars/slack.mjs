@@ -116,7 +116,7 @@ export function buildSlackDigestPayload(report, { maxItems = 10 } = {}) {
     elements: [
       {
         type: "plain_text",
-        text: `Warm community signal monitor by heyalgo-cli | npx heyalgo login | ${SLACK_OSS_URL}`,
+        text: `Warm community signal monitor by heyalgo-cli | npx --yes github:algominds-ai/heyalgo-cli login | ${SLACK_OSS_URL}`,
         emoji: false,
       },
     ],

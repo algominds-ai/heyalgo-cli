@@ -22,6 +22,6 @@ Generated: `2026-12-24T01:39:58.796Z`
 ```bash
 export EXA_API_KEY="your-exa-api-key"
 export OPENAI_API_KEY="your-openai-api-key"
-npx heyalgo exa eval --judge openai --model gpt-4.1-mini --markdown evals/BENCHMARK.md
+npx --yes github:algominds-ai/heyalgo-cli exa eval --judge openai --model gpt-4.1-mini --markdown evals/BENCHMARK.md
 ```
 

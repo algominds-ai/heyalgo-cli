@@ -125,24 +125,24 @@ Every integration below uses Node 20+ built-in `fetch` / `node:http` / `node:cry
 
 ```bash
 # Check local Codex CLI, MCP wiring, AGENTS.md, and env vars safely
-npx heyalgo codex doctor
+npx --yes github:algominds-ai/heyalgo-cli codex doctor
 
 # Scaffold AGENTS.md, .codex/eval-suite.json, and a safe step-scoped GitHub Action workflow
-npx heyalgo codex init --with-workflow
+npx --yes github:algominds-ai/heyalgo-cli codex init --with-workflow
 
 # OpenAI Responses API signal synthesis grounded in Upstash-cached Exa search, persisted to Neon Postgres
-npx heyalgo signal analyze "Series A dev tools hiring" --cache --persist neon --model gpt-4.1-mini
+npx --yes github:algominds-ai/heyalgo-cli signal analyze "Series A dev tools hiring" --cache --persist neon --model gpt-4.1-mini
 
 # Run Exa evals with OpenAI Responses API LLM-as-Judge grading + Markdown & HTML scorecards
-npx heyalgo exa eval --judge openai --markdown eval-scorecard.md --html eval-report.html
+npx --yes github:algominds-ai/heyalgo-cli exa eval --judge openai --markdown eval-scorecard.md --html eval-report.html
 
 # Initialize Neon Postgres tables & inspect run history
-npx heyalgo db init
-npx heyalgo db history --table evals --limit 5
+npx --yes github:algominds-ai/heyalgo-cli db init
+npx --yes github:algominds-ai/heyalgo-cli db history --table evals --limit 5
 
 # Upstash Redis & Vector diagnostics
-npx heyalgo cache status
-npx heyalgo cache vector-upsert --id sig-1 --data "Acme raised $18M Series A"
+npx --yes github:algominds-ai/heyalgo-cli cache status
+npx --yes github:algominds-ai/heyalgo-cli cache vector-upsert --id sig-1 --data "Acme raised $18M Series A"
 
 # Self-host on Railway / Docker (requires HEYALGO_SERVER_TOKEN for POST /api/*)
 docker build -t heyalgo-worker . && docker run -p 8080:8080 -e EXA_API_KEY -e HEYALGO_SERVER_TOKEN heyalgo-worker
@@ -229,7 +229,7 @@ Adds `https://app.heyalgo.ai/api/mcp?profile=core` to the AI apps it finds. You 
 ### Or connect with a HeyAlgo login
 
 ```bash
-npx heyalgo login
+npx --yes github:algominds-ai/heyalgo-cli login
 ```
 
 1. Opens `app.heyalgo.ai/mcp/claim` in your browser.
@@ -242,29 +242,29 @@ Prefer direct remote MCP without installing a CLI? Connect your MCP client to `h
 
 | Command | Description |
 |---|---|
-| `npx heyalgo exa search <query>` | Native Exa AI web search with highlights/text/summary (BYOK `EXA_API_KEY`, no login) |
-| `npx heyalgo exa contents <url...>` | Extract clean contents/highlights for URLs, optionally pinned with `--as-of` |
-| `npx heyalgo exa snapshot <query> --as-of DATE` | Date-pinned historical search via Exa Snapshot (`YYYY-MM-DD`) |
-| `npx heyalgo exa decide <query>` | Typed probability account qualification & custom rubrics via Exa Decisions |
-| `npx heyalgo exa diff <query> --as-of DATE` | Compare live search vs. Exa Snapshot to detect launches, pricing & doc changes |
-| `npx heyalgo exa eval [suite.json]` | Run reproducible Exa Search, Decisions & Snapshot quality/latency evals |
-| `npx heyalgo exa mcp-install` | Auto-configure Exa hosted MCP (`https://mcp.exa.ai/mcp`) in Claude Code, Codex & Cursor |
-| `npx heyalgo signal analyze <query>` | OpenAI Responses API / Neon AI Gateway buying-signal synthesis grounded in Exa (`--api`, `--cache`, `--persist neon`) |
-| `npx heyalgo codex <doctor\|init>` | OpenAI Codex CLI diagnostics & non-destructive `AGENTS.md` / eval / GitHub Action workflow scaffolding |
-| `npx heyalgo stars <owner/repo>` | Warm GitHub stargazer community signal monitor (GraphQL/REST, Markdown & Slack digest, no emails) |
-| `npx heyalgo cache <subcommand>` | Upstash Redis REST cache (`status`, `get`, `set`, `del`) & Upstash Vector (`vector-upsert`, `vector-query`) |
-| `npx heyalgo db <init\|history>` | Neon Serverless Postgres HTTP SQL migrations & persisted run history (`snapshots`, `evals`, `decisions`) |
-| `npx heyalgo doctor [--json]` | Inspect Node version & configured stack integrations without printing secrets |
-| `npx heyalgo serve [--port 8080]` | Self-hosted Railway-ready Signal Worker HTTP API & status dashboard |
+| `npx --yes github:algominds-ai/heyalgo-cli exa search <query>` | Native Exa AI web search with highlights/text/summary (BYOK `EXA_API_KEY`, no login) |
+| `npx --yes github:algominds-ai/heyalgo-cli exa contents <url...>` | Extract clean contents/highlights for URLs, optionally pinned with `--as-of` |
+| `npx --yes github:algominds-ai/heyalgo-cli exa snapshot <query> --as-of DATE` | Date-pinned historical search via Exa Snapshot (`YYYY-MM-DD`) |
+| `npx --yes github:algominds-ai/heyalgo-cli exa decide <query>` | Typed probability account qualification & custom rubrics via Exa Decisions |
+| `npx --yes github:algominds-ai/heyalgo-cli exa diff <query> --as-of DATE` | Compare live search vs. Exa Snapshot to detect launches, pricing & doc changes |
+| `npx --yes github:algominds-ai/heyalgo-cli exa eval [suite.json]` | Run reproducible Exa Search, Decisions & Snapshot quality/latency evals |
+| `npx --yes github:algominds-ai/heyalgo-cli exa mcp-install` | Auto-configure Exa hosted MCP (`https://mcp.exa.ai/mcp`) in Claude Code, Codex & Cursor |
+| `npx --yes github:algominds-ai/heyalgo-cli signal analyze <query>` | OpenAI Responses API / Neon AI Gateway buying-signal synthesis grounded in Exa (`--api`, `--cache`, `--persist neon`) |
+| `npx --yes github:algominds-ai/heyalgo-cli codex <doctor\|init>` | OpenAI Codex CLI diagnostics & non-destructive `AGENTS.md` / eval / GitHub Action workflow scaffolding |
+| `npx --yes github:algominds-ai/heyalgo-cli stars <owner/repo>` | Warm GitHub stargazer community signal monitor (GraphQL/REST, Markdown & Slack digest, no emails) |
+| `npx --yes github:algominds-ai/heyalgo-cli cache <subcommand>` | Upstash Redis REST cache (`status`, `get`, `set`, `del`) & Upstash Vector (`vector-upsert`, `vector-query`) |
+| `npx --yes github:algominds-ai/heyalgo-cli db <init\|history>` | Neon Serverless Postgres HTTP SQL migrations & persisted run history (`snapshots`, `evals`, `decisions`) |
+| `npx --yes github:algominds-ai/heyalgo-cli doctor [--json]` | Inspect Node version & configured stack integrations without printing secrets |
+| `npx --yes github:algominds-ai/heyalgo-cli serve [--port 8080]` | Self-hosted Railway-ready Signal Worker HTTP API & status dashboard |
 | `npx --yes github:algominds-ai/heyalgo-cli install [--profile core] [--client <name>] [--dry-run] [--json]` | Add the hosted HeyAlgo MCP to Claude Code, Codex, Cursor & T3 Code, and show the page to open for Claude Desktop (no login) |
-| `npx heyalgo login` | Human-in-the-loop claim ceremony + auto-configure HeyAlgo MCP |
-| `npx heyalgo check <domain> [--json]` | Free live MX/SPF/DMARC/DKIM outbound deliverability audit (no login) |
-| `npx heyalgo play [slug] [--segment saas]` | Browse or inspect curated & community signal playbooks (no login) |
-| `npx heyalgo status [--json]` | Inspect workspace credits, plan, and `canLaunch` status |
-| `npx heyalgo upgrade [--tier team-20000]` | Open Stripe Checkout and poll until sending unlocks |
-| `npx heyalgo tools [--json]` | List all hosted HeyAlgo MCP tools |
-| `npx heyalgo call <tool> [json]` | Invoke any MCP tool directly (exits `2` on `billing_required`) |
-| `npx heyalgo logout` | Clear stored local credentials |
+| `npx --yes github:algominds-ai/heyalgo-cli login` | Human-in-the-loop claim ceremony + auto-configure HeyAlgo MCP |
+| `npx --yes github:algominds-ai/heyalgo-cli check <domain> [--json]` | Free live MX/SPF/DMARC/DKIM outbound deliverability audit (no login) |
+| `npx --yes github:algominds-ai/heyalgo-cli play [slug] [--segment saas]` | Browse or inspect curated & community signal playbooks (no login) |
+| `npx --yes github:algominds-ai/heyalgo-cli status [--json]` | Inspect workspace credits, plan, and `canLaunch` status |
+| `npx --yes github:algominds-ai/heyalgo-cli upgrade [--tier team-20000]` | Open Stripe Checkout and poll until sending unlocks |
+| `npx --yes github:algominds-ai/heyalgo-cli tools [--json]` | List all hosted HeyAlgo MCP tools |
+| `npx --yes github:algominds-ai/heyalgo-cli call <tool> [json]` | Invoke any MCP tool directly (exits `2` on `billing_required`) |
+| `npx --yes github:algominds-ai/heyalgo-cli logout` | Clear stored local credentials |
 
 ## Copy-Paste Agent Templates
 

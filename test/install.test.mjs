@@ -531,6 +531,17 @@ describe("heyalgo install", { skip: process.platform === "win32" }, () => {
     }
   });
 
+  test("printed commands use one form that runs without installing", () => {
+    const files = ["README.md", "templates", "src", "sql", "evals"].flatMap((name) => {
+      const path = fileURLToPath(new URL(`../${name}`, import.meta.url));
+      return statSync(path).isDirectory()
+        ? readdirSync(path, { recursive: true }).map((file) => join(path, file)).filter((file) => statSync(file).isFile())
+        : [path];
+    });
+    assert.ok(files.length > 20);
+    assert.deepEqual(files.filter((file) => readFileSync(file, "utf8").includes("npx heyalgo")), []);
+  });
+
   test("CLAUDE_CONFIG_DIR and CODEX_HOME are respected", () => {
     const h = makeHome({ dirs: ["work-claude", "work-codex"] });
     const env = { CLAUDE_CONFIG_DIR: h.path("work-claude"), CODEX_HOME: h.path("work-codex") };

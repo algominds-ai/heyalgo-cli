@@ -76,7 +76,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
 
     const benchListArg = makeIo({});
     assert.equal(await runCli(["bench", "list"], benchListArg.io), 1);
-    assert.match(benchListArg.stderr, /Did you mean `npx heyalgo bench --list`/);
+    assert.match(benchListArg.stderr, /Did you mean `heyalgo bench --list`/);
   });
 
   it("validates all provider names before checking keys and reports all missing keys together", () => {
