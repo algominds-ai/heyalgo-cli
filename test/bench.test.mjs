@@ -430,23 +430,45 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     assert.ok(renderBenchMarkdown(judgeFailReport).includes("FAILED"));
     assert.ok(renderBenchHtml(judgeFailReport).includes("judge err"));
 
-    // 3. Capability-only suite against provider without support -> corePassRate=null, allPassed=false
-    const capOnlyReport = await runSearchBenchmark(
+    // 3. Capability-only suite against provider without support -> rejected preflight with ZERO fetch calls (saves paid credits)
+    let unsupportedFetchCalls = 0;
+    await assert.rejects(
+      () =>
+        runSearchBenchmark(
+          {
+            name: "CapOnly",
+            cases: [{ id: "snap", mode: "snapshot", query: "test", snapshotAsOf: "2026-12-01" }],
+          },
+          { providers: ["exa", "tavily"] },
+          {
+            env: { EXA_API_KEY: "test_exa", TAVILY_API_KEY: "test_tav" },
+            fetchImpl: async () => {
+              unsupportedFetchCalls++;
+              return new Response("{}", { status: 200 });
+            },
+          },
+        ),
+      /cannot evaluate any case/,
+    );
+    assert.equal(unsupportedFetchCalls, 0, "must fail preflight before spending any provider/judge API calls");
+    // Exa-only capability suite still runs cleanly with corePassRate=null and renders `n/a (0 core cases)`
+    const capOnlyExaReport = await runSearchBenchmark(
       {
-        name: "CapOnly",
+        name: "CapOnlyExa",
         cases: [{ id: "snap", mode: "snapshot", query: "test", snapshotAsOf: "2026-12-01" }],
       },
-      { providers: ["tavily"] },
+      { providers: ["exa"] },
       {
-        env: { TAVILY_API_KEY: "test_tav" },
-        fetchImpl: async () => new Response("{}", { status: 200 }),
+        env: { EXA_API_KEY: "test_exa" },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ results: [{ url: "https://example.org", title: "Ok", highlights: ["ok"] }] }), {
+            status: 200,
+          }),
       },
     );
-    assert.equal(capOnlyReport.providers[0].corePassRate, null);
-    assert.equal(capOnlyReport.providers[0].evaluatedCases, 0);
-    assert.equal(capOnlyReport.anyProviderUnevaluated, true);
-    assert.equal(capOnlyReport.allPassed, false);
-    assert.ok(renderBenchMarkdown(capOnlyReport).includes("n/a (0 core cases)"));
+    assert.equal(capOnlyExaReport.providers[0].corePassRate, null);
+    assert.equal(capOnlyExaReport.providers[0].evaluatedCases, 1);
+    assert.ok(renderBenchMarkdown(capOnlyExaReport).includes("n/a (0 core cases)"));
 
     // 4. Malformed base URL with embedded credentials MUST NOT leak credentials into CLI or JSON output
     const fakeCred = ["demo", "cred", "98765"].join("_");
@@ -1561,6 +1583,95 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     };
     assert.ok(renderBenchMarkdown(partialProvidersReport).includes("unsupported"));
     assert.ok(renderBenchHtml(partialProvidersReport).includes("unsupported"));
+
+    // 30. Custom suite metadata, queries (--list), and assertion failure strings scrub credentials; empty-message exception still marks errored even with minResults=0; malformed suite JSON does not trigger Sentry reporting
+    const dirMeta = mkdtempSync(join(tmpdir(), "heyalgo-bench-meta-"));
+    try {
+      const cfgKey = ["cfg", "suite", "tok", "6123"].join("_");
+      const metaSuite = {
+        name: `Suite https://u:namePass@internal.example/a ${cfgKey}`,
+        description: "Desc postgres://u:descPass@db.internal/app",
+        cases: [
+          {
+            id: "case-https://u:idPass@internal.example/b",
+            category: "cat-https://u:catPass@internal.example/c",
+            mode: "search",
+            query: `Find https://u:queryPass@internal.example/q ${cfgKey}`,
+            expectedDomains: ["https://u:domPass@missing.example"],
+            expectedKeywords: [`kw-${cfgKey}-postgres://u:kwPass@db.internal/x`],
+          },
+        ],
+      };
+      const metaFile = join(dirMeta, "meta.json");
+      writeFileSync(metaFile, JSON.stringify(metaSuite));
+
+      // --list and --dry-run scrub suite metadata & queries
+      const listCap = makeIo({ SERPER_API_KEY: cfgKey });
+      assert.equal(await runCli(["bench", metaFile, "--list", "--json"], listCap.io), 0);
+      const dryMetaCap = makeIo({ SERPER_API_KEY: cfgKey });
+      assert.equal(await runCli(["bench", metaFile, "--providers", "serper", "--dry-run", "--json"], dryMetaCap.io), 0);
+
+      // live run + Markdown + HTML scrub suite metadata, case id/category, and failed assertion messages
+      const metaRun = await runSearchBenchmark(
+        metaSuite,
+        { providers: ["serper"] },
+        {
+          env: { SERPER_API_KEY: cfgKey },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ organic: [{ link: "https://other.example", title: "Other", snippet: "other" }] }),
+              { status: 200 },
+            ),
+        },
+      );
+      const metaDump =
+        listCap.stdout +
+        dryMetaCap.stdout +
+        JSON.stringify(metaRun) +
+        renderBenchMarkdown(metaRun) +
+        renderBenchHtml(metaRun);
+      for (const leaked of ["namePass", "descPass", "idPass", "catPass", "queryPass", "domPass", "kwPass", cfgKey]) {
+        assert.equal(metaDump.includes(leaked), false, `suite output must not leak ${leaked}`);
+      }
+
+      // Empty-message exception with minResults: 0 MUST still be treated as errored and skip judge
+      let judgeCalledOnEmptyErr = false;
+      const emptyErrReport = await runSearchBenchmark(
+        { name: "EmptyErr", cases: [{ id: "ee0", mode: "search", query: "test", minResults: 0 }] },
+        { providers: ["tavily"] },
+        {
+          env: { TAVILY_API_KEY: "test_tav" },
+          fetchImpl: async () => {
+            throw new Error("");
+          },
+          judgeCase: async () => {
+            judgeCalledOnEmptyErr = true;
+            return { overall: 100 };
+          },
+        },
+      );
+      assert.equal(emptyErrReport.allPassed, false);
+      assert.equal(emptyErrReport.providers[0].cases[0].errored, true);
+      assert.equal(emptyErrReport.providers[0].cases[0].latencyMs, null);
+      assert.equal(emptyErrReport.providers[0].cases[0].failures[0], "Tavily request failed.");
+      assert.equal(judgeCalledOnEmptyErr, false);
+
+      // Malformed suite JSON classified as user-input error (no Sentry report sent even when HEYALGO_SENTRY_DSN is set)
+      let sentryCalls = 0;
+      const badJsonPath = join(dirMeta, "broken.json");
+      writeFileSync(badJsonPath, "{broken");
+      const sentryCap = makeIo(
+        { EXA_API_KEY: "test_exa", HEYALGO_SENTRY_DSN: "https://public@o1.ingest.sentry.io/1" },
+        async () => {
+          sentryCalls++;
+          return new Response("{}", { status: 200 });
+        },
+      );
+      assert.equal(await runCli(["bench", badJsonPath], sentryCap.io), 1);
+      assert.equal(sentryCalls, 0, "malformed suite JSON must not trigger Sentry error reporting");
+    } finally {
+      rmSync(dirMeta, { recursive: true, force: true });
+    }
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {

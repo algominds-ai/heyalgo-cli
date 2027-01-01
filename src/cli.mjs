@@ -39,6 +39,7 @@ import {
   buildBenchPlan,
   detectConfiguredBenchProviders,
   runSearchBenchmark,
+  sanitizeBenchDisplayText,
   validateBenchProviderNames,
   validateBenchSuite,
   validateSafeJudgeConfig,
@@ -2089,7 +2090,7 @@ async function cmdBench(positional, flags, io) {
       (p) => !filterIds || filterIds.has(p.id),
     );
     const payload = {
-      suite: suite.name || "AI Agent Search API Benchmark",
+      suite: sanitizeBenchDisplayText(suite.name || "AI Agent Search API Benchmark", io.env, 200),
       totalCases: suite.cases.length,
       providers: providers.map((p) => ({
         id: p.id,
@@ -2099,10 +2100,14 @@ async function cmdBench(positional, flags, io) {
         capabilities: p.capabilities,
       })),
       cases: suite.cases.map((c, idx) => ({
-        id: typeof c.id === "string" && c.id.trim() ? c.id.trim() : `case-${idx + 1}`,
-        category: c.category || c.mode || "search",
+        id: sanitizeBenchDisplayText(
+          typeof c.id === "string" && c.id.trim() ? c.id.trim() : `case-${idx + 1}`,
+          io.env,
+          120,
+        ),
+        category: sanitizeBenchDisplayText(c.category || c.mode || "search", io.env, 120),
         mode: c.mode || "search",
-        query: c.query,
+        query: sanitizeBenchDisplayText(c.query, io.env, 240),
       })),
     };
     if (flags.json) {
@@ -2509,7 +2514,7 @@ export async function runCli(
     const isUserInputError =
       !isRuntimeJsError &&
       !isEnvConfigError &&
-      /^(?:Usage:|Invalid --|Invalid boolean|Invalid date|Missing required|Missing value|Missing API key|Unknown (?:command|benchmark|exa|signal|codex|cache|db|or unsupported)|Unsupported --|Unexpected argument|Flags?\b|Eval suite|Benchmark suite|Could not load benchmark suite|Duplicate benchmark case|cases\[\d+\]|snapshotDaysAgo must be|No search provider|Provider "[^"]+" requested|Not signed in|Second argument|Refusing to write|Report output path)/i.test(
+      /^(?:Usage:|Invalid --|Invalid boolean|Invalid date|Invalid benchmark suite JSON|Missing required|Missing value|Missing API key|Unknown (?:command|benchmark|exa|signal|codex|cache|db|or unsupported)|Unsupported --|Unexpected argument|Flags?\b|Eval suite|Benchmark suite|Could not read benchmark suite|Selected provider\(s\) \[[^\]]+\] cannot evaluate any case|Duplicate benchmark case|cases\[\d+\]|snapshotDaysAgo must be|No search provider|Provider "[^"]+" requested|Not signed in|Second argument|Refusing to write|Report output path)/i.test(
         message,
       );
     if (!isUserInputError) {

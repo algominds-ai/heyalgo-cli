@@ -815,35 +815,46 @@ export function validateSafeJudgeConfig(gateway, env = process.env, { requireKey
   }
 }
 
+export function sanitizeBenchDisplayText(rawText, env = process.env, maxLen = 240) {
+  return sanitizeMarkupAndSecrets(rawText, collectConfiguredSecrets(env), maxLen, 4096);
+}
+
+function summarizeProviderCaseSupport(suite, providerId) {
+  const spec = BENCH_PROVIDERS[providerId];
+  let coreQueries = 0;
+  let capabilityQueries = 0;
+  let unsupportedCases = 0;
+  for (const c of suite.cases) {
+    const mode = c.mode || "search";
+    if (mode === "search") {
+      coreQueries++;
+    } else if ((mode === "snapshot" && spec.capabilities.snapshot) || (mode === "decide" && spec.capabilities.decisions)) {
+      capabilityQueries++;
+    } else {
+      unsupportedCases++;
+    }
+  }
+  return {
+    coreQueries,
+    capabilityQueries,
+    unsupportedCases,
+    totalSearchCalls: coreQueries + capabilityQueries,
+  };
+}
+
 export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = null, api = null, model = null } = {}, env = process.env) {
   validateBenchSuite(suite);
   const selectedIds = resolveSelectedBenchProviders(providers, env, { requireKeys: false });
   const providerPlans = selectedIds.map((id) => {
     const spec = BENCH_PROVIDERS[id];
-    let coreQueries = 0;
-    let capabilityQueries = 0;
-    let unsupportedCases = 0;
-    for (const c of suite.cases) {
-      const mode = c.mode || "search";
-      if (mode === "search") {
-        coreQueries++;
-      } else if ((mode === "snapshot" && spec.capabilities.snapshot) || (mode === "decide" && spec.capabilities.decisions)) {
-        capabilityQueries++;
-      } else {
-        unsupportedCases++;
-      }
-    }
-    const searchCalls = coreQueries + capabilityQueries;
+    const counts = summarizeProviderCaseSupport(suite, id);
     return {
       id,
       label: spec.label,
       envVar: spec.envVar,
       configured: Boolean(env?.[spec.envVar]?.trim()),
-      coreQueries,
-      capabilityQueries,
-      unsupportedCases,
-      totalSearchCalls: searchCalls,
-      estimatedJudgeCalls: judgeMode ? searchCalls : 0,
+      ...counts,
+      estimatedJudgeCalls: judgeMode ? counts.totalSearchCalls : 0,
     };
   });
 
@@ -891,7 +902,7 @@ export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = n
   }
 
   return {
-    suite: suite.name || "AI Agent Search API Benchmark",
+    suite: sanitizeBenchDisplayText(suite.name || "AI Agent Search API Benchmark", env, 200),
     totalCases: suite.cases.length,
     ready:
       missingEnvVars.length === 0 &&
@@ -918,8 +929,9 @@ async function fetchJsonStrict(url, init, secrets, providerLabel, fetchImpl, tim
     });
     raw = await readBoundedText(res);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`${providerLabel} request failed: ${sanitizeErrorText(msg, secrets)}`);
+    const msg = err instanceof Error ? err.message : String(err ?? "");
+    const safeMsg = sanitizeErrorText(msg, secrets);
+    throw new Error(`${providerLabel} request failed${safeMsg ? `: ${safeMsg}` : "."}`);
   }
   let body = null;
   if (raw) {
@@ -1322,7 +1334,8 @@ function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
       const hit = results.some((r) => matchesDomain(r.url, domain));
       if (!hit) {
         allHit = false;
-        failures.push(`Expected domain "${domain}" not found in top ${results.length} results.`);
+        const safeDomain = sanitizeErrorString(domain, secrets, 120);
+        failures.push(`Expected domain "${safeDomain}" not found in top ${results.length} results.`);
       }
     }
     domainMatched = allHit;
@@ -1331,8 +1344,9 @@ function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
   if (Array.isArray(testCase.expectedAnyDomain) && testCase.expectedAnyDomain.length > 0) {
     const hit = testCase.expectedAnyDomain.some((domain) => results.some((r) => matchesDomain(r.url, domain)));
     if (!hit) {
+      const safeDomains = testCase.expectedAnyDomain.map((d) => sanitizeErrorString(d, secrets, 80)).join(", ");
       failures.push(
-        `None of expected domains [${testCase.expectedAnyDomain.join(", ")}] found in top ${results.length} results.`,
+        `None of expected domains [${safeDomains}] found in top ${results.length} results.`,
       );
     }
     domainMatched = domainMatched === null ? hit : domainMatched && hit;
@@ -1348,7 +1362,8 @@ function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
     for (const kw of testCase.expectedKeywords) {
       if (!corpus.includes(String(kw).toLowerCase())) {
         allKw = false;
-        failures.push(`Expected keyword "${kw}" not found in returned titles/snippets.`);
+        const safeKw = sanitizeErrorString(kw, secrets, 120);
+        failures.push(`Expected keyword "${safeKw}" not found in returned titles/snippets.`);
       }
     }
     keywordMatched = allKw;
@@ -1357,37 +1372,39 @@ function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
   if (testCase.expectedDecisions && isPlainObject(testCase.expectedDecisions)) {
     const ansObj = isPlainObject(answers) ? answers : {};
     for (const [qKey, rule] of Object.entries(testCase.expectedDecisions)) {
+      const safeQKey = sanitizeErrorString(qKey, secrets, 80);
       const ans = Object.hasOwn(ansObj, qKey) ? ansObj[qKey] : undefined;
       if (!ans) {
-        failures.push(`Missing decision answer for "${qKey}".`);
+        failures.push(`Missing decision answer for "${safeQKey}".`);
         continue;
       }
       if (ans.type === "refusal") {
-        failures.push(`Decision "${qKey}" returned refusal.`);
+        failures.push(`Decision "${safeQKey}" returned refusal.`);
         continue;
       }
       if (rule.choice !== undefined && ans.choice !== rule.choice) {
+        const safeExpectedChoice = sanitizeErrorString(String(rule.choice), secrets, 60);
         const safeChoice =
           typeof ans.choice === "string"
             ? sanitizeErrorString(ans.choice, secrets, 60)
             : ans.choice === null || ans.choice === undefined
               ? "missing"
               : "non-string";
-        failures.push(`Decision "${qKey}" expected choice "${rule.choice}", got "${safeChoice}".`);
+        failures.push(`Decision "${safeQKey}" expected choice "${safeExpectedChoice}", got "${safeChoice}".`);
       }
       const noulVal = typeof ans.noul === "number" && Number.isFinite(ans.noul) ? ans.noul : null;
       const scoreVal = typeof ans.score === "number" && Number.isFinite(ans.score) ? ans.score : null;
       if (rule.minNoul !== undefined && !(noulVal !== null && noulVal >= rule.minNoul)) {
-        failures.push(`Decision "${qKey}" expected noul >= ${rule.minNoul}, got ${noulVal ?? "non-numeric"}.`);
+        failures.push(`Decision "${safeQKey}" expected noul >= ${rule.minNoul}, got ${noulVal ?? "non-numeric"}.`);
       }
       if (rule.maxNoul !== undefined && !(noulVal !== null && noulVal <= rule.maxNoul)) {
-        failures.push(`Decision "${qKey}" expected noul <= ${rule.maxNoul}, got ${noulVal ?? "non-numeric"}.`);
+        failures.push(`Decision "${safeQKey}" expected noul <= ${rule.maxNoul}, got ${noulVal ?? "non-numeric"}.`);
       }
       if (rule.minScore !== undefined && !(scoreVal !== null && scoreVal >= rule.minScore)) {
-        failures.push(`Decision "${qKey}" expected score >= ${rule.minScore}, got ${scoreVal ?? "non-numeric"}.`);
+        failures.push(`Decision "${safeQKey}" expected score >= ${rule.minScore}, got ${scoreVal ?? "non-numeric"}.`);
       }
       if (rule.maxScore !== undefined && !(scoreVal !== null && scoreVal <= rule.maxScore)) {
-        failures.push(`Decision "${qKey}" expected score <= ${rule.maxScore}, got ${scoreVal ?? "non-numeric"}.`);
+        failures.push(`Decision "${safeQKey}" expected score <= ${rule.maxScore}, got ${scoreVal ?? "non-numeric"}.`);
       }
     }
   }
@@ -1403,9 +1420,17 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
   const secrets = collectConfiguredSecrets(env);
   const judgingRequested = typeof ctx.judgeCase === "function";
 
-  // Pre-validate base URLs up front so misconfigured endpoints fail immediately before any paid queries.
+  // Pre-validate base URLs and supported-case coverage up front so unrunnable plans fail BEFORE any paid API calls.
   for (const providerId of selectedIds) {
     resolveProviderBaseUrl(providerId, env);
+  }
+  const unsupportedProviders = selectedIds.filter(
+    (providerId) => summarizeProviderCaseSupport(suite, providerId).totalSearchCalls === 0,
+  );
+  if (unsupportedProviders.length > 0) {
+    throw new Error(
+      `Selected provider(s) [${unsupportedProviders.join(", ")}] cannot evaluate any case in this suite (0 supported cases). Remove them via --providers or add mode: "search" cases.`,
+    );
   }
 
   const providerSummaries = [];
@@ -1416,24 +1441,28 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
 
     for (let i = 0; i < suite.cases.length; i++) {
       const testCase = suite.cases[i];
-      const id = typeof testCase.id === "string" && testCase.id.trim() ? testCase.id.trim() : `case-${i + 1}`;
+      const rawId = typeof testCase.id === "string" && testCase.id.trim() ? testCase.id.trim() : `case-${i + 1}`;
       const mode = testCase.mode || "search";
+      const safeId = sanitizeMarkupAndSecrets(rawId, secrets, 120, 4096) || `case-${i + 1}`;
+      const safeCategory = sanitizeMarkupAndSecrets(testCase.category || mode, secrets, 120, 4096) || mode;
       const started = now();
 
       let outcome = null;
+      let errored = false;
       let errorMsg = null;
       try {
         outcome = await runProviderQuery(providerId, testCase, ctx);
       } catch (err) {
-        const rawErr = err instanceof Error ? err.message : String(err);
-        errorMsg = sanitizeErrorText(rawErr, secrets, 300);
+        errored = true;
+        const rawErr = err instanceof Error ? err.message : String(err ?? "");
+        errorMsg = sanitizeErrorText(rawErr, secrets, 300) || "Provider request failed.";
       }
       const latencyMs = Math.max(0, now() - started);
 
-      if (outcome && outcome.supported === false) {
+      if (!errored && outcome && outcome.supported === false) {
         caseResults.push({
-          id,
-          category: testCase.category || mode,
+          id: safeId,
+          category: safeCategory,
           mode,
           status: "unsupported",
           errored: false,
@@ -1450,7 +1479,6 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
         continue;
       }
 
-      const errored = Boolean(errorMsg);
       const hasDomainAssertion =
         (Array.isArray(testCase.expectedDomains) && testCase.expectedDomains.length > 0) ||
         (Array.isArray(testCase.expectedAnyDomain) && testCase.expectedAnyDomain.length > 0);
@@ -1472,8 +1500,8 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       const avgExcerptChars = results.length ? Math.round(totalExcerptChars / results.length) : 0;
 
       const entry = {
-        id,
-        category: testCase.category || mode,
+        id: safeId,
+        category: safeCategory,
         mode,
         status: passed ? "pass" : "fail",
         errored,
@@ -1653,8 +1681,8 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
   const anyProviderUnevaluated = providerSummaries.some((p) => p.evaluatedCases === 0);
 
   return {
-    suite: suite.name || "AI Agent Search API Benchmark",
-    description: suite.description || "",
+    suite: sanitizeMarkupAndSecrets(suite.name || "AI Agent Search API Benchmark", secrets, 200, 4096),
+    description: sanitizeMarkupAndSecrets(suite.description || "", secrets, 400, 4096),
     excerptNormalizationCapChars: MAX_BENCH_EXCERPT_CHARS,
     totalCases: suite.cases.length,
     coreCaseCount: suite.cases.filter((c) => (c.mode || "search") === "search").length,
