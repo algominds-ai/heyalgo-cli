@@ -119,7 +119,7 @@ const AUTH_HEADER_RE =
   /(["']?)\b(Authorization|Proxy-Authorization|X-Api-Key|X-Subscription-Token)\b\1\s*[:=]\s*(?:"[^"]*"|'[^']*'|(?:\b(?:Bearer|Basic|Digest|Token|ApiKey)\s+)?[^\s,;}\]]+)/gi;
 // Case-sensitive regexes so `[a-z][A-Z]` detects genuine mixed-case tokens/base64 without matching ordinary lowercase words.
 const BEARER_SCHEME_RE =
-  /\b([Bb][Ee][Aa][Rr][Ee][Rr])\s+(?=[A-Za-z0-9._~+/=-]*(?:\d|[a-z][A-Z]|[_./+=-])|[A-Za-z0-9._~+/=-]{12,})[^\s,;}"']+/g;
+  /\b([Bb][Ee][Aa][Rr][Ee][Rr])\s+(?=[A-Za-z0-9._~+/=-]*(?:\d|[a-z][A-Z]|[_./+=-])|[A-Za-z0-9._~+/=-]{20,})[^\s,;}"']+/g;
 const AUTH_SCHEME_TOKEN_RE =
   /\b(Basic|basic|BASIC|Token|token|TOKEN)\s+(?=[A-Za-z0-9._~+/=-]*(?:\d|[a-z][A-Z]|[_/+=-])|[A-Za-z0-9._~+/=-]{16,})[A-Za-z0-9._~+/=-]+/g;
 const SENSITIVE_KV_RE =
@@ -166,7 +166,35 @@ function isSensitiveParamName(key) {
   return SENSITIVE_QUERY_PARAM_RE.test(snake);
 }
 
-function sanitizeParsedUri(rawUri, secrets, { httpOnly = false } = {}) {
+function sanitizeQueryParamValue(val, secrets, depth) {
+  const candidate = String(val ?? "");
+  let decodedForNested = candidate;
+  EMBEDDED_URI_START_RE.lastIndex = 0;
+  if (!EMBEDDED_URI_START_RE.test(decodedForNested) && /%3a%2f%2f/i.test(decodedForNested)) {
+    try {
+      decodedForNested = decodeURIComponent(decodedForNested);
+    } catch {
+      return "[REDACTED_URL]";
+    }
+  }
+  EMBEDDED_URI_START_RE.lastIndex = 0;
+  if (EMBEDDED_URI_START_RE.test(decodedForNested)) {
+    EMBEDDED_URI_START_RE.lastIndex = 0;
+    if (depth >= 2) return "[REDACTED_URL]";
+    const standalone = sanitizeParsedUri(decodedForNested.trim(), secrets, {
+      httpOnly: false,
+      depth: depth + 1,
+    });
+    if (standalone) return scrubGenericSecrets(redactAllSecrets(standalone, secrets));
+    return scrubGenericSecrets(
+      redactAllSecrets(sanitizeEmbeddedUris(decodedForNested, secrets, depth + 1), secrets),
+    );
+  }
+  EMBEDDED_URI_START_RE.lastIndex = 0;
+  return scrubGenericSecrets(redactAllSecrets(candidate, secrets));
+}
+
+function sanitizeParsedUri(rawUri, secrets, { httpOnly = false, depth = 0 } = {}) {
   const trimmed = String(rawUri ?? "").trim();
   if (!trimmed || trimmed.length > MAX_RESULT_URL_CHARS) return "";
   // Normalize HTML-encoded query separators (&amp;) before URL parsing so encoded token params are caught.
@@ -185,11 +213,11 @@ function sanitizeParsedUri(rawUri, secrets, { httpOnly = false } = {}) {
   parsed.password = "";
   parsed.hash = "";
   if (parsed.search) {
-    // Rebuild query parameters in a single O(n) pass and redact decoded keys/values before URLSearchParams re-encodes them.
+    // Rebuild query parameters in a single O(n) pass, redacting secrets and nested credential-bearing URIs before re-encoding.
     const rebuilt = new URLSearchParams();
     for (const [key, val] of parsed.searchParams.entries()) {
       const safeKey = redactAllSecrets(key, secrets);
-      const safeVal = isSensitiveParamName(key) ? "REDACTED" : redactAllSecrets(val, secrets);
+      const safeVal = isSensitiveParamName(key) ? "REDACTED" : sanitizeQueryParamValue(val, secrets, depth);
       rebuilt.append(safeKey, safeVal);
     }
     parsed.search = rebuilt.toString();
@@ -207,19 +235,12 @@ function sanitizeResultUrl(rawUrl, secrets) {
 
 function findAuthorityAtIndex(str, fromIdx) {
   // Single linear scan up to authority end so unbalanced `)` / `]` and apostrophe checks in the URI scanner are O(1).
+  // Intentionally does NOT stop on `'` (or `',` / `';`), which are valid userinfo characters in passwords.
   let lastAt = -1;
   for (let i = fromIdx; i < str.length; i++) {
     const ch = str[i];
     if (ch === "@") {
       lastAt = i;
-      continue;
-    }
-    if (ch === "'") {
-      // Stop on a closing quote followed by separator/whitespace/EOF, but keep scanning through apostrophes inside userinfo.
-      const next = str[i + 1];
-      if (next === undefined || next === "," || next === ";" || URI_STOP_CHARS.has(next)) {
-        break;
-      }
       continue;
     }
     if (
@@ -243,7 +264,7 @@ function splitTrailingPunct(token) {
   return [token.slice(0, end), token.slice(end)];
 }
 
-function sanitizeEmbeddedUris(text, secrets) {
+function sanitizeEmbeddedUris(text, secrets, depth = 0) {
   const str = String(text ?? "");
   EMBEDDED_URI_START_RE.lastIndex = 0;
   let out = "";
@@ -282,7 +303,7 @@ function sanitizeEmbeddedUris(text, secrets) {
     const rawToken = str.slice(start, end);
     const unescaped = rawToken.includes("\\/") ? rawToken.replace(/\\\//g, "/") : rawToken;
     const [core, trail] = splitTrailingPunct(unescaped);
-    const sanitized = sanitizeParsedUri(core, secrets, { httpOnly: false });
+    const sanitized = sanitizeParsedUri(core, secrets, { httpOnly: false, depth });
     out += str.slice(cursor, start) + (sanitized ? `${sanitized}${trail}` : `[REDACTED_URL]${trail}`);
     cursor = end;
     EMBEDDED_URI_START_RE.lastIndex = end;
@@ -329,12 +350,12 @@ function stripKnownHtmlTags(value) {
 }
 
 function sanitizeText(rawText, secrets, maxLen = MAX_BENCH_EXCERPT_CHARS) {
-  // Sanitize embedded URIs/connection strings, configured keys, and generic auth/KV credentials BEFORE truncation.
+  // Strip known HTML highlight tags FIRST so markup cannot split or cloak tokens/keys, then sanitize URIs and secrets BEFORE truncation.
   const boundedForScan = String(rawText ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 8);
-  const withoutCredUris = sanitizeEmbeddedUris(boundedForScan, secrets);
+  const tagStripped = stripKnownHtmlTags(boundedForScan);
+  const withoutCredUris = sanitizeEmbeddedUris(tagStripped, secrets);
   const redacted = redactAllSecrets(withoutCredUris, secrets);
-  const withoutGenericSecrets = scrubGenericSecrets(redacted);
-  const clean = stripKnownHtmlTags(withoutGenericSecrets);
+  const clean = scrubGenericSecrets(redacted).replace(/\s+/g, " ").trim();
   return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
 }
 
@@ -1149,7 +1170,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
   throw new Error(`Unsupported benchmark provider "${providerId}".`);
 }
 
-function evaluateCaseAssertions(testCase, results, answers) {
+function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
   const failures = [];
   const minResults = testCase.minResults ?? 1;
   if (results.length < minResults) {
@@ -1208,19 +1229,27 @@ function evaluateCaseAssertions(testCase, results, answers) {
         continue;
       }
       if (rule.choice !== undefined && ans.choice !== rule.choice) {
-        failures.push(`Decision "${qKey}" expected choice "${rule.choice}", got "${ans.choice}".`);
+        const safeChoice =
+          typeof ans.choice === "string"
+            ? sanitizeErrorString(ans.choice, secrets, 60)
+            : ans.choice === null || ans.choice === undefined
+              ? "missing"
+              : "non-string";
+        failures.push(`Decision "${qKey}" expected choice "${rule.choice}", got "${safeChoice}".`);
       }
-      if (rule.minNoul !== undefined && !(typeof ans.noul === "number" && ans.noul >= rule.minNoul)) {
-        failures.push(`Decision "${qKey}" expected noul >= ${rule.minNoul}, got ${ans.noul}.`);
+      const noulVal = typeof ans.noul === "number" && Number.isFinite(ans.noul) ? ans.noul : null;
+      const scoreVal = typeof ans.score === "number" && Number.isFinite(ans.score) ? ans.score : null;
+      if (rule.minNoul !== undefined && !(noulVal !== null && noulVal >= rule.minNoul)) {
+        failures.push(`Decision "${qKey}" expected noul >= ${rule.minNoul}, got ${noulVal ?? "non-numeric"}.`);
       }
-      if (rule.maxNoul !== undefined && !(typeof ans.noul === "number" && ans.noul <= rule.maxNoul)) {
-        failures.push(`Decision "${qKey}" expected noul <= ${rule.maxNoul}, got ${ans.noul}.`);
+      if (rule.maxNoul !== undefined && !(noulVal !== null && noulVal <= rule.maxNoul)) {
+        failures.push(`Decision "${qKey}" expected noul <= ${rule.maxNoul}, got ${noulVal ?? "non-numeric"}.`);
       }
-      if (rule.minScore !== undefined && !(typeof ans.score === "number" && ans.score >= rule.minScore)) {
-        failures.push(`Decision "${qKey}" expected score >= ${rule.minScore}, got ${ans.score}.`);
+      if (rule.minScore !== undefined && !(scoreVal !== null && scoreVal >= rule.minScore)) {
+        failures.push(`Decision "${qKey}" expected score >= ${rule.minScore}, got ${scoreVal ?? "non-numeric"}.`);
       }
-      if (rule.maxScore !== undefined && !(typeof ans.score === "number" && ans.score <= rule.maxScore)) {
-        failures.push(`Decision "${qKey}" expected score <= ${rule.maxScore}, got ${ans.score}.`);
+      if (rule.maxScore !== undefined && !(scoreVal !== null && scoreVal <= rule.maxScore)) {
+        failures.push(`Decision "${qKey}" expected score <= ${rule.maxScore}, got ${scoreVal ?? "non-numeric"}.`);
       }
     }
   }
@@ -1295,7 +1324,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
             domainMatched: hasDomainAssertion ? false : null,
             keywordMatched: hasKeywordAssertion ? false : null,
           }
-        : evaluateCaseAssertions(testCase, results, outcome?.answers);
+        : evaluateCaseAssertions(testCase, results, outcome?.answers, secrets);
       const failures = evalMetrics.failures;
       const passed = failures.length === 0;
       const totalExcerptChars = results.reduce((sum, r) => sum + (r.excerpt?.length || 0), 0);

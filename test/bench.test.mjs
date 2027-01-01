@@ -1075,6 +1075,156 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     assert.equal(mixReport.providers[0].coreJudgeExpected, 1);
     assert.equal(mixReport.providers[0].judgeExpectedCount, 1);
     assert.equal(mixReport.providers[0].coreJudgeFailedCount, 0);
+
+    // 26. Apostrophe+comma/semicolon in URI userinfo, nested percent-encoded credential URLs, HTML-cloaked bearer tokens, "Bearer authentication" prose preservation, and sanitized decision failure interpolation
+    let judgeUrl26 = "";
+    let judgeSnip26 = "";
+    const r26 = await runSearchBenchmark(
+      {
+        name: "NestedAndDecisions",
+        cases: [
+          {
+            id: "nd1",
+            mode: "search",
+            query: "auth",
+            numResults: 2,
+            expectedKeywords: ["authentication"],
+          },
+          {
+            id: "nd2",
+            mode: "decide",
+            query: "stripe.com",
+            expectedDecisions: {
+              operating_status: { choice: "operating" },
+              is_b2b: { minNoul: 0.7 },
+            },
+          },
+          {
+            id: "nd3",
+            mode: "decide",
+            query: "custom.example",
+            decisions: {
+              questions: {
+                status: {
+                  type: "choice",
+                  instructions: "Determine status",
+                  criteria: {
+                    ok: "ok",
+                    "postgres://u:decChoiceLeak@db.example/app": "bad",
+                  },
+                },
+              },
+            },
+            expectedDecisions: {
+              status: { choice: "ok" },
+            },
+          },
+        ],
+      },
+      { providers: ["exa"] },
+      {
+        env: { EXA_API_KEY: "test_exa_key_26" },
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          if (body.decisions && String(body.query || "").includes("custom.example")) {
+            return new Response(
+              JSON.stringify({
+                results: [{ url: "https://custom.example", title: "Custom", highlights: ["Custom"] }],
+                decisions: {
+                  answers: {
+                    status: {
+                      type: "choice",
+                      choice: "postgres://u:decChoiceLeak@db.example/app",
+                    },
+                  },
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          if (body.decisions) {
+            return new Response(
+              JSON.stringify({
+                results: [{ url: "https://stripe.com", title: "Stripe", highlights: ["Stripe"] }],
+                decisions: {
+                  answers: {
+                    operating_status: {
+                      type: "choice",
+                      choice: "bad postgres://u:decLeak1@db.example/app test_exa_key_26",
+                    },
+                    is_b2b: {
+                      type: "noul",
+                      noul: "not_a_num_decLeak2",
+                    },
+                  },
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  url: "https://example.org/redirect?next=https%3A%2F%2Falice%3AnestedPrivPass%40internal.example%2F",
+                  title: "Auth Guide",
+                  highlights: [
+                    "Supports Bearer authentication with Bearer <b>tagCloaked99</b> and postgresql://user:abc';semiSecret@db.example/db and postgresql://user:xyz',commaSecret@db.example/db",
+                  ],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        },
+        judgeCase: async ({ sampleUrls, sampleSnippets }) => {
+          if (!judgeUrl26) {
+            judgeUrl26 = sampleUrls[0] || "";
+            judgeSnip26 = sampleSnippets[0] || "";
+          }
+          return { overall: 89, relevance: 89, freshness: 89, actionability: 89, rationale: "ok" };
+        },
+      },
+    );
+    const errApoSep = await runSearchBenchmark(
+      { name: "ErrApoSep", cases: [{ id: "eas1", mode: "search", query: "test" }] },
+      { providers: ["tavily"] },
+      {
+        env: { TAVILY_API_KEY: "test_tav" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              message: "Failed on postgresql://user:abc';errSemiSecret@db.example/db and postgresql://user:xyz',errCommaSecret@db.example/db",
+            }),
+            { status: 500 },
+          ),
+      },
+    );
+    assert.equal(r26.providers[0].cases[0].passed, true, "Bearer authentication keyword must still pass");
+    assert.ok(judgeSnip26.includes("Bearer authentication"), `got snippet: ${judgeSnip26}`);
+    const dump26 =
+      JSON.stringify(r26) +
+      JSON.stringify(errApoSep) +
+      decodeURIComponent(judgeUrl26) +
+      judgeUrl26 +
+      judgeSnip26;
+    for (const leaked of [
+      "nestedPrivPass",
+      "tagCloaked99",
+      "semiSecret",
+      "commaSecret",
+      "errSemiSecret",
+      "errCommaSecret",
+      "decLeak1",
+      "decLeak2",
+      "decChoiceLeak",
+      "test_exa_key_26",
+    ]) {
+      assert.equal(dump26.includes(leaked), false, `must not leak ${leaked}`);
+    }
+    assert.equal(r26.providers[0].cases[1].passed, false);
+    assert.equal(r26.providers[0].cases[2].passed, false);
+    assert.ok(r26.providers[0].cases[2].failures[0].includes("postgres://[REDACTED]@db.example/app"));
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {
