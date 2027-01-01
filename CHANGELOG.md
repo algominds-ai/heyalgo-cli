@@ -2,6 +2,11 @@
 
 All notable changes to `heyalgo-cli` are documented here.
 
+## [0.6.1] - 2027-01-01
+
+### Fixed
+- Shortened `action.yml` `description` to 102 characters (< 125-character GitHub Marketplace limit) so `heyalgo-cli` publishes cleanly to the GitHub Actions Marketplace.
+
 ## [0.6.0] - 2027-01-01
 
 ### Added
