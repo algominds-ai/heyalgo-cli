@@ -1,5 +1,5 @@
 name: "HeyAlgo AI Search Benchmark & Eval Action"
-description: "Run reproducible zero-dependency AI Search API benchmarks (Exa, Tavily, Brave, Serper, Firecrawl, Perplexity) and OpenAI Responses API evals in CI."
+description: "Benchmark AI Search APIs (Exa, Tavily, Brave, Serper, Firecrawl, Perplexity) & run OpenAI evals in CI."
 author: "Algominds"
 branding:
   icon: "search"

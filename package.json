@@ -1,6 +1,6 @@
 {
   "name": "heyalgo",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Zero-dependency AI Search API Benchmark (Exa, Tavily, Brave, Serper, Firecrawl, Perplexity), Exa Search/Snapshot/Decisions CLI, and official HeyAlgo GTM MCP CLI.",
   "type": "module",
   "license": "MIT",
