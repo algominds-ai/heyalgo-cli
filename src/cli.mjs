@@ -40,6 +40,7 @@ import {
   detectConfiguredBenchProviders,
   runSearchBenchmark,
   sanitizeBenchDisplayText,
+  validateBenchModel,
   validateBenchProviderNames,
   validateBenchSuite,
   validateSafeJudgeConfig,
@@ -2080,12 +2081,12 @@ async function cmdBench(positional, flags, io) {
     throw new Error(`Invalid benchmark suite JSON${loc}: expected valid JSON object with a "cases" array.`);
   }
 
-  validateBenchSuite(suite);
+  validateBenchSuite(suite, { env: io.env });
   const requestedProviders =
     flags.providers !== undefined ? parseCsvList(flags.providers, "--providers") : undefined;
 
   if (flags.list || flags["list-providers"]) {
-    const filterIds = requestedProviders ? new Set(validateBenchProviderNames(requestedProviders)) : null;
+    const filterIds = requestedProviders ? new Set(validateBenchProviderNames(requestedProviders, io.env)) : null;
     const providers = detectConfiguredBenchProviders(io.env).filter(
       (p) => !filterIds || filterIds.has(p.id),
     );
@@ -2135,7 +2136,7 @@ async function cmdBench(positional, flags, io) {
 
   const judgeMode = flags.judge !== undefined ? String(flags.judge).trim().toLowerCase() : null;
   if (flags.judge !== undefined && judgeMode !== "openai" && judgeMode !== "neon") {
-    throw new Error(`Unsupported --judge "${flags.judge}". Use "openai" or "neon".`);
+    throw new Error(`Unsupported --judge "${sanitizeBenchDisplayText(flags.judge, io.env, 60)}". Use "openai" or "neon".`);
   }
   if (!judgeMode && (flags.model !== undefined || flags.gateway !== undefined || flags.api !== undefined)) {
     throw new Error("Flags --model, --gateway, and --api require --judge <openai|neon> on `heyalgo bench`.");
@@ -2148,11 +2149,15 @@ async function cmdBench(positional, flags, io) {
         ? "neon"
         : "openai";
   let resolvedApi = null;
+  let resolvedModel = DEFAULT_OPENAI_MODEL;
   if (judgeMode) {
     if (resolvedGateway !== "openai" && resolvedGateway !== "neon") {
-      throw new Error(`Unsupported --gateway "${flags.gateway}". Use "openai" or "neon".`);
+      throw new Error(`Unsupported --gateway "${sanitizeBenchDisplayText(flags.gateway, io.env, 60)}". Use "openai" or "neon".`);
     }
     resolvedApi = resolveAiApiMode(flags.api, resolvedGateway, io.env);
+    if (flags.model !== undefined) {
+      resolvedModel = validateBenchModel(flags.model, io.env);
+    }
   }
 
   if (flags["dry-run"]) {
@@ -2163,7 +2168,7 @@ async function cmdBench(positional, flags, io) {
         judgeMode,
         gateway: judgeMode ? resolvedGateway : null,
         api: resolvedApi,
-        model: flags.model || DEFAULT_OPENAI_MODEL,
+        model: resolvedModel,
       },
       io.env,
     );
@@ -2226,7 +2231,7 @@ async function cmdBench(positional, flags, io) {
             judgeEvalCase(
               {
                 ...info,
-                model: flags.model || DEFAULT_OPENAI_MODEL,
+                model: resolvedModel,
                 gateway: resolvedGateway,
                 api: resolvedApi,
               },
@@ -2242,7 +2247,7 @@ async function cmdBench(positional, flags, io) {
     report.judge = {
       provider: resolvedGateway,
       api: resolvedApi,
-      model: flags.model || DEFAULT_OPENAI_MODEL,
+      model: sanitizeBenchDisplayText(resolvedModel, io.env, 128),
     };
   }
 
@@ -2290,9 +2295,10 @@ async function cmdBench(positional, flags, io) {
         const capStatus = capGraded > 0 ? "PARTIAL" : "FAILED";
         judgePart = ` · cap judge ${capStatus} (${capGraded}/${p.judgeExpectedCount})`;
       } else if (p.avgJudgeScore !== null) {
+        const coreDenom = p.coreTotal > 0 ? p.coreTotal : p.coreJudgeExpected;
         const suffix =
-          p.coreJudgeExpected > 0 && p.coreJudgeGraded !== p.coreJudgeExpected
-            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}${coreJudgeFailed ? `, ${coreJudgeFailed} judge err` : ""})`
+          coreDenom > 0 && p.coreJudgeGraded !== coreDenom
+            ? ` (${p.coreJudgeGraded}/${coreDenom}${coreJudgeFailed ? `, ${coreJudgeFailed} judge err` : ""})`
             : "";
         judgePart = ` · core judge ${p.avgJudgeScore}/100${suffix}`;
       }

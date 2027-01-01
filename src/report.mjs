@@ -353,9 +353,10 @@ export function renderBenchMarkdown(report, { generatedAt = new Date().toISOStri
         const capStatus = capGraded > 0 ? "PARTIAL" : "FAILED";
         judgeStr = `**${capStatus}** (${capGraded}/${p.judgeExpectedCount ?? 0} cap)`;
       } else if (p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) {
+        const coreDenom = (p.coreTotal ?? 0) > 0 ? p.coreTotal : (p.coreJudgeExpected ?? 0);
         const subset =
-          (p.coreJudgeExpected ?? 0) > 0 && (p.coreJudgeGraded ?? 0) !== p.coreJudgeExpected
-            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}${coreJudgeFailed ? `, ${coreJudgeFailed} judge err` : ""})`
+          coreDenom > 0 && (p.coreJudgeGraded ?? 0) !== coreDenom
+            ? ` (${p.coreJudgeGraded}/${coreDenom}${coreJudgeFailed ? `, ${coreJudgeFailed} judge err` : ""})`
             : "";
         judgeStr = `**${p.avgJudgeScore}/100**${subset}`;
       }
@@ -485,9 +486,10 @@ export function renderBenchHtml(report, { generatedAt = new Date().toISOString()
         const capStatus = capGraded > 0 ? "PARTIAL" : "FAILED";
         judgeText = `${capStatus} (${capGraded}/${p.judgeExpectedCount ?? 0} cap)`;
       } else if (p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) {
+        const coreDenom = (p.coreTotal ?? 0) > 0 ? p.coreTotal : (p.coreJudgeExpected ?? 0);
         const subset =
-          (p.coreJudgeExpected ?? 0) > 0 && (p.coreJudgeGraded ?? 0) !== p.coreJudgeExpected
-            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}${coreJudgeFailed ? `, ${coreJudgeFailed} judge err` : ""})`
+          coreDenom > 0 && (p.coreJudgeGraded ?? 0) !== coreDenom
+            ? ` (${p.coreJudgeGraded}/${coreDenom}${coreJudgeFailed ? `, ${coreJudgeFailed} judge err` : ""})`
             : "";
         judgeText = `${p.avgJudgeScore}/100${subset}`;
       }

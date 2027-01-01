@@ -1669,6 +1669,72 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       );
       assert.equal(await runCli(["bench", badJsonPath], sentryCap.io), 1);
       assert.equal(sentryCalls, 0, "malformed suite JSON must not trigger Sentry error reporting");
+
+      // 31. Suite validation errors redact secrets/URLs in case IDs, modes, and decision keys; --model rejects credentials/configured secrets across dry-run & live; partial core coverage after provider error annotates graded/coreTotal
+      const valSecret = ["val", "suite", "tok", "8181"].join("_");
+      const badIdSuite = join(dirMeta, "bad-id.json");
+      writeFileSync(
+        badIdSuite,
+        JSON.stringify({
+          cases: [{ id: `https://u:valIdPass@internal.example/${valSecret}`, mode: "search" }],
+        }),
+      );
+      const badIdCap = makeIo({ EXA_API_KEY: valSecret });
+      assert.equal(await runCli(["bench", badIdSuite, "--list"], badIdCap.io), 1);
+      assert.equal((badIdCap.stdout + badIdCap.stderr).includes("valIdPass"), false);
+      assert.equal((badIdCap.stdout + badIdCap.stderr).includes(valSecret), false);
+
+      const badModeSuite = join(dirMeta, "bad-mode.json");
+      writeFileSync(
+        badModeSuite,
+        JSON.stringify({
+          cases: [{ id: "ok", mode: `https://u:valModePass@internal.example/${valSecret}`, query: "test" }],
+        }),
+      );
+      const badModeCap = makeIo({ EXA_API_KEY: valSecret });
+      assert.equal(await runCli(["bench", badModeSuite, "--dry-run"], badModeCap.io), 1);
+      assert.equal((badModeCap.stdout + badModeCap.stderr).includes("valModePass"), false);
+      assert.equal((badModeCap.stdout + badModeCap.stderr).includes(valSecret), false);
+
+      const badDecKeySuite = join(dirMeta, "bad-dec-key.json");
+      writeFileSync(
+        badDecKeySuite,
+        JSON.stringify({
+          cases: [
+            {
+              id: "ok",
+              mode: "decide",
+              query: "test",
+              expectedDecisions: {
+                [`https://u:valDecPass@internal.example/${valSecret}`]: { badRuleKey: 1 },
+              },
+            },
+          ],
+        }),
+      );
+      const badDecCap = makeIo({ EXA_API_KEY: valSecret });
+      assert.equal(await runCli(["bench", badDecKeySuite, "--dry-run"], badDecCap.io), 1);
+      assert.equal((badDecCap.stdout + badDecCap.stderr).includes("valDecPass"), false);
+      assert.equal((badDecCap.stdout + badDecCap.stderr).includes(valSecret), false);
+
+      // --model with configured secret or credential URL is rejected without echoing in --dry-run or live runs
+      const modelDryCap = makeIo({ EXA_API_KEY: "test_exa", OPENAI_API_KEY: valSecret });
+      assert.equal(
+        await runCli(["bench", "--providers", "exa", "--judge", "openai", "--model", valSecret, "--dry-run"], modelDryCap.io),
+        1,
+      );
+      assert.equal((modelDryCap.stdout + modelDryCap.stderr).includes(valSecret), false);
+
+      const modelUrlCap = makeIo({ EXA_API_KEY: "test_exa", OPENAI_API_KEY: "test_oai" });
+      assert.equal(
+        await runCli(["bench", "--providers", "exa", "--judge", "openai", "--model", "https://u:modPass@host/m"], modelUrlCap.io),
+        1,
+      );
+      assert.equal((modelUrlCap.stdout + modelUrlCap.stderr).includes("modPass"), false);
+
+      // Partial core coverage after provider error annotates (1/2) in Markdown and HTML judge columns
+      assert.ok(renderBenchMarkdown(mixReport).includes("**87/100** (1/2)"));
+      assert.ok(renderBenchHtml(mixReport).includes("87/100 (1/2)"));
     } finally {
       rmSync(dirMeta, { recursive: true, force: true });
     }

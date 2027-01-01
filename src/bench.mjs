@@ -623,15 +623,16 @@ export function detectConfiguredBenchProviders(env = process.env) {
   });
 }
 
-export function validateBenchProviderNames(requestedList) {
+export function validateBenchProviderNames(requestedList, env = process.env) {
   if (!requestedList || requestedList.length === 0) return [];
+  const secrets = collectConfiguredSecrets(env);
   const unknown = [];
   const seen = new Set();
   const valid = [];
   for (const raw of requestedList) {
     const id = String(raw).trim().toLowerCase();
     if (!Object.hasOwn(BENCH_PROVIDERS, id)) {
-      unknown.push(String(raw));
+      unknown.push(sanitizeErrorString(String(raw), secrets, 60) || "[invalid]");
       continue;
     }
     if (!seen.has(id)) {
@@ -650,7 +651,7 @@ export function validateBenchProviderNames(requestedList) {
 export function resolveSelectedBenchProviders(requestedList, env = process.env, { requireKeys = true } = {}) {
   if (requestedList && requestedList.length > 0) {
     // Validate ALL provider names first before reporting any missing credentials.
-    const valid = validateBenchProviderNames(requestedList);
+    const valid = validateBenchProviderNames(requestedList, env);
     if (!requireKeys) return valid;
     const missing = valid
       .map((id) => ({ id, envVar: BENCH_PROVIDERS[id].envVar }))
@@ -675,44 +676,46 @@ export function resolveSelectedBenchProviders(requestedList, env = process.env, 
   return auto;
 }
 
-function validateDecisionRules(expectedDecisions, label) {
+function validateDecisionRules(expectedDecisions, label, secrets = []) {
   if (!isPlainObject(expectedDecisions)) {
     throw new Error(`${label} "expectedDecisions" must be a JSON object.`);
   }
   for (const [qKey, rule] of Object.entries(expectedDecisions)) {
+    const safeQKey = sanitizeErrorString(qKey, secrets, 60) || "key";
     if (RESERVED_KEYS.has(qKey)) {
-      throw new Error(`${label} expectedDecisions key "${qKey}" is reserved.`);
+      throw new Error(`${label} expectedDecisions key "${safeQKey}" is reserved.`);
     }
     if (!isPlainObject(rule)) {
-      throw new Error(`${label} expectedDecisions["${qKey}"] must be an object.`);
+      throw new Error(`${label} expectedDecisions["${safeQKey}"] must be an object.`);
     }
     for (const k of Object.keys(rule)) {
       if (!VALID_DECISION_RULE_KEYS.has(k)) {
-        throw new Error(`${label} expectedDecisions["${qKey}"] has unsupported key "${k}".`);
+        const safeK = sanitizeErrorString(k, secrets, 60) || "field";
+        throw new Error(`${label} expectedDecisions["${safeQKey}"] has unsupported key "${safeK}".`);
       }
     }
     if (rule.choice !== undefined && (typeof rule.choice !== "string" || !rule.choice.trim())) {
-      throw new Error(`${label} expectedDecisions["${qKey}"].choice must be a non-empty string.`);
+      throw new Error(`${label} expectedDecisions["${safeQKey}"].choice must be a non-empty string.`);
     }
     for (const boundKey of ["minNoul", "maxNoul"]) {
       if (rule[boundKey] !== undefined) {
         if (typeof rule[boundKey] !== "number" || !Number.isFinite(rule[boundKey]) || rule[boundKey] < 0 || rule[boundKey] > 1) {
-          throw new Error(`${label} expectedDecisions["${qKey}"].${boundKey} must be a finite number between 0 and 1.`);
+          throw new Error(`${label} expectedDecisions["${safeQKey}"].${boundKey} must be a finite number between 0 and 1.`);
         }
       }
     }
     if (rule.minNoul !== undefined && rule.maxNoul !== undefined && rule.minNoul > rule.maxNoul) {
-      throw new Error(`${label} expectedDecisions["${qKey}"] has minNoul > maxNoul.`);
+      throw new Error(`${label} expectedDecisions["${safeQKey}"] has minNoul > maxNoul.`);
     }
     for (const boundKey of ["minScore", "maxScore"]) {
       if (rule[boundKey] !== undefined) {
         if (typeof rule[boundKey] !== "number" || !Number.isFinite(rule[boundKey]) || rule[boundKey] < 0) {
-          throw new Error(`${label} expectedDecisions["${qKey}"].${boundKey} must be a finite number >= 0.`);
+          throw new Error(`${label} expectedDecisions["${safeQKey}"].${boundKey} must be a finite number >= 0.`);
         }
       }
     }
     if (rule.minScore !== undefined && rule.maxScore !== undefined && rule.minScore > rule.maxScore) {
-      throw new Error(`${label} expectedDecisions["${qKey}"] has minScore > maxScore.`);
+      throw new Error(`${label} expectedDecisions["${safeQKey}"] has minScore > maxScore.`);
     }
   }
 }
@@ -727,6 +730,7 @@ export function validateBenchSuite(suite, ctx = {}) {
   if (suite.cases.length > 50) {
     throw new Error("Benchmark suite supports at most 50 cases per run.");
   }
+  const secrets = collectConfiguredSecrets(ctx.env ?? process.env);
   const seenIds = new Set();
   for (let i = 0; i < suite.cases.length; i++) {
     const c = suite.cases[i];
@@ -735,47 +739,54 @@ export function validateBenchSuite(suite, ctx = {}) {
       throw new Error(`${label} must be an object.`);
     }
     const id = typeof c.id === "string" && c.id.trim() ? c.id.trim() : `case-${i + 1}`;
+    const safeId = sanitizeErrorString(id, secrets, 60) || `case-${i + 1}`;
     if (seenIds.has(id)) {
-      throw new Error(`Duplicate benchmark case id "${id}".`);
+      throw new Error(`Duplicate benchmark case id "${safeId}".`);
     }
     seenIds.add(id);
     const mode = c.mode || "search";
     if (!VALID_CASE_MODES.has(mode)) {
-      throw new Error(`${label} (${id}) has unsupported mode "${mode}". Use search, snapshot, or decide.`);
+      const safeMode = sanitizeErrorString(String(mode), secrets, 40) || "invalid";
+      throw new Error(`${label} (${safeId}) has unsupported mode "${safeMode}". Use search, snapshot, or decide.`);
     }
     if (typeof c.query !== "string" || !c.query.trim()) {
-      throw new Error(`${label} (${id}) requires a non-empty string "query".`);
+      throw new Error(`${label} (${safeId}) requires a non-empty string "query".`);
     }
     const effectiveNumResults = c.numResults ?? (mode === "decide" ? 6 : 5);
     if (c.numResults !== undefined && (!Number.isInteger(c.numResults) || c.numResults < 1 || c.numResults > 20)) {
-      throw new Error(`${label} (${id}) numResults must be an integer between 1 and 20.`);
+      throw new Error(`${label} (${safeId}) numResults must be an integer between 1 and 20.`);
     }
     if (c.minResults !== undefined && (!Number.isInteger(c.minResults) || c.minResults < 0 || c.minResults > 20)) {
-      throw new Error(`${label} (${id}) minResults must be an integer between 0 and 20.`);
+      throw new Error(`${label} (${safeId}) minResults must be an integer between 0 and 20.`);
     }
     if (c.minResults !== undefined && c.minResults > effectiveNumResults) {
-      throw new Error(`${label} (${id}) minResults (${c.minResults}) cannot exceed numResults (${effectiveNumResults}).`);
+      throw new Error(`${label} (${safeId}) minResults (${c.minResults}) cannot exceed numResults (${effectiveNumResults}).`);
     }
     if (c.snapshotAsOf !== undefined) {
-      validateIsoDate(c.snapshotAsOf, `${label} snapshotAsOf`, { allowFuture: false, todayUtc: ctx.todayUtc });
+      try {
+        validateIsoDate(c.snapshotAsOf, `${label} snapshotAsOf`, { allowFuture: false, todayUtc: ctx.todayUtc });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        throw new Error(sanitizeErrorString(msg, secrets, 160) || `${label} snapshotAsOf must be a valid YYYY-MM-DD date.`);
+      }
     }
     if (c.snapshotDaysAgo !== undefined) {
       resolveDaysAgoUtc(c.snapshotDaysAgo, ctx.todayUtc);
     }
     if (mode === "snapshot" && c.snapshotAsOf === undefined && c.snapshotDaysAgo === undefined) {
-      throw new Error(`${label} (${id}) with mode "snapshot" requires snapshotAsOf or snapshotDaysAgo.`);
+      throw new Error(`${label} (${safeId}) with mode "snapshot" requires snapshotAsOf or snapshotDaysAgo.`);
     }
     for (const arrKey of ["expectedDomains", "expectedAnyDomain", "expectedKeywords"]) {
       if (c[arrKey] !== undefined) {
         if (!Array.isArray(c[arrKey]) || c[arrKey].some((v) => typeof v !== "string" || !v.trim())) {
-          throw new Error(`${label} (${id}) "${arrKey}" must be an array of non-empty strings.`);
+          throw new Error(`${label} (${safeId}) "${arrKey}" must be an array of non-empty strings.`);
         }
       }
     }
     if (c.expectedDecisions !== undefined) {
-      validateDecisionRules(c.expectedDecisions, `${label} (${id})`);
+      validateDecisionRules(c.expectedDecisions, `${label} (${safeId})`, secrets);
       if (mode !== "decide" && Object.keys(c.expectedDecisions).length > 0) {
-        throw new Error(`${label} (${id}) "expectedDecisions" is only supported when mode is "decide".`);
+        throw new Error(`${label} (${safeId}) "expectedDecisions" is only supported when mode is "decide".`);
       }
     }
   }
@@ -819,6 +830,18 @@ export function sanitizeBenchDisplayText(rawText, env = process.env, maxLen = 24
   return sanitizeMarkupAndSecrets(rawText, collectConfiguredSecrets(env), maxLen, 4096);
 }
 
+export function validateBenchModel(rawModel, env = process.env) {
+  const trimmed = String(rawModel ?? "").trim();
+  if (!trimmed || trimmed.length > 128 || /\s/.test(trimmed) || trimmed.includes("://") || trimmed.includes("//")) {
+    throw new Error("Invalid --model: expected a plain model identifier without whitespace, URLs, or credentials.");
+  }
+  const sanitized = sanitizeBenchDisplayText(trimmed, env, 128);
+  if (sanitized !== trimmed) {
+    throw new Error("Invalid --model: model identifier cannot contain credentials or configured API keys.");
+  }
+  return trimmed;
+}
+
 function summarizeProviderCaseSupport(suite, providerId) {
   const spec = BENCH_PROVIDERS[providerId];
   let coreQueries = 0;
@@ -843,7 +866,7 @@ function summarizeProviderCaseSupport(suite, providerId) {
 }
 
 export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = null, api = null, model = null } = {}, env = process.env) {
-  validateBenchSuite(suite);
+  validateBenchSuite(suite, { env });
   const selectedIds = resolveSelectedBenchProviders(providers, env, { requireKeys: false });
   const providerPlans = selectedIds.map((id) => {
     const spec = BENCH_PROVIDERS[id];
@@ -895,7 +918,7 @@ export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = n
       mode: judgeMode,
       gateway: effGateway,
       api: api || (effGateway === "neon" ? "chat" : "responses"),
-      model,
+      model: model ? sanitizeBenchDisplayText(model, env, 128) : model,
       envVar: judgeEnvHint,
       configured: judgeConfigured,
     };
