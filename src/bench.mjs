@@ -130,7 +130,7 @@ const DANGLING_QUERY_PARAM_RE = /([?&]|&amp;)([A-Za-z0-9_.-]{1,64})=([^\s"'<>|&#
 // Require token-like entropy (digit, mixed-case, or underscore) on ambiguous 2-letter prefixes (`sk-`, `fc-`)
 // so ordinary URL slugs like `fc-barcelona` or `sk-learn-tutorial` are never falsely redacted.
 const KNOWN_KEY_PREFIX_RE =
-  /\b(?:(?:sk|fc)-(?=[A-Za-z0-9_-]*(?:\d|[a-z][A-Z]|_))[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|tvly-[A-Za-z0-9_-]{8,}|pplx-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{12,})\b/g;
+  /\b(?:(?:sk|fc)-(?=[A-Za-z0-9_-]*(?:\d|[a-z][A-Z]|_))[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|tvly-[A-Za-z0-9_-]{8,}|pplx-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{12,})\b/g;
 const SCHEME_REL_START_RE = /(^|[^A-Za-z0-9+.\-:/\\])(\/\/)(?=[^\s"'<>|])/g;
 const HTML_TAG_NAMES = new Set([
   "a", "abbr", "b", "br", "cite", "code", "del", "div", "em", "font",
@@ -169,10 +169,11 @@ const STRICT_AUTH_HEADER_CAPTURE_RE =
   /(["']?)\b(?:Authorization|Proxy-Authorization|X-Api-Key|X-Subscription-Token)\b\1\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|(?:\b(?:Bearer|Basic|Digest|Token|ApiKey)\s+)?([^\s,;}\]]+))/gi;
 const STRICT_BEARER_CAPTURE_RE = /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+([^\s,;}"']+)/g;
 const STRICT_CRED_KV_CAPTURE_RE =
-  /(["']?)\b(?:[A-Za-z0-9_-]{1,24}[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|jwt|secret|password|passwd|pwd|token)\b\1\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s,;}\]&"']+))/gi;
+  /(["']?)\b(?:[A-Za-z0-9_-]{1,24}[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|jwt|secret|password|passwd|pwd|token)(?:[_-][A-Za-z0-9]{1,12}){0,2}\b\1\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s,;}\]&"']+))/gi;
 
+// Linear non-backtracking technical standard/identifier matcher (mandatory separator between repeated segments).
 const TECH_IDENTIFIER_RE =
-  /^(?:RFC|ISO|IEEE|NIST|TLS|SSL|SHA|AES|RSA|HMAC|HTTP|OAUTH|OIDC|SAML|JWT|JWS|JWE|RS|ES|HS|PS)\d+(?:[-_]?[A-Za-z]{2,})+$/i;
+  /^(?:RFC|ISO|IEEE|NIST|TLS|SSL|SHA|AES|RSA|HMAC|HTTP|OAUTH|OIDC|SAML|JWT|JWS|JWE|RS|ES|HS|PS)\d+[-_]?[A-Za-z]{2,}(?:[-_][A-Za-z]{2,})*$/i;
 const PLACEHOLDER_VALUE_RE =
   /^(?:YOUR_[A-Z0-9_]+|(?:your|my|enter|replace)[_-][a-z0-9_-]+|<[^>]+>|\{\{?[^}]+\}\}?|xxx+|placeholder|example|sample|demo|changeme|redacted|none|null|api[_-]?key|access[_-]?token|token|secret)$/i;
 
@@ -181,8 +182,22 @@ function isPlaceholderSecretValue(rawVal) {
   return !val || PLACEHOLDER_VALUE_RE.test(val);
 }
 
+function stripTrailingProsePunct(str) {
+  let end = str.length;
+  while (end > 0) {
+    const ch = str[end - 1];
+    if (TRAILING_PUNCT_CHARS.has(ch) || ch === ")" || ch === "]") {
+      end--;
+      continue;
+    }
+    break;
+  }
+  return str.slice(0, end);
+}
+
 function looksLikeOpaqueSecretValue(rawVal) {
-  const val = String(rawVal ?? "").replace(/^["']|["']$/g, "");
+  const strippedQuotes = String(rawVal ?? "").trim().replace(/^["'([]+|["']+$/g, "");
+  const val = stripTrailingProsePunct(strippedQuotes);
   if (!val || val.length < 12 || /\s/.test(val)) return false;
   if (isPlaceholderSecretValue(val) || TECH_IDENTIFIER_RE.test(val)) return false;
   // Reject hyphenated standard/prose compounds like `RFC6750-compliant` or `oauth2-provider-guide`
@@ -1983,6 +1998,8 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
     const capabilityUnsupported = caseResults.filter((c) => c.mode !== "search" && c.status === "unsupported");
 
     const corePassed = coreCases.filter((c) => c.passed).length;
+    const coreErroredCount = coreCases.filter((c) => c.errored).length;
+    const capabilityErroredCount = capabilityEvaluated.filter((c) => c.errored).length;
     const totalPassed = evaluated.filter((c) => c.passed).length;
     const totalFailed = evaluated.filter((c) => !c.passed).length;
     const erroredCount = evaluated.filter((c) => c.errored).length;
@@ -2053,10 +2070,12 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       unsupported: caseResults.filter((c) => c.status === "unsupported").length,
       coreTotal: coreCases.length,
       corePassed,
+      coreErroredCount,
       corePassRate: coreCases.length > 0 ? Number((corePassed / coreCases.length).toFixed(4)) : null,
       capabilityEvaluated: capabilityEvaluated.length,
       capabilityPassed: capabilityEvaluated.filter((c) => c.passed).length,
       capabilityFailed: capabilityEvaluated.filter((c) => !c.passed).length,
+      capabilityErroredCount,
       capabilityUnsupported: capabilityUnsupported.length,
       capabilityTotal: capabilityEvaluated.length,
       capabilityMetrics: {

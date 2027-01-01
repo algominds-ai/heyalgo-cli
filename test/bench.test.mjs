@@ -2303,6 +2303,66 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
         1,
       );
       assert.ok(readFileSync(okHtmlOut, "utf8").includes("Per-Case Breakdown"));
+
+      // 38. Trailing punctuation on technical identifiers (`RFC6750-compliant?`, `RS256Verification.`), suffixed env secrets (`STRIPE_SECRET_KEY=...`, `AWS_SECRET_ACCESS_KEY=...`), linear non-backtracking TECH_IDENTIFIER_RE, and separate coreErroredCount vs capabilityErroredCount
+      for (const okPunctTech of [
+        "OAuth bearer RFC6750-compliant?",
+        "OAuth bearer RFC6750-compliant.",
+        "JWT: RS256Verification.",
+        "JWT: RS256Verification?",
+      ]) {
+        assert.doesNotThrow(
+          () => validateBenchSuite({ cases: [{ id: "tp", mode: "search", query: okPunctTech }] }),
+          `must accept punctuated technical query: ${okPunctTech}`,
+        );
+      }
+
+      // Suffixed secret assignments and sk_live_ tokens rejected preflight
+      const fakeStripeTok = ["sk", "live", "51DemoTok99887766"].join("_");
+      const fakeAwsTok = ["AwsDemoSec", "99887766", "KeyVal"].join("");
+      for (const badSuffixed of [
+        `STRIPE_SECRET_KEY=${fakeStripeTok}`,
+        `AWS_SECRET_ACCESS_KEY=${fakeAwsTok}`,
+      ]) {
+        assert.throws(
+          () => validateBenchSuite({ cases: [{ id: "suf", mode: "search", query: badSuffixed }] }),
+          /query appears to contain credentials/,
+        );
+      }
+
+      // Non-backtracking TECH_IDENTIFIER_RE finishes in < 50ms even on 80-letter non-matching tail + trailing digit
+      const redosStart = Date.now();
+      assert.throws(
+        () =>
+          validateBenchSuite({
+            cases: [{ id: "rd", mode: "search", query: `Bearer RS256${"a".repeat(80)}99` }],
+          }),
+        /query appears to contain credentials/,
+      );
+      assert.ok(Date.now() - redosStart < 100, "TECH_IDENTIFIER_RE must not backtrack exponentially");
+
+      // Capability-only error MUST NOT show up as a core search error in Markdown or HTML
+      const capErrOnlyReport = {
+        suite: "CapErrSplit",
+        providers: [
+          {
+            provider: "exa",
+            label: "Exa",
+            coreTotal: 1,
+            corePassed: 1,
+            coreErroredCount: 0,
+            corePassRate: 1,
+            erroredCount: 1,
+            capabilityEvaluated: 1,
+            capabilityPassed: 0,
+            capabilityErroredCount: 1,
+            capabilities: { snapshot: true, decisions: true },
+            cases: [],
+          },
+        ],
+      };
+      assert.equal(renderBenchMarkdown(capErrOnlyReport).includes("(1 err)"), false);
+      assert.equal(renderBenchHtml(capErrOnlyReport).includes("1 err"), false);
     } finally {
       rmSync(dirMeta, { recursive: true, force: true });
     }
