@@ -37,7 +37,8 @@ Generated: `2027-01-01T14:11:55.626Z` · LLM Judge: `openai/gpt-4.1-mini via res
 
 ```bash
 export EXA_API_KEY="your-exa-key"
-# Optional head-to-head providers (auto-detected when set):
-# export TAVILY_API_KEY="..." BRAVE_API_KEY="..." SERPER_API_KEY="..." FIRECRAWL_API_KEY="..." PERPLEXITY_API_KEY="..."
-npx --yes github:algominds-ai/heyalgo-cli bench --markdown evals/SEARCH-BENCHMARK.md
+export SERPER_API_KEY="your-serper-key"
+export FIRECRAWL_API_KEY="your-firecrawl-key"
+export OPENAI_API_KEY="your-openai-key"
+npx --yes github:algominds-ai/heyalgo-cli bench --providers exa,serper,firecrawl --judge openai --api responses --model gpt-4.1-mini --markdown evals/SEARCH-BENCHMARK.md
 ```

@@ -3,6 +3,7 @@ import { resolveAiProviderConfig } from "./openai.mjs";
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_RESULT_URL_CHARS = 4_096;
 export const MAX_BENCH_EXCERPT_CHARS = 2_000;
 const VALID_CASE_MODES = new Set(["search", "snapshot", "decide"]);
 const VALID_DECISION_RULE_KEYS = new Set(["choice", "minNoul", "maxNoul", "minScore", "maxScore"]);
@@ -108,9 +109,19 @@ function isPlainObject(value) {
 }
 
 const SENSITIVE_QUERY_PARAM_RE =
-  /(?:^|[_-])(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|session[_-]?id|id[_-]?token|refresh[_-]?token|key|token|auth|secret|sig|signature|password|passwd|pwd|jwt|credential|bearer)$/i;
-const EMBEDDED_URI_RE = /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'<>()[\]|]+/gi;
-const TRAILING_PUNCT_CHARS = new Set([",", ".", ";", ":", "!", "?"]);
+  /(?:^|[_-])(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|session[_-]?id|id[_-]?token|refresh[_-]?token|key|token|auth|secret|sig|signature|password|passwd|pwd|jwt|credential|bearer)(?:$|[_-])/i;
+// Scheme opener matcher (no leading \b so _https://... matches; up to 32-char DSN schemes like postgresql+psycopg2://;
+// supports standard :// and JSON-escaped :\/\/). Actual URI extent is scanned linearly in sanitizeEmbeddedUris.
+const EMBEDDED_URI_START_RE = /[a-z][a-z0-9+.-]{1,31}:(?:\/\/|\\\/\\\/)/gi;
+const URI_STOP_CHARS = new Set([" ", "\t", "\r", "\n", '"', "'", "<", ">", "|"]);
+const TRAILING_PUNCT_CHARS = new Set([",", ".", ";", ":", "!", "?", "`", "*"]);
+const BEARER_OR_AUTH_RE = /\b(Bearer|Basic|Token)\s+[^\s,;}"']+/gi;
+const AUTH_HEADER_RE =
+  /\b(Authorization|Proxy-Authorization|X-Api-Key|X-Subscription-Token)\s*[:=]\s*(?:"[^"]*"|'[^']*'|(?:\b(?:Bearer|Basic|Digest|Token|ApiKey)\s+)?[^\s,;}\]]+)/gi;
+const SENSITIVE_KV_RE =
+  /(["']?)\b(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id)|password|passwd|pwd|secret|token|jwt|credential)\b\1\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+const KNOWN_KEY_PREFIX_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|fc-[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,}|pplx-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{12,})\b/g;
 const HTML_TAG_NAMES = new Set([
   "a", "b", "br", "code", "div", "em", "h1", "h2", "h3", "h4", "h5", "h6",
   "i", "li", "mark", "ol", "p", "pre", "small", "span", "strong", "sub", "sup", "u", "ul",
@@ -144,13 +155,15 @@ function redactAllSecrets(text, secrets) {
 
 function isSensitiveParamName(key) {
   const cleaned = String(key ?? "").replace(/^amp;/i, "");
-  const snake = cleaned.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  const snake = cleaned
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([a-zA-Z])(\d)/g, "$1_$2");
   return SENSITIVE_QUERY_PARAM_RE.test(snake);
 }
 
 function sanitizeParsedUri(rawUri, secrets, { httpOnly = false } = {}) {
   const trimmed = String(rawUri ?? "").trim();
-  if (!trimmed) return "";
+  if (!trimmed || trimmed.length > MAX_RESULT_URL_CHARS) return "";
   // Normalize HTML-encoded query separators (&amp;) before URL parsing so encoded token params are caught.
   const normalized = trimmed.replace(/&amp;/gi, "&");
   let parsed;
@@ -166,10 +179,13 @@ function sanitizeParsedUri(rawUri, secrets, { httpOnly = false } = {}) {
   parsed.username = "";
   parsed.password = "";
   parsed.hash = "";
-  for (const key of [...parsed.searchParams.keys()]) {
-    if (isSensitiveParamName(key)) {
-      parsed.searchParams.set(key, "REDACTED");
+  if (parsed.search) {
+    // Rebuild query parameters in a single O(n) pass and assign once to avoid quadratic URLSearchParams mutations.
+    const rebuilt = new URLSearchParams();
+    for (const [key, val] of parsed.searchParams.entries()) {
+      rebuilt.append(key, isSensitiveParamName(key) ? "REDACTED" : val);
     }
+    parsed.search = rebuilt.toString();
   }
   let sanitized = parsed.toString();
   if (hadCredentials && parsed.protocol !== "https:" && parsed.protocol !== "http:") {
@@ -182,6 +198,28 @@ function sanitizeResultUrl(rawUrl, secrets) {
   return sanitizeParsedUri(rawUrl, secrets, { httpOnly: true });
 }
 
+function findAuthorityAtIndex(str, fromIdx) {
+  // Single linear scan up to authority end so unbalanced `)` / `]` checks inside the URI scanner are O(1).
+  let lastAt = -1;
+  for (let i = fromIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "@") {
+      lastAt = i;
+      continue;
+    }
+    if (
+      URI_STOP_CHARS.has(ch) ||
+      ch === "/" ||
+      ch === "?" ||
+      ch === "#" ||
+      (ch === "\\" && str[i + 1] === "/")
+    ) {
+      break;
+    }
+  }
+  return lastAt;
+}
+
 function splitTrailingPunct(token) {
   let end = token.length;
   while (end > 0 && TRAILING_PUNCT_CHARS.has(token[end - 1])) {
@@ -192,12 +230,57 @@ function splitTrailingPunct(token) {
 
 function sanitizeEmbeddedUris(text, secrets) {
   const str = String(text ?? "");
-  return str.replace(EMBEDDED_URI_RE, (match) => {
-    // Bound each match cleanly and split trailing sentence punctuation in O(k) backward scan (no ReDoS).
-    const [core, trail] = splitTrailingPunct(match);
+  EMBEDDED_URI_START_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let match;
+  while ((match = EMBEDDED_URI_START_RE.exec(str)) !== null) {
+    const start = match.index;
+    if (start < cursor) continue;
+    let end = start + match[0].length;
+    const authorityAtIdx = findAuthorityAtIndex(str, end);
+    let openParen = 0;
+    let openBracket = 0;
+    while (end < str.length) {
+      const ch = str[end];
+      if (URI_STOP_CHARS.has(ch)) break;
+      if (ch === "(") {
+        openParen++;
+      } else if (ch === ")") {
+        if (openParen > 0) {
+          openParen--;
+        } else if (end >= authorityAtIdx) {
+          break;
+        }
+      } else if (ch === "[") {
+        openBracket++;
+      } else if (ch === "]") {
+        if (openBracket > 0) {
+          openBracket--;
+        } else if (end >= authorityAtIdx) {
+          break;
+        }
+      }
+      end++;
+    }
+    const rawToken = str.slice(start, end);
+    const unescaped = rawToken.includes("\\/") ? rawToken.replace(/\\\//g, "/") : rawToken;
+    const [core, trail] = splitTrailingPunct(unescaped);
     const sanitized = sanitizeParsedUri(core, secrets, { httpOnly: false });
-    return sanitized ? `${sanitized}${trail}` : `[REDACTED_URL]${trail}`;
-  });
+    out += str.slice(cursor, start) + (sanitized ? `${sanitized}${trail}` : `[REDACTED_URL]${trail}`);
+    cursor = end;
+    EMBEDDED_URI_START_RE.lastIndex = end;
+  }
+  if (cursor === 0) return str;
+  return out + str.slice(cursor);
+}
+
+function scrubGenericSecrets(text) {
+  return String(text ?? "")
+    .replace(BEARER_OR_AUTH_RE, "$1 [REDACTED]")
+    .replace(AUTH_HEADER_RE, "$1: [REDACTED]")
+    .replace(SENSITIVE_KV_RE, "$2=[REDACTED]")
+    .replace(KNOWN_KEY_PREFIX_RE, "[REDACTED]");
 }
 
 function stripKnownHtmlTags(value) {
@@ -234,10 +317,63 @@ function sanitizeText(rawText, secrets, maxLen = MAX_BENCH_EXCERPT_CHARS) {
   return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
 }
 
+function sanitizeErrorString(rawStr, secrets, maxLen = 220) {
+  const bounded = String(rawStr ?? "").slice(0, 4096);
+  const withoutCredUris = sanitizeEmbeddedUris(bounded, secrets);
+  const withoutKnownSecrets = redactAllSecrets(withoutCredUris, secrets);
+  const withoutGenericSecrets = scrubGenericSecrets(withoutKnownSecrets);
+  return withoutGenericSecrets.replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+
+function extractSafeErrorDetail(value, secrets, maxLen = 220, depth = 0) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return sanitizeErrorString(String(value), secrets, maxLen);
+  }
+  if (Array.isArray(value)) {
+    if (depth >= 2 || value.length === 0) return "";
+    return extractSafeErrorDetail(value[0], secrets, maxLen, depth + 1);
+  }
+  if (isPlainObject(value)) {
+    if (depth >= 2) return "";
+    // Allowlist ONLY safe diagnostic fields — never JSON.stringify arbitrary error payloads that may carry tokens.
+    const parts = [];
+    if (typeof value.type === "string" && value.type.trim()) {
+      parts.push(sanitizeErrorString(value.type, secrets, 60));
+    }
+    const rawCode = value.code ?? value.statusCode;
+    if (
+      (typeof rawCode === "string" && rawCode.trim()) ||
+      (typeof rawCode === "number" && Number.isFinite(rawCode))
+    ) {
+      parts.push(`code=${sanitizeErrorString(String(rawCode), secrets, 40)}`);
+    }
+    let msg = "";
+    if (typeof value.message === "string" && value.message.trim()) {
+      msg = sanitizeErrorString(value.message, secrets, maxLen);
+    } else if (typeof value.detail === "string" && value.detail.trim()) {
+      msg = sanitizeErrorString(value.detail, secrets, maxLen);
+    } else if (typeof value.error_description === "string" && value.error_description.trim()) {
+      msg = sanitizeErrorString(value.error_description, secrets, maxLen);
+    } else if (typeof value.error === "string" && value.error.trim()) {
+      msg = sanitizeErrorString(value.error, secrets, maxLen);
+    } else if (isPlainObject(value.error) || Array.isArray(value.error)) {
+      msg = extractSafeErrorDetail(value.error, secrets, maxLen, depth + 1);
+    } else if (Array.isArray(value.errors) && value.errors.length > 0) {
+      msg = extractSafeErrorDetail(value.errors[0], secrets, maxLen, depth + 1);
+    }
+    if (msg) parts.push(msg);
+    if (parts.length === 0) return "provider error payload";
+    return parts.join(": ").slice(0, maxLen);
+  }
+  return "";
+}
+
 function sanitizeErrorText(rawText, secrets, maxLen = 220) {
-  const raw = typeof rawText === "string" ? rawText : JSON.stringify(rawText ?? "");
-  const withoutCredUris = sanitizeEmbeddedUris(String(raw ?? "").slice(0, 4096), secrets);
-  return redactAllSecrets(withoutCredUris, secrets).replace(/\s+/g, " ").trim().slice(0, maxLen);
+  if (isPlainObject(rawText) || Array.isArray(rawText)) {
+    return extractSafeErrorDetail(rawText, secrets, maxLen);
+  }
+  return sanitizeErrorString(String(rawText ?? ""), secrets, maxLen);
 }
 
 function validateBaseUrl(rawUrl, envName) {
@@ -487,6 +623,28 @@ export function validateBenchSuite(suite, ctx = {}) {
   }
 }
 
+export function validateSafeJudgeConfig(gateway, env = process.env, { requireKey = true } = {}) {
+  const effGateway = gateway === "neon" ? "neon" : "openai";
+  const secrets = collectConfiguredSecrets(env);
+  const probeEnv = requireKey
+    ? env
+    : effGateway === "neon"
+      ? { ...env, NEON_AI_GATEWAY_KEY: env?.NEON_AI_GATEWAY_KEY?.trim() || "probe" }
+      : { ...env, OPENAI_API_KEY: env?.OPENAI_API_KEY?.trim() || "probe" };
+  try {
+    return resolveAiProviderConfig(effGateway, probeEnv);
+  } catch (err) {
+    const envName = effGateway === "neon" ? "NEON_AI_GATEWAY_URL" : "OPENAI_BASE_URL";
+    const rawErr = err instanceof Error ? err.message : String(err);
+    // Never echo raw endpoint URLs in case credentials were embedded in a malformed URL.
+    const safeErr =
+      rawErr.includes("://") || rawErr.includes("@")
+        ? `Invalid ${envName}. Expected a valid https:// URL without embedded credentials.`
+        : sanitizeErrorText(rawErr, secrets);
+    throw new Error(safeErr);
+  }
+}
+
 export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = null, api = null, model = null } = {}, env = process.env) {
   validateBenchSuite(suite);
   const selectedIds = resolveSelectedBenchProviders(providers, env, { requireKeys: false });
@@ -546,21 +704,10 @@ export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = n
         ? Boolean(env?.NEON_AI_GATEWAY_URL?.trim())
         : Boolean(env?.OPENAI_BASE_URL?.trim());
     if (judgeConfigured || hasJudgeUrl) {
-      const secrets = collectConfiguredSecrets(env);
-      const probeEnv =
-        effGateway === "neon"
-          ? { ...env, NEON_AI_GATEWAY_KEY: env?.NEON_AI_GATEWAY_KEY?.trim() || "probe" }
-          : { ...env, OPENAI_API_KEY: env?.OPENAI_API_KEY?.trim() || "probe" };
       try {
-        resolveAiProviderConfig(effGateway, probeEnv);
+        validateSafeJudgeConfig(effGateway, env, { requireKey: false });
       } catch (err) {
-        const envName = effGateway === "neon" ? "NEON_AI_GATEWAY_URL" : "OPENAI_BASE_URL";
-        const rawErr = err instanceof Error ? err.message : String(err);
-        // Never echo raw endpoint values in case credentials were embedded in a malformed URL.
-        const safeErr = rawErr.includes("Invalid") && !rawErr.includes("://")
-          ? sanitizeErrorText(rawErr, secrets)
-          : `Invalid ${envName}. Expected a valid https:// URL without embedded credentials.`;
-        invalidEndpoints.push(safeErr);
+        invalidEndpoints.push(err instanceof Error ? err.message : String(err));
       }
     }
     judgePlan = {
@@ -613,8 +760,11 @@ async function fetchJsonStrict(url, init, secrets, providerLabel, fetchImpl, tim
     }
   }
   if (!res.ok) {
-    const detailRaw = body?.error || body?.message || body?.detail || raw;
-    const safeDetail = sanitizeErrorText(detailRaw || "", secrets);
+    // When body parsed as JSON, extract ONLY allowlisted safe error fields — never fall back to raw JSON text.
+    const safeDetail =
+      isPlainObject(body) || Array.isArray(body)
+        ? extractSafeErrorDetail(body, secrets)
+        : sanitizeErrorText(raw || "", secrets);
     throw new Error(`${providerLabel} API HTTP ${res.status}${safeDetail ? `: ${safeDetail}` : ""}`);
   }
   if (!body || typeof body !== "object") {
@@ -1249,6 +1399,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
     providerSummaries.push({
       provider: providerId,
       label: spec.label,
+      envVar: spec.envVar,
       capabilities: spec.capabilities,
       evaluatedCases: evaluated.length,
       passed: totalPassed,

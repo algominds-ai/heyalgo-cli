@@ -41,6 +41,7 @@ import {
   runSearchBenchmark,
   validateBenchProviderNames,
   validateBenchSuite,
+  validateSafeJudgeConfig,
 } from "./bench.mjs";
 import { codexDoctor, codexInit } from "./codex.mjs";
 import { INSTALL_HELP, installMcp, renderInstall } from "./install.mjs";
@@ -2179,7 +2180,7 @@ async function cmdBench(positional, flags, io) {
   }
 
   if (judgeMode) {
-    resolveAiProviderConfig(resolvedGateway, io.env);
+    validateSafeJudgeConfig(resolvedGateway, io.env, { requireKey: true });
   }
   const markdownPath = flags.markdown !== undefined ? String(flags.markdown).trim() : null;
   const htmlPath = flags.html !== undefined ? String(flags.html).trim() : null;
@@ -2210,6 +2211,7 @@ async function cmdBench(positional, flags, io) {
   };
 
   const report = await runSearchBenchmark(suite, { providers: requestedProviders }, ctx);
+  report.repro = { customSuite: hasExplicitPath };
   if (judgeMode) {
     report.judge = {
       provider: resolvedGateway,
@@ -2258,7 +2260,9 @@ async function cmdBench(positional, flags, io) {
       if (p.coreJudgeExpected > 0 && p.avgJudgeScore === null && coreJudgeFailed > 0) {
         judgePart = ` · core judge FAILED (0/${p.coreJudgeExpected})`;
       } else if (p.coreJudgeExpected === 0 && p.judgeFailedCount > 0) {
-        judgePart = ` · cap judge FAILED (0/${p.judgeExpectedCount})`;
+        const capGraded = p.judgeGradedCount ?? 0;
+        const capStatus = capGraded > 0 ? "PARTIAL" : "FAILED";
+        judgePart = ` · cap judge ${capStatus} (${capGraded}/${p.judgeExpectedCount})`;
       } else if (p.avgJudgeScore !== null) {
         const suffix =
           p.coreJudgeExpected > 0 && p.coreJudgeGraded !== p.coreJudgeExpected

@@ -349,7 +349,9 @@ export function renderBenchMarkdown(report, { generatedAt = new Date().toISOStri
         const denom = (p.coreJudgeExpected ?? 0) > 0 ? p.coreJudgeExpected : (p.judgeExpectedCount ?? 0);
         judgeStr = `**FAILED** (0/${denom})`;
       } else if ((p.coreJudgeExpected ?? 0) === 0 && (p.judgeFailedCount ?? 0) > 0) {
-        judgeStr = `**FAILED** (0/${p.judgeExpectedCount ?? 0} cap)`;
+        const capGraded = p.judgeGradedCount ?? 0;
+        const capStatus = capGraded > 0 ? "PARTIAL" : "FAILED";
+        judgeStr = `**${capStatus}** (${capGraded}/${p.judgeExpectedCount ?? 0} cap)`;
       } else if (p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) {
         const subset =
           (p.coreJudgeExpected ?? 0) > 0 && (p.coreJudgeGraded ?? 0) !== p.coreJudgeExpected
@@ -409,15 +411,57 @@ export function renderBenchMarkdown(report, { generatedAt = new Date().toISOStri
     }
   }
 
+  const shellQuote = (value) => {
+    const s = String(value ?? "").replace(/[\r\n\0]/g, "");
+    return /^[a-zA-Z0-9._:/-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
+  };
+  const providerIds = providers.map((p) => p.provider || p.id).filter(Boolean);
+  const envExports = [];
+  for (const p of providers) {
+    const pid = p.provider || p.id;
+    if (p.envVar) {
+      envExports.push(`export ${p.envVar}="your-${pid}-key"`);
+    }
+  }
+  const judgeMeta = report?.judge;
+  if (judgeMeta) {
+    if (judgeMeta.provider === "neon") {
+      envExports.push('export NEON_AI_GATEWAY_URL="https://your-neon-gateway"');
+      envExports.push('export NEON_AI_GATEWAY_KEY="your-neon-gateway-key"');
+    } else {
+      envExports.push('export OPENAI_API_KEY="your-openai-key"');
+    }
+  }
+  if (envExports.length === 0) {
+    envExports.push('export EXA_API_KEY="your-exa-key"');
+  }
+  const cmdParts = ["npx --yes github:algominds-ai/heyalgo-cli bench"];
+  if (report?.repro?.customSuite) {
+    cmdParts.push("<path/to/your-suite.json>");
+  }
+  if (providerIds.length > 0) {
+    cmdParts.push(`--providers ${shellQuote(providerIds.join(","))}`);
+  }
+  if (judgeMeta) {
+    const judgeFlag = judgeMeta.provider === "neon" ? "neon" : "openai";
+    cmdParts.push(`--judge ${shellQuote(judgeFlag)}`);
+    if (judgeMeta.api) {
+      cmdParts.push(`--api ${shellQuote(judgeMeta.api)}`);
+    }
+    if (judgeMeta.model) {
+      cmdParts.push(`--model ${shellQuote(judgeMeta.model)}`);
+    }
+  }
+  cmdParts.push("--markdown evals/SEARCH-BENCHMARK.md");
+
   lines.push(
     "",
     "## Reproduce Locally",
     "",
     "```bash",
-    "export EXA_API_KEY=\"your-exa-key\"",
-    "# Optional head-to-head providers (auto-detected when set):",
-    "# export TAVILY_API_KEY=\"...\" BRAVE_API_KEY=\"...\" SERPER_API_KEY=\"...\" FIRECRAWL_API_KEY=\"...\" PERPLEXITY_API_KEY=\"...\"",
-    "npx --yes github:algominds-ai/heyalgo-cli bench --markdown evals/SEARCH-BENCHMARK.md",
+    ...(report?.repro?.customSuite ? ["# Replace <path/to/your-suite.json> with your custom benchmark suite file"] : []),
+    ...envExports,
+    cmdParts.join(" "),
     "```",
     "",
   );
@@ -437,7 +481,9 @@ export function renderBenchHtml(report, { generatedAt = new Date().toISOString()
         const denom = (p.coreJudgeExpected ?? 0) > 0 ? p.coreJudgeExpected : (p.judgeExpectedCount ?? 0);
         judgeText = `FAILED (0/${denom})`;
       } else if ((p.coreJudgeExpected ?? 0) === 0 && (p.judgeFailedCount ?? 0) > 0) {
-        judgeText = `FAILED (0/${p.judgeExpectedCount ?? 0} cap)`;
+        const capGraded = p.judgeGradedCount ?? 0;
+        const capStatus = capGraded > 0 ? "PARTIAL" : "FAILED";
+        judgeText = `${capStatus} (${capGraded}/${p.judgeExpectedCount ?? 0} cap)`;
       } else if (p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) {
         const subset =
           (p.coreJudgeExpected ?? 0) > 0 && (p.coreJudgeGraded ?? 0) !== p.coreJudgeExpected

@@ -771,6 +771,202 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       () => validateBenchSuite({ cases: [{ id: "imp2", mode: "search", query: "a", expectedDecisions: { is_b2b: { minNoul: 0.7 } } }] }),
       /only supported when mode is "decide"/,
     );
+
+    // 18. IPv6 URLs, parens in passwords, compound >16-char DSN schemes, _https://_, and unparseable credential URIs
+    let advJudgeSnippets = [];
+    const advUriReport = await runSearchBenchmark(
+      { name: "AdvUri", cases: [{ id: "u1", mode: "search", query: "test", numResults: 2 }] },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                {
+                  link: "https://[::1]/document?access_token=ipv6ResultSecret&ok=1",
+                  title: "IPv6 Doc",
+                  snippet:
+                    "See https://[::1]/document?access_token=ipv6SnipSecret and postgres://user:p(a)ssSecret@db.example/prod and postgresql+psycopg2://ops:pg2Secret@db.example/app and _https://u:italicsSecret@host/_ and postgres://user:badHostSecret@bad[host/db",
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        judgeCase: async ({ sampleSnippets }) => {
+          advJudgeSnippets = sampleSnippets;
+          return { overall: 88, relevance: 88, freshness: 88, actionability: 88, rationale: "ok" };
+        },
+      },
+    );
+    assert.equal(advUriReport.allPassed, true);
+    const advDump = JSON.stringify(advUriReport) + advJudgeSnippets.join(" ");
+    for (const leaked of [
+      "ipv6ResultSecret",
+      "ipv6SnipSecret",
+      "p(a)ssSecret",
+      "pg2Secret",
+      "italicsSecret",
+      "badHostSecret",
+    ]) {
+      assert.equal(advDump.includes(leaked), false, `must not leak ${leaked}`);
+    }
+    assert.ok(advJudgeSnippets[0].includes("https://[::1]/document?access_token=REDACTED"));
+
+    // 19. Structured error payloads, escaped JSON slashes, HTTP-200 error envelopes, and judge errors never leak unrelated tokens
+    const non2xxStructured = await runSearchBenchmark(
+      { name: "StructErr", cases: [{ id: "se1", mode: "search", query: "test" }] },
+      { providers: ["tavily"] },
+      {
+        env: { TAVILY_API_KEY: "test_tav" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              message: "upstream failure Authorization: Bearer unrelatedBearer1",
+              access_token: "privAccessTok2",
+              api_key: "privApiKey3",
+            }),
+            { status: 500 },
+          ),
+      },
+    );
+    const escapedJsonErr = await runSearchBenchmark(
+      { name: "EscErr", cases: [{ id: "ee1", mode: "search", query: "test" }] },
+      { providers: ["tavily"] },
+      {
+        env: { TAVILY_API_KEY: "test_tav" },
+        fetchImpl: async () =>
+          new Response(
+            '{"errors":[{"detail":"failed at https:\\/\\/u:escPass4@api.example\\/v1"}],"access_token":"privTok5"}',
+            { status: 502 },
+          ),
+      },
+    );
+    const http200EnvErr = await runSearchBenchmark(
+      { name: "Env200", cases: [{ id: "e200", mode: "search", query: "test" }] },
+      { providers: ["firecrawl"] },
+      {
+        env: { FIRECRAWL_API_KEY: "test_fc" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              success: false,
+              error: {
+                code: "RATE_LIMIT",
+                message: "Quota hit Bearer envBearer6",
+                access_token: "envSecret7",
+              },
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    const judgeBearerErr = await runSearchBenchmark(
+      { name: "JudgeBearer", cases: [{ id: "jb1", mode: "search", query: "test" }] },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ organic: [{ link: "https://example.com", title: "Ok", snippet: "ok" }] }), {
+            status: 200,
+          }),
+        judgeCase: async () => {
+          throw new Error("Judge HTTP 401 Authorization: Bearer judgeBearer8 https://[::1]/j?access_token=judgeTok9");
+        },
+      },
+    );
+    const allErrDump =
+      JSON.stringify(non2xxStructured) +
+      JSON.stringify(escapedJsonErr) +
+      JSON.stringify(http200EnvErr) +
+      JSON.stringify(judgeBearerErr);
+    for (const leaked of [
+      "unrelatedBearer1",
+      "privAccessTok2",
+      "privApiKey3",
+      "escPass4",
+      "privTok5",
+      "envBearer6",
+      "envSecret7",
+      "judgeBearer8",
+      "judgeTok9",
+    ]) {
+      assert.equal(allErrDump.includes(leaked), false, `error output must not leak ${leaked}`);
+    }
+    assert.ok(non2xxStructured.providers[0].cases[0].failures[0].includes("upstream failure"));
+    assert.ok(http200EnvErr.providers[0].cases[0].failures[0].includes("RATE_LIMIT"));
+
+    // 20. Bounded O(n) query sanitization: many sensitive params & oversized URLs finish quickly with zero leaks
+    const manyParams = Array.from({ length: 180 }, (_, idx) => `api_key_${idx}=secVal${idx}`).join("&");
+    const hugeParams = Array.from({ length: 15_000 }, (_, idx) => `token_${idx}=hugeVal${idx}`).join("&");
+    const perfStart = Date.now();
+    const perfReport = await runSearchBenchmark(
+      { name: "UrlPerf", cases: [{ id: "up1", mode: "search", query: "test", numResults: 2 }] },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                { link: `https://example.com/a?${manyParams}`, title: "Many", snippet: "ok" },
+                { link: `https://example.com/b?${hugeParams}`, title: "Huge", snippet: "ok" },
+              ],
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    const perfElapsedMs = Date.now() - perfStart;
+    assert.ok(perfElapsedMs < 500, `URL sanitization took too long: ${perfElapsedMs}ms`);
+    const perfDump = JSON.stringify(perfReport);
+    assert.equal(perfDump.includes("secVal0"), false);
+    assert.equal(perfDump.includes("hugeVal0"), false);
+
+    // 21. Live-run --judge openai scrubs malformed credential-bearing OPENAI_BASE_URL (parity with --dry-run)
+    const liveJudgeBadSecret = ["live", "judge", "cred", "54321"].join("_");
+    const capLiveJudgeBad = makeIo({
+      EXA_API_KEY: "test_exa",
+      OPENAI_API_KEY: "test_oai",
+      OPENAI_BASE_URL: `http://user:${liveJudgeBadSecret}@evil.example/v1`,
+    });
+    assert.equal(await runCli(["bench", "--providers", "exa", "--judge", "openai"], capLiveJudgeBad.io), 1);
+    assert.equal((capLiveJudgeBad.stdout + capLiveJudgeBad.stderr).includes(liveJudgeBadSecret), false);
+
+    // 22. Partial capability-only judge failure reports PARTIAL (1/2 cap), and Markdown Reproduce matches run config
+    let capJudgeCall = 0;
+    const capPartialReport = await runSearchBenchmark(
+      {
+        name: "CapPartial",
+        cases: [
+          { id: "snap1", mode: "snapshot", query: "mcp", snapshotAsOf: "2026-01-01" },
+          { id: "snap2", mode: "snapshot", query: "openai", snapshotAsOf: "2026-01-01" },
+        ],
+      },
+      { providers: ["exa"] },
+      {
+        env: { EXA_API_KEY: "test_exa" },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ results: [{ url: "https://example.com", title: "Ok", highlights: ["ok"] }] }), {
+            status: 200,
+          }),
+        judgeCase: async () => {
+          capJudgeCall++;
+          if (capJudgeCall === 1) {
+            return { overall: 92, relevance: 92, freshness: 92, actionability: 92, rationale: "ok" };
+          }
+          throw new Error("judge timeout");
+        },
+      },
+    );
+    capPartialReport.judge = { provider: "openai", api: "responses", model: "gpt-4.1-mini" };
+    capPartialReport.repro = { customSuite: true };
+    const partialMd = renderBenchMarkdown(capPartialReport);
+    const partialHtml = renderBenchHtml(capPartialReport);
+    assert.ok(partialMd.includes("**PARTIAL** (1/2 cap)"), `expected PARTIAL (1/2 cap) in MD:\n${partialMd}`);
+    assert.ok(partialHtml.includes("PARTIAL (1/2 cap)"));
+    assert.ok(partialMd.includes("--providers exa --judge openai --api responses --model gpt-4.1-mini"));
+    assert.ok(partialMd.includes("<path/to/your-suite.json>"));
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {
