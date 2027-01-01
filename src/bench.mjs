@@ -1,4 +1,4 @@
-import { exaDecide, exaSearch, validateIsoDate } from "./exa.mjs";
+import { exaDecide, exaSearch, validateDecisionsRubric, validateIsoDate } from "./exa.mjs";
 import { resolveAiProviderConfig } from "./openai.mjs";
 
 const DEFAULT_TIMEOUT_MS = 25_000;
@@ -142,17 +142,64 @@ const HTML_BLOCK_TAG_NAMES = new Set([
   "br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ol", "p", "pre", "ul",
 ]);
 
+const EXTRA_SECRET_ENV_VARS = [
+  "OPENAI_API_KEY",
+  "NEON_AI_GATEWAY_KEY",
+  "HEYALGO_API_KEY",
+  "HEYALGO_TOKEN",
+  "HEYALGO_ACCESS_TOKEN",
+  "HEYALGO_SERVER_TOKEN",
+  "NEON_DATABASE_URL",
+  "DATABASE_URL",
+  "UPSTASH_REDIS_REST_TOKEN",
+  "UPSTASH_VECTOR_REST_TOKEN",
+  "HEYALGO_SENTRY_DSN",
+  "SENTRY_DSN",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "SLACK_WEBHOOK_URL",
+];
+const SECRET_ENV_NAME_RE =
+  /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|DSN|WEBHOOK_URL|DATABASE_URL)$/i;
+
 function collectConfiguredSecrets(env = {}) {
-  const secrets = [];
+  const seen = new Set();
+  const addSecret = (raw) => {
+    if (typeof raw !== "string") return;
+    const val = raw.trim();
+    if (!val || val.length < 6 || val === "true" || val === "false") return;
+    seen.add(val);
+    if (val.includes("://")) {
+      try {
+        const parsed = new URL(val);
+        if (parsed.password && parsed.password.length >= 4) {
+          seen.add(parsed.password);
+          try {
+            const dec = decodeURIComponent(parsed.password);
+            if (dec && dec.length >= 4) seen.add(dec);
+          } catch {
+            // ignore malformed percent encoding
+          }
+        }
+      } catch {
+        // ignore unparseable URL
+      }
+    }
+  };
   for (const id of BENCH_PROVIDER_ORDER) {
-    const val = env?.[BENCH_PROVIDERS[id].envVar]?.trim();
-    if (val) secrets.push(val);
+    addSecret(env?.[BENCH_PROVIDERS[id].envVar]);
   }
-  for (const extra of ["OPENAI_API_KEY", "NEON_AI_GATEWAY_KEY"]) {
-    const val = env?.[extra]?.trim();
-    if (val) secrets.push(val);
+  for (const extra of EXTRA_SECRET_ENV_VARS) {
+    addSecret(env?.[extra]);
   }
-  return secrets;
+  if (env && typeof env === "object") {
+    for (const [k, v] of Object.entries(env)) {
+      if (SECRET_ENV_NAME_RE.test(k)) {
+        addSecret(v);
+      }
+    }
+  }
+  return [...seen];
 }
 
 function redactAllSecrets(text, secrets) {
@@ -411,6 +458,121 @@ function sanitizeEmbeddedUris(text, secrets, depth = 0) {
   }
   const afterExplicit = cursor === 0 ? str : out + str.slice(cursor);
   return sanitizeSchemeRelativeUris(afterExplicit, secrets, depth);
+}
+
+function uriContainsCredentials(rawUri, secrets) {
+  const trimmed = String(rawUri ?? "").trim();
+  if (!trimmed || trimmed.length > MAX_RESULT_URL_CHARS) return true;
+  const normalized = trimmed.replace(/&amp;/gi, "&");
+  let parsed;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    return (
+      /@/.test(normalized) ||
+      redactAllSecrets(normalized, secrets) !== normalized ||
+      scrubGenericSecrets(normalized) !== normalized
+    );
+  }
+  if (!normalized.toLowerCase().startsWith(`${parsed.protocol}//`)) {
+    return (
+      /@/.test(normalized) ||
+      redactAllSecrets(normalized, secrets) !== normalized ||
+      scrubGenericSecrets(normalized) !== normalized
+    );
+  }
+  if (parsed.username || parsed.password) return true;
+  if (
+    parsed.hash &&
+    (redactAllSecrets(parsed.hash, secrets) !== parsed.hash ||
+      scrubGenericSecrets(parsed.hash) !== parsed.hash)
+  ) {
+    return true;
+  }
+  if (parsed.pathname && parsed.pathname !== "/") {
+    if (/\/\/[^/\s@]+@/.test(parsed.pathname)) return true;
+    for (const seg of parsed.pathname.split("/")) {
+      if (!seg) continue;
+      let decoded = seg;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        // inspect raw segment
+      }
+      if (redactAllSecrets(decoded, secrets) !== decoded || scrubGenericSecrets(decoded) !== decoded) {
+        return true;
+      }
+      if (/(?:[a-z][a-z0-9+.-]{1,31}:\/\/|\/\/)[^\s"'<>|]*@/i.test(decoded)) return true;
+    }
+  }
+  for (const [key, val] of parsed.searchParams.entries()) {
+    if (isSensitiveParamName(key)) return true;
+    for (const part of [key, val]) {
+      if (redactAllSecrets(part, secrets) !== part || scrubGenericSecrets(part) !== part) return true;
+      let decodedPart = part;
+      if (/%3a%2f%2f|%2f%2f/i.test(decodedPart)) {
+        try {
+          decodedPart = decodeURIComponent(decodedPart);
+        } catch {
+          return true;
+        }
+      }
+      if (/(?:[a-z][a-z0-9+.-]{1,31}:\/\/|\/\/)[^\s"'<>|]*@/i.test(decodedPart)) return true;
+      if (scrubGenericSecrets(decodedPart) !== decodedPart) return true;
+    }
+  }
+  return false;
+}
+
+function containsCredentialsOrSecrets(text, secrets) {
+  const str = String(text ?? "");
+  if (!str) return false;
+  if (redactAllSecrets(str, secrets) !== str) return true;
+  if (scrubGenericSecrets(str) !== str) return true;
+  EMBEDDED_URI_START_RE.lastIndex = 0;
+  let match;
+  while ((match = EMBEDDED_URI_START_RE.exec(str)) !== null) {
+    const start = match.index;
+    const end = scanUriExtent(str, start + match[0].length);
+    const rawToken = str.slice(start, end);
+    const unescaped = rawToken.includes("\\/") ? rawToken.replace(/\\\//g, "/") : rawToken;
+    const [core] = splitTrailingPunct(unescaped);
+    if (uriContainsCredentials(core, secrets)) {
+      EMBEDDED_URI_START_RE.lastIndex = 0;
+      return true;
+    }
+    EMBEDDED_URI_START_RE.lastIndex = end;
+  }
+  EMBEDDED_URI_START_RE.lastIndex = 0;
+  SCHEME_REL_START_RE.lastIndex = 0;
+  while ((match = SCHEME_REL_START_RE.exec(str)) !== null) {
+    const start = match.index + match[1].length;
+    const end = scanUriExtent(str, start + 2);
+    const [core] = splitTrailingPunct(str.slice(start, end));
+    if (/[?#@]/.test(core) && uriContainsCredentials(`https:${core}`, secrets)) {
+      SCHEME_REL_START_RE.lastIndex = 0;
+      return true;
+    }
+    SCHEME_REL_START_RE.lastIndex = end;
+  }
+  SCHEME_REL_START_RE.lastIndex = 0;
+  return false;
+}
+
+function objectContainsCredentials(value, secrets, depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return false;
+  if (typeof value === "string") return containsCredentialsOrSecrets(value, secrets);
+  if (Array.isArray(value)) {
+    return value.some((item) => objectContainsCredentials(item, secrets, depth + 1));
+  }
+  if (isPlainObject(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (containsCredentialsOrSecrets(k, secrets) || objectContainsCredentials(v, secrets, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function scrubGenericSecrets(text) {
@@ -757,16 +919,51 @@ export function validateBenchSuite(suite, ctx = {}) {
       throw new Error(`${label} (${safeId}) requires a non-empty string "query".`);
     }
     // Reject queries that contain configured API keys, credential-bearing URIs, or generic secret assignments
-    // before any search provider or external judge request can be sent.
+    // before any search provider or external judge request can be sent — without falsely rejecting harmless URLs.
     const qTrimmed = c.query.trim();
-    if (
-      redactAllSecrets(qTrimmed, secrets) !== qTrimmed ||
-      sanitizeEmbeddedUris(qTrimmed, secrets) !== qTrimmed ||
-      scrubGenericSecrets(qTrimmed) !== qTrimmed
-    ) {
+    if (containsCredentialsOrSecrets(qTrimmed, secrets)) {
       throw new Error(
         `${label} (${safeId}) query appears to contain credentials or configured API keys; remove sensitive values before running.`,
       );
+    }
+    if (c.type !== undefined) {
+      if (typeof c.type !== "string" || !c.type.trim()) {
+        throw new Error(`${label} (${safeId}) "type" must be a non-empty string.`);
+      }
+      if (containsCredentialsOrSecrets(c.type.trim(), secrets)) {
+        throw new Error(
+          `${label} (${safeId}) "type" appears to contain credentials or configured API keys; remove sensitive values before running.`,
+        );
+      }
+    }
+    if (c.domain !== undefined) {
+      if (mode !== "decide") {
+        throw new Error(`${label} (${safeId}) "domain" is only supported when mode is "decide".`);
+      }
+      if (typeof c.domain !== "string" || !c.domain.trim()) {
+        throw new Error(`${label} (${safeId}) "domain" must be a non-empty string.`);
+      }
+      if (containsCredentialsOrSecrets(c.domain.trim(), secrets)) {
+        throw new Error(
+          `${label} (${safeId}) "domain" appears to contain credentials or configured API keys; remove sensitive values before running.`,
+        );
+      }
+    }
+    if (c.decisions !== undefined) {
+      if (mode !== "decide") {
+        throw new Error(`${label} (${safeId}) "decisions" is only supported when mode is "decide".`);
+      }
+      try {
+        validateDecisionsRubric(c.decisions, `${label} (${safeId}) decisions`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        throw new Error(sanitizeErrorString(msg, secrets, 180) || `${label} (${safeId}) invalid "decisions" rubric.`);
+      }
+      if (objectContainsCredentials(c.decisions, secrets)) {
+        throw new Error(
+          `${label} (${safeId}) "decisions" appears to contain credentials or configured API keys; remove sensitive values before running.`,
+        );
+      }
     }
     const effectiveNumResults = c.numResults ?? (mode === "decide" ? 6 : 5);
     if (c.numResults !== undefined && (!Number.isInteger(c.numResults) || c.numResults < 1 || c.numResults > 20)) {
@@ -1568,8 +1765,21 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       if (judgingRequested && !errored) {
         try {
           const sampled = results.slice(0, 5);
+          const judgeEvalCase = {
+            id: safeId,
+            category: safeCategory,
+            mode,
+            query: testCase.query,
+            ...(testCase.minResults !== undefined ? { minResults: testCase.minResults } : {}),
+            ...(testCase.numResults !== undefined ? { numResults: testCase.numResults } : {}),
+            ...(Array.isArray(testCase.expectedDomains) ? { expectedDomains: testCase.expectedDomains } : {}),
+            ...(Array.isArray(testCase.expectedAnyDomain) ? { expectedAnyDomain: testCase.expectedAnyDomain } : {}),
+            ...(Array.isArray(testCase.expectedKeywords) ? { expectedKeywords: testCase.expectedKeywords } : {}),
+            ...(testCase.snapshotAsOf !== undefined ? { snapshotAsOf: testCase.snapshotAsOf } : {}),
+            ...(testCase.snapshotDaysAgo !== undefined ? { snapshotDaysAgo: testCase.snapshotDaysAgo } : {}),
+          };
           const judged = await ctx.judgeCase({
-            evalCase: testCase,
+            evalCase: judgeEvalCase,
             resultCount: results.length,
             sampleUrls: sampled.map((r) => r.url),
             // Keep index alignment 1:1 with sampleUrls (preserve "" placeholders for empty excerpts).

@@ -1132,7 +1132,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
                   instructions: "Determine status",
                   criteria: {
                     ok: "ok",
-                    "postgres://u:decChoiceLeak@db.example/app": "bad",
+                    other: "bad",
                   },
                 },
               },
@@ -1939,6 +1939,131 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       );
       assert.equal(urlOnlyKw.allPassed, false);
       assert.equal(urlOnlyKw.providers[0].cases[0].keywordMatched, false);
+
+      // 34. Harmless URLs in queries accepted; HeyAlgo/Upstash/Neon opaque integration tokens rejected & redacted; decide-only `domain`/`decisions` rejected outside decide mode; judge receives allowlisted evalCase
+      for (const safeUrlQuery of [
+        "https://stripe.com",
+        "https://stripe.com pricing",
+        "https://docs.example.com/page#section",
+        "https://example.com/search?q=a%20b&page=2",
+      ]) {
+        assert.doesNotThrow(() =>
+          validateBenchSuite({ cases: [{ id: "ok-url", mode: "search", query: safeUrlQuery }] }),
+        );
+      }
+
+      // Opaque non-pattern tokens from HEYALGO_SERVER_TOKEN, UPSTASH_REDIS_REST_TOKEN, UPSTASH_VECTOR_REST_TOKEN are rejected preflight & scrubbed
+      const opaqueServerTok = ["opaque", "srv", "secret", "val"].join("_");
+      const opaqueUpstashTok = ["opaque", "upstash", "tok", "val"].join("_");
+      let opaqueFetches = 0;
+      await assert.rejects(
+        () =>
+          runSearchBenchmark(
+            { name: "OpaqueTok", cases: [{ id: "ot1", mode: "search", query: `lookup ${opaqueServerTok}` }] },
+            { providers: ["serper"] },
+            {
+              env: {
+                SERPER_API_KEY: "test_srp",
+                HEYALGO_SERVER_TOKEN: opaqueServerTok,
+                UPSTASH_REDIS_REST_TOKEN: opaqueUpstashTok,
+              },
+              fetchImpl: async () => {
+                opaqueFetches++;
+                return new Response("{}", { status: 200 });
+              },
+            },
+          ),
+        (err) => {
+          assert.ok(err.message.includes("query appears to contain credentials"));
+          assert.equal(err.message.includes(opaqueServerTok), false);
+          return true;
+        },
+      );
+      assert.equal(opaqueFetches, 0);
+
+      // Opaque integration tokens in provider responses are also scrubbed from JSON output
+      const opaqueResp = await runSearchBenchmark(
+        { name: "OpaqueResp", cases: [{ id: "or1", mode: "search", query: "hello" }] },
+        { providers: ["serper"] },
+        {
+          env: {
+            SERPER_API_KEY: "test_srp",
+            UPSTASH_VECTOR_REST_TOKEN: opaqueUpstashTok,
+          },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                organic: [{ link: "https://example.org", title: "Ok", snippet: `leaked ${opaqueUpstashTok}` }],
+              }),
+              { status: 200 },
+            ),
+        },
+      );
+      assert.equal(JSON.stringify(opaqueResp).includes(opaqueUpstashTok), false);
+
+      // Decide-only `domain` and `decisions` rejected when mode is omitted or not "decide" (zero fetches), and credentials inside `decisions`/`domain` rejected
+      let decideMisplacedFetches = 0;
+      for (const badDecideCase of [
+        { id: "dm1", query: "stripe", domain: "stripe.com" },
+        {
+          id: "dm2",
+          mode: "search",
+          query: "stripe",
+          decisions: { questions: { q1: { type: "noul", instructions: "B2B?" } } },
+        },
+        {
+          id: "dm3",
+          mode: "decide",
+          query: "stripe",
+          domain: `https://u:domSecret@stripe.com`,
+        },
+        {
+          id: "dm4",
+          mode: "decide",
+          query: "stripe",
+          decisions: { questions: { q1: { type: "noul", instructions: `Check ${opaqueServerTok}` } } },
+        },
+      ]) {
+        await assert.rejects(
+          () =>
+            runSearchBenchmark(
+              { name: "BadDecide", cases: [badDecideCase] },
+              { providers: ["exa"] },
+              {
+                env: { EXA_API_KEY: "test_exa", HEYALGO_SERVER_TOKEN: opaqueServerTok },
+                fetchImpl: async () => {
+                  decideMisplacedFetches++;
+                  return new Response("{}", { status: 200 });
+                },
+              },
+            ),
+        );
+      }
+      assert.equal(decideMisplacedFetches, 0);
+
+      // Judge receives only allowlisted evalCase fields (arbitrary extra properties on testCase are dropped)
+      let capturedJudgeEvalCase = null;
+      await runSearchBenchmark(
+        {
+          name: "AllowlistJudge",
+          cases: [{ id: "aj1", mode: "search", query: "docs", privateExtraNote: "doNotForwardToJudge" }],
+        },
+        { providers: ["serper"] },
+        {
+          env: { SERPER_API_KEY: "test_srp" },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ organic: [{ link: "https://example.org", title: "Ok", snippet: "ok" }] }),
+              { status: 200 },
+            ),
+          judgeCase: async ({ evalCase }) => {
+            capturedJudgeEvalCase = evalCase;
+            return { overall: 90, relevance: 90, freshness: 90, actionability: 90, rationale: "ok" };
+          },
+        },
+      );
+      assert.equal(capturedJudgeEvalCase.privateExtraNote, undefined);
+      assert.equal(capturedJudgeEvalCase.query, "docs");
     } finally {
       rmSync(dirMeta, { recursive: true, force: true });
     }
