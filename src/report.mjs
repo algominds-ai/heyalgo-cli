@@ -344,13 +344,16 @@ export function renderBenchMarkdown(report, { generatedAt = new Date().toISOStri
     const capStr = `${p.capabilities?.snapshot ? "Snapshot: Yes" : "Snapshot: No"} · ${p.capabilities?.decisions ? "Decisions: Yes" : "Decisions: No"}${capDetail}`;
     if (hasJudge) {
       let judgeStr = "n/a";
-      if ((p.judgeFailedCount ?? 0) > 0 && (p.avgJudgeScore === null || p.avgJudgeScore === undefined)) {
+      const coreJudgeFailed = p.coreJudgeFailedCount ?? p.judgeFailedCount ?? 0;
+      if (coreJudgeFailed > 0 && (p.avgJudgeScore === null || p.avgJudgeScore === undefined)) {
         const denom = (p.coreJudgeExpected ?? 0) > 0 ? p.coreJudgeExpected : (p.judgeExpectedCount ?? 0);
         judgeStr = `**FAILED** (0/${denom})`;
+      } else if ((p.coreJudgeExpected ?? 0) === 0 && (p.judgeFailedCount ?? 0) > 0) {
+        judgeStr = `**FAILED** (0/${p.judgeExpectedCount ?? 0} cap)`;
       } else if (p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) {
         const subset =
           (p.coreJudgeExpected ?? 0) > 0 && (p.coreJudgeGraded ?? 0) !== p.coreJudgeExpected
-            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}${p.judgeFailedCount ? `, ${p.judgeFailedCount} judge err` : ""})`
+            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}${coreJudgeFailed ? `, ${coreJudgeFailed} judge err` : ""})`
             : "";
         judgeStr = `**${p.avgJudgeScore}/100**${subset}`;
       }
@@ -429,13 +432,16 @@ export function renderBenchHtml(report, { generatedAt = new Date().toISOString()
       const coreClass = !hasCore ? "muted" : p.corePassed === p.coreTotal ? "ok" : "fail";
       const coreText = hasCore ? `${p.corePassed}/${p.coreTotal} (${Math.round(p.corePassRate * 100)}%)` : "n/a";
       let judgeText = "n/a";
-      if ((p.judgeFailedCount ?? 0) > 0 && (p.avgJudgeScore === null || p.avgJudgeScore === undefined)) {
+      const coreJudgeFailed = p.coreJudgeFailedCount ?? p.judgeFailedCount ?? 0;
+      if (coreJudgeFailed > 0 && (p.avgJudgeScore === null || p.avgJudgeScore === undefined)) {
         const denom = (p.coreJudgeExpected ?? 0) > 0 ? p.coreJudgeExpected : (p.judgeExpectedCount ?? 0);
         judgeText = `FAILED (0/${denom})`;
+      } else if ((p.coreJudgeExpected ?? 0) === 0 && (p.judgeFailedCount ?? 0) > 0) {
+        judgeText = `FAILED (0/${p.judgeExpectedCount ?? 0} cap)`;
       } else if (p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) {
         const subset =
           (p.coreJudgeExpected ?? 0) > 0 && (p.coreJudgeGraded ?? 0) !== p.coreJudgeExpected
-            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}${p.judgeFailedCount ? `, ${p.judgeFailedCount} judge err` : ""})`
+            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}${coreJudgeFailed ? `, ${coreJudgeFailed} judge err` : ""})`
             : "";
         judgeText = `${p.avgJudgeScore}/100${subset}`;
       }

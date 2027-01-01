@@ -251,6 +251,8 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
         braveQueryChecked = true;
         return new Response(
           JSON.stringify({
+            type: "search",
+            query: { original: "Model Context Protocol specification" },
             web: {
               results: [{ url: "https://modelcontextprotocol.io/spec", title: "<strong>MCP</strong>", description: "<b>Protocol</b> spec" }],
             },
@@ -587,6 +589,92 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     assert.equal(dj.judge.gateway, "neon");
     assert.equal(dj.judge.configured, false);
     assert.ok(dj.missingEnvVars.includes("NEON_AI_GATEWAY_URL + NEON_AI_GATEWAY_KEY"));
+
+    // 12. Fragment tokens, camelCase accessToken, percent-encoded secrets, malformed URLs, and embedded snippet URLs are all sanitized
+    const encodedKey = ["sec", "plus+slash/eq=99"].join("_");
+    let capturedJudgeUrl = "";
+    let capturedJudgeSnippet = "";
+    const deepSanitize = await runSearchBenchmark(
+      {
+        name: "DeepSanitize",
+        cases: [
+          {
+            id: "ds1",
+            mode: "search",
+            query: "test",
+            numResults: 3,
+            expectedKeywords: ["latency", "neon"],
+          },
+        ],
+      },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: encodedKey },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                { link: "not-a-valid-url://user:badpass@host", title: "Malformed", snippet: "bad" },
+                {
+                  link: `https://example.com/page?accessToken=camelSecret&x=${encodeURIComponent(encodedKey)}#access_token=fragSecret`,
+                  title: "Keep latency < 50 ms",
+                  snippet: `See https://bob:snipPass@internal.example/doc?clientSecret=snipTok#id_token=snipFrag and keep latency < 50 ms < unclosed neon`,
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        judgeCase: async ({ sampleUrls, sampleSnippets }) => {
+          capturedJudgeUrl = sampleUrls.join(" ");
+          capturedJudgeSnippet = sampleSnippets.join(" ");
+          return { overall: 88, relevance: 88, freshness: 88, actionability: 88, rationale: "clean" };
+        },
+      },
+    );
+    assert.equal(deepSanitize.allPassed, true, "literal '<' and unclosed '<' must preserve trailing keywords");
+    assert.equal(deepSanitize.providers[0].cases[0].resultCount, 1, "malformed URL must be dropped fail-closed");
+    const serialized = JSON.stringify(deepSanitize) + capturedJudgeUrl + capturedJudgeSnippet;
+    for (const secretFragment of ["badpass", "camelSecret", "fragSecret", "snipPass", "snipTok", "snipFrag", encodedKey, encodeURIComponent(encodedKey)]) {
+      assert.equal(serialized.includes(secretFragment), false, `must not leak ${secretFragment}`);
+    }
+    assert.ok(capturedJudgeSnippet.includes("latency < 50 ms"));
+    assert.ok(capturedJudgeSnippet.includes("neon"));
+
+    // 13. Brave & Serper HTTP-200 unrecognized error envelopes fail cleanly as errored (null latency, judge skipped)
+    let calledJudgeOnBadEnvelope = false;
+    const badEnvelopes = await runSearchBenchmark(
+      { name: "BadEnv", cases: [{ id: "be1", mode: "search", query: "test", minResults: 0 }] },
+      { providers: ["brave", "serper"] },
+      {
+        env: { BRAVE_API_KEY: "test_brv", SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ message: "quota exceeded", statusCode: 429 }), { status: 200 }),
+        judgeCase: async () => {
+          calledJudgeOnBadEnvelope = true;
+          return { overall: 90 };
+        },
+      },
+    );
+    assert.equal(badEnvelopes.allPassed, false);
+    assert.equal(calledJudgeOnBadEnvelope, false);
+    for (const p of badEnvelopes.providers) {
+      assert.equal(p.erroredCount, 1, `${p.provider} must mark unrecognized HTTP-200 payload as errored`);
+      assert.equal(p.p50LatencyMs, null, `${p.provider} errored latency must be null`);
+    }
+
+    // 14. Dry-run catches invalid endpoints and unsupported-only suites without printing "missing ."
+    const dirDry = mkdtempSync(join(tmpdir(), "heyalgo-bench-dry-"));
+    try {
+      const capSuiteFile = join(dirDry, "cap.json");
+      writeFileSync(capSuiteFile, JSON.stringify({ name: "CapOnly", cases: [{ id: "s", mode: "snapshot", query: "q", snapshotAsOf: "2026-12-01" }] }));
+      const capDry = makeIo({ TAVILY_API_KEY: "test_tav", TAVILY_BASE_URL: "http://evil.example" });
+      assert.equal(await runCli(["bench", capSuiteFile, "--providers", "tavily", "--dry-run"], capDry.io), 0);
+      assert.match(capDry.stdout, /no supported cases for: tavily/);
+      assert.match(capDry.stdout, /only https:\/\/ endpoints are allowed/);
+      assert.equal(capDry.stdout.includes("missing ."), false);
+    } finally {
+      rmSync(dirDry, { recursive: true, force: true });
+    }
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {

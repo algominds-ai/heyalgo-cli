@@ -109,10 +109,12 @@ runs:
           echo "::error::Unsupported mode '$mode'. Expected 'eval' or 'bench'." >&2
           exit 1
         fi
-        if [ -n "$INPUT_JUDGE" ]; then args+=("--judge=$INPUT_JUDGE"); fi
-        if [ -n "$INPUT_MODEL" ]; then args+=("--model=$INPUT_MODEL"); fi
-        if [ -n "$INPUT_GATEWAY" ]; then args+=("--gateway=$INPUT_GATEWAY"); fi
-        if [ -n "$INPUT_API" ]; then args+=("--api=$INPUT_API"); fi
+        if [ -n "$INPUT_JUDGE" ]; then
+          args+=("--judge=$INPUT_JUDGE")
+          if [ -n "$INPUT_MODEL" ]; then args+=("--model=$INPUT_MODEL"); fi
+          if [ -n "$INPUT_GATEWAY" ]; then args+=("--gateway=$INPUT_GATEWAY"); fi
+          if [ -n "$INPUT_API" ]; then args+=("--api=$INPUT_API"); fi
+        fi
         if [ -n "$tmp_md" ]; then args+=("--markdown=$tmp_md"); fi
         if [ -n "$INPUT_HTML" ]; then args+=("--html=$INPUT_HTML"); fi
         if [ -n "$INPUT_SUITE" ]; then args+=(-- "$INPUT_SUITE"); fi

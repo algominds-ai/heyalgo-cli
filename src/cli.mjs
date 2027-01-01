@@ -2160,11 +2160,21 @@ async function cmdBench(positional, flags, io) {
     io.stdout.write(
       `\nTotal estimated requests: ${plan.totalSearchCalls} provider${judgeMode ? ` + ${plan.totalJudgeCalls} judge` : ""}\n`,
     );
-    io.stdout.write(
-      plan.ready
-        ? "Status: Ready to run.\n"
-        : `Status: Not runnable yet — missing ${plan.missingEnvVars.join(", ")}.\n`,
-    );
+    if (plan.ready) {
+      io.stdout.write("Status: Ready to run.\n");
+    } else {
+      const reasons = [];
+      if (plan.missingEnvVars.length > 0) {
+        reasons.push(`missing ${plan.missingEnvVars.join(", ")}`);
+      }
+      if (plan.unsupportedProviders.length > 0) {
+        reasons.push(`no supported cases for: ${plan.unsupportedProviders.join(", ")}`);
+      }
+      if (plan.invalidEndpoints.length > 0) {
+        reasons.push(plan.invalidEndpoints.join("; "));
+      }
+      io.stdout.write(`Status: Not runnable yet (${reasons.join("; ")}).\n`);
+    }
     return 0;
   }
 
@@ -2244,12 +2254,20 @@ async function cmdBench(positional, flags, io) {
       p.p50LatencyMs !== null ? `p50 ${p.p50LatencyMs}ms · p95 ${p.p95LatencyMs}ms` : "latency n/a";
     let judgePart = "";
     if (judgeMode) {
-      if (p.judgeFailedCount > 0 && p.avgJudgeScore === null) {
-        judgePart = ` · judge FAILED (0/${p.coreJudgeExpected})`;
+      const coreJudgeFailed = p.coreJudgeFailedCount ?? p.judgeFailedCount ?? 0;
+      if (p.coreJudgeExpected > 0 && p.avgJudgeScore === null && coreJudgeFailed > 0) {
+        judgePart = ` · core judge FAILED (0/${p.coreJudgeExpected})`;
+      } else if (p.coreJudgeExpected === 0 && p.judgeFailedCount > 0) {
+        judgePart = ` · cap judge FAILED (0/${p.judgeExpectedCount})`;
       } else if (p.avgJudgeScore !== null) {
         const suffix =
-          p.judgeFailedCount > 0 ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}, ${p.judgeFailedCount} err)` : "";
+          p.coreJudgeExpected > 0 && p.coreJudgeGraded !== p.coreJudgeExpected
+            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}${coreJudgeFailed ? `, ${coreJudgeFailed} judge err` : ""})`
+            : "";
         judgePart = ` · core judge ${p.avgJudgeScore}/100${suffix}`;
+      }
+      if ((p.capabilityJudgeFailedCount ?? 0) > 0 && p.coreJudgeExpected > 0) {
+        judgePart += ` · cap judge err (${p.capabilityJudgeFailedCount})`;
       }
     }
     const capPart =

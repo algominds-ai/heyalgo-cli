@@ -1,4 +1,4 @@
-import { exaDecide, exaSearch, extractExcerpt, validateIsoDate } from "./exa.mjs";
+import { exaDecide, exaSearch, validateIsoDate } from "./exa.mjs";
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -112,6 +112,7 @@ function redactSecret(text, secret) {
 }
 
 const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(api[_-]?key|key|token|auth|secret|sig|signature|password|passwd|credential|bearer)$/i;
+const EMBEDDED_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
 
 function collectConfiguredSecrets(env = {}) {
   const secrets = [];
@@ -129,45 +130,86 @@ function collectConfiguredSecrets(env = {}) {
 function redactAllSecrets(text, secrets) {
   let out = String(text ?? "");
   for (const secret of secrets) {
-    if (secret) out = out.split(secret).join("[REDACTED]");
+    if (!secret) continue;
+    out = out.split(secret).join("[REDACTED]");
+    const encoded = encodeURIComponent(secret);
+    if (encoded && encoded !== secret) {
+      out = out.split(encoded).join("[REDACTED]");
+    }
   }
   return out;
+}
+
+function isSensitiveParamName(key) {
+  const snake = String(key ?? "").replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  return SENSITIVE_QUERY_PARAM_RE.test(snake);
 }
 
 function sanitizeResultUrl(rawUrl, secrets) {
   const trimmed = String(rawUrl ?? "").trim();
   if (!trimmed) return "";
+  let parsed;
   try {
-    const parsed = new URL(trimmed);
-    parsed.username = "";
-    parsed.password = "";
-    for (const key of [...parsed.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_PARAM_RE.test(key)) {
-        parsed.searchParams.set(key, "REDACTED");
-      }
-    }
-    return redactAllSecrets(parsed.toString(), secrets);
+    parsed = new URL(trimmed);
   } catch {
-    return redactAllSecrets(trimmed, secrets);
+    return "";
   }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return "";
+  }
+  parsed.username = "";
+  parsed.password = "";
+  parsed.hash = "";
+  for (const key of [...parsed.searchParams.keys()]) {
+    if (isSensitiveParamName(key)) {
+      parsed.searchParams.set(key, "REDACTED");
+    }
+  }
+  return redactAllSecrets(parsed.toString(), secrets);
+}
+
+function sanitizeEmbeddedUrls(text, secrets) {
+  return String(text ?? "").replace(EMBEDDED_URL_RE, (match) => {
+    // Strip trailing sentence punctuation cleanly so URL parsing succeeds.
+    const trailMatch = /[),.;:!?]+$/.exec(match);
+    const trail = trailMatch ? trailMatch[0] : "";
+    const core = trail ? match.slice(0, -trail.length) : match;
+    const sanitized = sanitizeResultUrl(core, secrets);
+    return sanitized ? `${sanitized}${trail}` : `[REDACTED_URL]${trail}`;
+  });
 }
 
 function stripMarkup(value) {
   const bounded = String(value ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 4);
+  const lastGt = bounded.lastIndexOf(">");
   let out = "";
   let inTag = false;
   for (let i = 0; i < bounded.length; i++) {
     const ch = bounded[i];
-    if (ch === "<") {
-      inTag = true;
-      out += " ";
-    } else if (ch === ">" && inTag) {
+    if (!inTag && ch === "<" && i < lastGt) {
+      const next = bounded[i + 1];
+      if (next && ((next >= "a" && next <= "z") || (next >= "A" && next <= "Z") || next === "/" || next === "!")) {
+        inTag = true;
+        out += " ";
+        continue;
+      }
+    } else if (inTag && ch === ">") {
       inTag = false;
-    } else if (!inTag) {
+      continue;
+    }
+    if (!inTag) {
       out += ch;
     }
   }
   return out.replace(/\s+/g, " ").trim();
+}
+
+function sanitizeText(rawText, secrets, maxLen = MAX_BENCH_EXCERPT_CHARS) {
+  // Sanitize embedded credential URLs and secrets BEFORE any truncation so keys cannot be split.
+  const withoutCredUrls = sanitizeEmbeddedUrls(rawText, secrets);
+  const redacted = redactAllSecrets(withoutCredUrls, secrets);
+  const clean = stripMarkup(redacted);
+  return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
 }
 
 function validateBaseUrl(rawUrl, envName) {
@@ -444,6 +486,15 @@ export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = n
 
   let judgePlan = null;
   const missingEnvVars = providerPlans.filter((p) => !p.configured).map((p) => p.envVar);
+  const unsupportedProviders = providerPlans.filter((p) => p.totalSearchCalls === 0).map((p) => p.id);
+  const invalidEndpoints = [];
+  for (const p of providerPlans) {
+    try {
+      resolveProviderBaseUrl(p.id, env);
+    } catch (err) {
+      invalidEndpoints.push(err instanceof Error ? err.message : String(err));
+    }
+  }
   if (judgeMode) {
     const effGateway = gateway || (judgeMode === "neon" ? "neon" : "openai");
     const judgeConfigured =
@@ -465,8 +516,13 @@ export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = n
   return {
     suite: suite.name || "AI Agent Search API Benchmark",
     totalCases: suite.cases.length,
-    ready: missingEnvVars.length === 0 && providerPlans.every((p) => p.totalSearchCalls > 0),
+    ready:
+      missingEnvVars.length === 0 &&
+      unsupportedProviders.length === 0 &&
+      invalidEndpoints.length === 0,
     missingEnvVars,
+    unsupportedProviders,
+    invalidEndpoints,
     judge: judgePlan,
     providers: providerPlans,
     totalSearchCalls: providerPlans.reduce((s, p) => s + p.totalSearchCalls, 0),
@@ -516,23 +572,27 @@ function normalizeItems(items, limit, secrets = []) {
   for (const item of sliced) {
     if (!item || typeof item.url !== "string" || !item.url.trim()) continue;
     const safeUrl = sanitizeResultUrl(item.url, secrets);
-    const title = redactAllSecrets(stripMarkup(item.title || ""), secrets);
-    const rawExcerpt = redactAllSecrets(stripMarkup(item.excerpt || ""), secrets);
-    const excerpt =
-      rawExcerpt.length > MAX_BENCH_EXCERPT_CHARS
-        ? rawExcerpt.slice(0, MAX_BENCH_EXCERPT_CHARS)
-        : rawExcerpt;
+    if (!safeUrl) continue;
+    const title = sanitizeText(item.title || "", secrets, 500);
+    const excerpt = sanitizeText(item.excerpt || "", secrets, MAX_BENCH_EXCERPT_CHARS);
     normalized.push({
       url: safeUrl,
       title,
       excerpt,
       publishedDate:
         typeof item.publishedDate === "string" && item.publishedDate.trim()
-          ? redactAllSecrets(item.publishedDate.trim(), secrets)
+          ? sanitizeText(item.publishedDate.trim(), secrets, 64)
           : null,
     });
   }
   return normalized;
+}
+
+function rawExaExcerpt(result) {
+  if (Array.isArray(result?.highlights) && result.highlights.length) {
+    return result.highlights.join(" ... ");
+  }
+  return result?.summary || result?.text || "";
 }
 
 export async function runProviderQuery(providerId, testCase, ctx = {}) {
@@ -573,7 +633,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
         (res.results ?? []).map((r) => ({
           url: r.url || r.id,
           title: r.title || "",
-          excerpt: extractExcerpt(r, MAX_BENCH_EXCERPT_CHARS),
+          excerpt: rawExaExcerpt(r),
           publishedDate: r.publishedDate ?? null,
         })),
         numResults,
@@ -605,7 +665,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       (res.results ?? []).map((r) => ({
         url: r.url || r.id,
         title: r.title || "",
-        excerpt: extractExcerpt(r, MAX_BENCH_EXCERPT_CHARS),
+        excerpt: rawExaExcerpt(r),
         publishedDate: r.publishedDate ?? null,
       })),
       numResults,
@@ -684,10 +744,21 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       fetchImpl,
       timeoutMs,
     );
-    if (data.error || (data.web !== undefined && !Array.isArray(data?.web?.results))) {
-      const errDetail = data.error
-        ? redactAllSecrets(typeof data.error === "string" ? data.error : JSON.stringify(data.error), secrets).slice(0, 200)
-        : 'malformed "web.results" payload';
+    if (
+      !isPlainObject(data) ||
+      data.error ||
+      data.type !== "search" ||
+      !isPlainObject(data.query) ||
+      (data.web !== undefined && (!isPlainObject(data.web) || !Array.isArray(data.web.results)))
+    ) {
+      const errDetail = data?.error || data?.message
+        ? redactAllSecrets(
+            typeof (data.error || data.message) === "string"
+              ? String(data.error || data.message)
+              : JSON.stringify(data.error || data.message),
+            secrets,
+          ).slice(0, 200)
+        : 'unrecognized Brave Search response envelope (expected type="search" and query object)';
       throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
     }
     const rawItems = Array.isArray(data?.web?.results) ? data.web.results : [];
@@ -730,8 +801,16 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       fetchImpl,
       timeoutMs,
     );
-    if (data.error || (data.organic !== undefined && !Array.isArray(data.organic))) {
-      const errDetail = data.error ? redactAllSecrets(String(data.error), secrets).slice(0, 200) : 'malformed "organic" array';
+    if (
+      !isPlainObject(data) ||
+      data.error ||
+      (typeof data.statusCode === "number" && data.statusCode >= 400) ||
+      (data.organic !== undefined && !Array.isArray(data.organic)) ||
+      (data.organic === undefined && !isPlainObject(data.searchParameters))
+    ) {
+      const errDetail = data?.error || data?.message
+        ? redactAllSecrets(String(data.error || data.message), secrets).slice(0, 200)
+        : 'unrecognized Serper response envelope (expected "organic" array or "searchParameters")';
       throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
     }
     const rawItems = Array.isArray(data.organic) ? data.organic : [];
@@ -932,6 +1011,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
   const env = ctx.env ?? process.env;
   const now = ctx.now ?? (() => Date.now());
   const selectedIds = resolveSelectedBenchProviders(opts.providers, env);
+  const secrets = collectConfiguredSecrets(env);
   const judgingRequested = typeof ctx.judgeCase === "function";
 
   // Pre-validate base URLs up front so misconfigured endpoints fail immediately before any paid queries.
@@ -956,7 +1036,8 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       try {
         outcome = await runProviderQuery(providerId, testCase, ctx);
       } catch (err) {
-        errorMsg = err instanceof Error ? err.message : String(err);
+        const rawErr = err instanceof Error ? err.message : String(err);
+        errorMsg = redactAllSecrets(rawErr, secrets);
       }
       const latencyMs = Math.max(0, now() - started);
 
@@ -1040,7 +1121,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
         } catch (judgeErr) {
           const rawMsg = judgeErr instanceof Error ? judgeErr.message : String(judgeErr ?? "");
           entry.judge = {
-            error: rawMsg.trim() || "Judge invocation failed.",
+            error: redactAllSecrets(rawMsg.trim(), secrets) || "Judge invocation failed.",
           };
         }
       }
@@ -1082,6 +1163,9 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
     const coreJudgeScores = coreCases
       .map((c) => c.judge?.overall)
       .filter((n) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100);
+    const coreJudgeFailedCount = judgingRequested
+      ? coreCases.filter((c) => !c.errored && Boolean(c.judge?.error)).length
+      : 0;
     const avgJudgeScore = coreJudgeScores.length
       ? Number((coreJudgeScores.reduce((a, b) => a + b, 0) / coreJudgeScores.length).toFixed(1))
       : null;
@@ -1091,6 +1175,9 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       (c) => !c.errored && typeof c.judge?.overall === "number" && Number.isFinite(c.judge.overall) && c.judge.overall >= 0 && c.judge.overall <= 100,
     ).length;
     const judgeFailedCount = judgingRequested ? Math.max(0, allJudgeExpected - allJudgeGraded) : 0;
+    const capabilityJudgeFailedCount = judgingRequested
+      ? capabilityEvaluated.filter((c) => !c.errored && Boolean(c.judge?.error)).length
+      : 0;
 
     const capLatencies = capabilityEvaluated
       .filter((c) => !c.errored && typeof c.latencyMs === "number")
@@ -1141,6 +1228,8 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       avgJudgeScore,
       coreJudgeGraded: coreJudgeScores.length,
       coreJudgeExpected,
+      coreJudgeFailedCount,
+      capabilityJudgeFailedCount,
       judgeGradedCount: allJudgeGraded,
       judgeExpectedCount: allJudgeExpected,
       judgeFailedCount,
