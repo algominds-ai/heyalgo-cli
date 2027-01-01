@@ -393,7 +393,7 @@ export function renderBenchMarkdown(report, { generatedAt = new Date().toISOStri
       const refCase = providers[0].cases[i];
       const cells = [`\`${escapeMdInlineCode(refCase.id)}\``, `\`${escapeMdInlineCode(refCase.mode)}\``];
       for (const p of providers) {
-        const c = p.cases[i];
+        const c = Array.isArray(p.cases) ? p.cases[i] : undefined;
         if (!c || c.status === "unsupported") {
           cells.push("unsupported");
         } else {
@@ -526,7 +526,7 @@ export function renderBenchHtml(report, { generatedAt = new Date().toISOString()
           .map((refCase, i) => {
             const cells = providers
               .map((p) => {
-                const c = p.cases[i];
+                const c = Array.isArray(p.cases) ? p.cases[i] : undefined;
                 if (!c || c.status === "unsupported") {
                   return `<td><span class="pill muted">unsupported</span></td>`;
                 }

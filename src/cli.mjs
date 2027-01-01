@@ -2120,7 +2120,12 @@ async function cmdBench(positional, flags, io) {
     throw new Error("Flags --model, --gateway, and --api require --judge <openai|neon> on `heyalgo bench`.");
   }
 
-  const resolvedGateway = flags.gateway || (judgeMode === "neon" ? "neon" : "openai");
+  const resolvedGateway =
+    flags.gateway !== undefined
+      ? String(flags.gateway).trim().toLowerCase()
+      : judgeMode === "neon"
+        ? "neon"
+        : "openai";
   let resolvedApi = null;
   if (judgeMode) {
     if (resolvedGateway !== "openai" && resolvedGateway !== "neon") {

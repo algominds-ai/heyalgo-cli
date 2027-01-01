@@ -1428,6 +1428,80 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     );
     assert.equal(await runCli(["bench", "--providers", "tavily"], liveEmptyHash.io), 1);
     assert.equal(fetchedEmptyDelim, false);
+
+    // 29. Inline HTML tags splitting URI passwords and configured API keys, backtick/pipe-delimited scheme-relative credentials, WeakMap non-exposure on inspect/spread, --gateway normalization, and guarded partial provider cases
+    const splitSecret = "mySplitKey_998877";
+    let judgeSnips29 = [];
+    const r29 = await runSearchBenchmark(
+      { name: "InlineTagAndDelim", cases: [{ id: "itd1", mode: "search", query: "test", numResults: 2 }] },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: splitSecret },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                {
+                  link: "https://example.org/doc",
+                  title: "Highlighted Creds",
+                  snippet:
+                    "Link https://alice:<b>hlPassSecret</b>@internal.example/docs key mySplit<b>Key_9988</b>77 backtick `//bob:btRelPass@internal.example/a` pipe |//carol:pipeRelPass@internal.example/b| and password: scram-sha-256",
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        judgeCase: async ({ sampleSnippets }) => {
+          judgeSnips29 = sampleSnippets;
+          return { overall: 90, relevance: 90, freshness: 90, actionability: 90, rationale: "ok" };
+        },
+      },
+    );
+    const dump29 = JSON.stringify(r29) + judgeSnips29.join(" ");
+    for (const leaked of ["hlPassSecret", splitSecret, "btRelPass", "pipeRelPass"]) {
+      assert.equal(dump29.includes(leaked), false, `must not leak ${leaked}`);
+    }
+
+    // runProviderQuery entries must NOT expose pre-scrub raw text via Object.getOwnPropertySymbols, spread, or util.inspect
+    const { runProviderQuery } = await import("../src/bench.mjs");
+    const { inspect } = await import("node:util");
+    const pq = await runProviderQuery(
+      "serper",
+      { id: "pq1", mode: "search", query: "test" },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [{ link: "https://example.org", title: "T", snippet: "password: rawWeakMapSecret" }],
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    const firstItem = pq.results[0];
+    assert.equal(Object.getOwnPropertySymbols(firstItem).length, 0);
+    const spreadAndInspect = JSON.stringify({ ...firstItem }) + inspect(firstItem, { showHidden: true });
+    assert.equal(spreadAndInspect.includes("rawWeakMapSecret"), false);
+
+    // --gateway casing/whitespace normalization matches --judge
+    const gwDry = makeIo({ EXA_API_KEY: "test_exa", OPENAI_API_KEY: "test_oai" });
+    assert.equal(
+      await runCli(["bench", "--providers", "exa", "--judge", "openai", "--gateway", " OpenAI ", "--dry-run", "--json"], gwDry.io),
+      0,
+    );
+    assert.equal(JSON.parse(gwDry.stdout).judge.gateway, "openai");
+
+    // renderBenchMarkdown & renderBenchHtml guard missing p.cases on subsequent providers
+    const partialProvidersReport = {
+      suite: "PartialCases",
+      providers: [
+        { provider: "exa", label: "Exa", coreTotal: 1, corePassed: 1, corePassRate: 1, cases: [{ id: "c1", mode: "search", passed: true, status: "pass", latencyMs: 100, resultCount: 1 }] },
+        { provider: "serper", label: "Serper", coreTotal: 0, corePassed: 0, corePassRate: null },
+      ],
+    };
+    assert.ok(renderBenchMarkdown(partialProvidersReport).includes("unsupported"));
+    assert.ok(renderBenchHtml(partialProvidersReport).includes("unsupported"));
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {

@@ -8,7 +8,8 @@ export const MAX_BENCH_EXCERPT_CHARS = 2_000;
 const VALID_CASE_MODES = new Set(["search", "snapshot", "decide"]);
 const VALID_DECISION_RULE_KEYS = new Set(["choice", "minNoul", "maxNoul", "minScore", "maxScore"]);
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const RAW_METRICS_SYM = Symbol("benchRawMetrics");
+// Private WeakMap keeps tag-stripped pre-scrub metrics strictly in memory (unreachable by spread, Object.keys, symbols, or inspect).
+const RAW_METRICS_MAP = new WeakMap();
 
 export const BENCH_PROVIDER_ORDER = ["exa", "tavily", "brave", "serper", "firecrawl", "perplexity"];
 
@@ -130,10 +131,13 @@ const DANGLING_QUERY_PARAM_RE = /([?&]|&amp;)([A-Za-z0-9_.-]{1,64})=([^\s"'<>|&#
 // so ordinary URL slugs like `fc-barcelona` or `sk-learn-tutorial` are never falsely redacted.
 const KNOWN_KEY_PREFIX_RE =
   /\b(?:(?:sk|fc)-(?=[A-Za-z0-9_-]*(?:\d|[a-z][A-Z]|_))[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|tvly-[A-Za-z0-9_-]{8,}|pplx-[A-Za-z0-9_-]{8,}|BSA[A-Za-z0-9_-]{12,})\b/g;
-const SCHEME_REL_START_RE = /(^|[\s(["',;=])(\/\/)(?=[^\s"'<>|])/g;
+const SCHEME_REL_START_RE = /(^|[^A-Za-z0-9+.\-:/\\])(\/\/)(?=[^\s"'<>|])/g;
 const HTML_TAG_NAMES = new Set([
   "a", "b", "br", "code", "div", "em", "h1", "h2", "h3", "h4", "h5", "h6",
   "i", "li", "mark", "ol", "p", "pre", "small", "span", "strong", "sub", "sup", "u", "ul",
+]);
+const HTML_BLOCK_TAG_NAMES = new Set([
+  "br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ol", "p", "pre", "ul",
 ]);
 
 function collectConfiguredSecrets(env = {}) {
@@ -213,7 +217,7 @@ function sanitizeQueryParamValue(val, secrets, depth) {
     const restored = asHttps.replace(/^https:/i, "");
     return scrubGenericSecrets(redactAllSecrets(restored, secrets));
   }
-  if (/(?:^|[\s"'(\[])\/\/[^\s"'<>|]*@/.test(decodedForNested)) {
+  if (/(^|[^A-Za-z0-9+.\-:/\\])\/\/[^\s"'<>|]*@/.test(decodedForNested)) {
     return "[REDACTED_URL]";
   }
   return scrubGenericSecrets(redactAllSecrets(candidate, secrets));
@@ -430,8 +434,13 @@ function stripKnownHtmlTags(value) {
         const inner = bounded.slice(i + 1, closeIdx);
         if (!inner.includes("<")) {
           const m = /^\/?\s*([a-z][a-z0-9]{0,15})(?:\s|\/|$)/i.exec(inner.trim());
-          if (m && HTML_TAG_NAMES.has(m[1].toLowerCase())) {
-            out += " ";
+          const tagName = m ? m[1].toLowerCase() : "";
+          if (tagName && HTML_TAG_NAMES.has(tagName)) {
+            // Only block tags emit a separating space; inline highlight tags (`<b>`, `<em>`, `<strong>`, `<mark>`, `<span>`)
+            // collapse cleanly so markup never splits URL credentials or API keys before redaction.
+            if (HTML_BLOCK_TAG_NAMES.has(tagName)) {
+              out += " ";
+            }
             i = closeIdx + 1;
             continue;
           }
@@ -942,9 +951,9 @@ function normalizeItems(items, limit, secrets = []) {
     if (!safeUrl) continue;
     const title = sanitizeText(item.title || "", secrets, 500);
     const excerpt = sanitizeText(item.excerpt || "", secrets, MAX_BENCH_EXCERPT_CHARS);
-    // Keep tag-stripped pre-scrub text in a non-enumerable Symbol strictly for in-memory keyword assertions
+    // Keep tag-stripped pre-scrub text in a module-private WeakMap strictly for in-memory keyword assertions
     // and excerpt-length metrics so ordinary prose (e.g. `password: scram-sha-256`) never false-fails assertions
-    // while reports, JSON output, and judge requests receive ONLY the scrubbed fields.
+    // while reports, JSON output, spreads, inspect, and judge requests receive ONLY the scrubbed fields.
     const rawTitle = normalizePlainText(item.title || "", 500);
     const rawExcerpt = normalizePlainText(item.excerpt || "", MAX_BENCH_EXCERPT_CHARS);
     const entry = {
@@ -956,10 +965,10 @@ function normalizeItems(items, limit, secrets = []) {
           ? sanitizeText(item.publishedDate.trim(), secrets, 64)
           : null,
     };
-    entry[RAW_METRICS_SYM] = {
+    RAW_METRICS_MAP.set(entry, {
       corpus: `${rawTitle} ${safeUrl} ${rawExcerpt}`,
       excerptChars: rawExcerpt.length,
-    };
+    });
     normalized.push(entry);
   }
   return normalized;
@@ -1329,7 +1338,7 @@ function evaluateCaseAssertions(testCase, results, answers, secrets = []) {
   let keywordMatched = null;
   if (Array.isArray(testCase.expectedKeywords) && testCase.expectedKeywords.length > 0) {
     const corpus = results
-      .map((r) => r[RAW_METRICS_SYM]?.corpus ?? `${r.title} ${r.url} ${r.excerpt}`)
+      .map((r) => RAW_METRICS_MAP.get(r)?.corpus ?? `${r.title} ${r.url} ${r.excerpt}`)
       .join("\n")
       .toLowerCase();
     let allKw = true;
@@ -1454,7 +1463,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       const failures = evalMetrics.failures;
       const passed = failures.length === 0;
       const totalExcerptChars = results.reduce(
-        (sum, r) => sum + (r[RAW_METRICS_SYM]?.excerptChars ?? (r.excerpt?.length || 0)),
+        (sum, r) => sum + (RAW_METRICS_MAP.get(r)?.excerptChars ?? (r.excerpt?.length || 0)),
         0,
       );
       const avgExcerptChars = results.length ? Math.round(totalExcerptChars / results.length) : 0;
