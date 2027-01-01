@@ -1,4 +1,5 @@
 import { exaDecide, exaSearch, validateIsoDate } from "./exa.mjs";
+import { resolveAiProviderConfig } from "./openai.mjs";
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -106,13 +107,14 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function redactSecret(text, secret) {
-  if (!secret || !text) return String(text ?? "");
-  return String(text).split(secret).join("[REDACTED]");
-}
-
-const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(api[_-]?key|key|token|auth|secret|sig|signature|password|passwd|credential|bearer)$/i;
-const EMBEDDED_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
+const SENSITIVE_QUERY_PARAM_RE =
+  /(?:^|[_-])(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|session[_-]?id|id[_-]?token|refresh[_-]?token|key|token|auth|secret|sig|signature|password|passwd|pwd|jwt|credential|bearer)$/i;
+const EMBEDDED_URI_RE = /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'<>()[\]|]+/gi;
+const TRAILING_PUNCT_CHARS = new Set([",", ".", ";", ":", "!", "?"]);
+const HTML_TAG_NAMES = new Set([
+  "a", "b", "br", "code", "div", "em", "h1", "h2", "h3", "h4", "h5", "h6",
+  "i", "li", "mark", "ol", "p", "pre", "small", "span", "strong", "sub", "sup", "u", "ul",
+]);
 
 function collectConfiguredSecrets(env = {}) {
   const secrets = [];
@@ -141,22 +143,26 @@ function redactAllSecrets(text, secrets) {
 }
 
 function isSensitiveParamName(key) {
-  const snake = String(key ?? "").replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  const cleaned = String(key ?? "").replace(/^amp;/i, "");
+  const snake = cleaned.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
   return SENSITIVE_QUERY_PARAM_RE.test(snake);
 }
 
-function sanitizeResultUrl(rawUrl, secrets) {
-  const trimmed = String(rawUrl ?? "").trim();
+function sanitizeParsedUri(rawUri, secrets, { httpOnly = false } = {}) {
+  const trimmed = String(rawUri ?? "").trim();
   if (!trimmed) return "";
+  // Normalize HTML-encoded query separators (&amp;) before URL parsing so encoded token params are caught.
+  const normalized = trimmed.replace(/&amp;/gi, "&");
   let parsed;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(normalized);
   } catch {
     return "";
   }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+  if (httpOnly && parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     return "";
   }
+  const hadCredentials = Boolean(parsed.username || parsed.password);
   parsed.username = "";
   parsed.password = "";
   parsed.hash = "";
@@ -165,51 +171,73 @@ function sanitizeResultUrl(rawUrl, secrets) {
       parsed.searchParams.set(key, "REDACTED");
     }
   }
-  return redactAllSecrets(parsed.toString(), secrets);
+  let sanitized = parsed.toString();
+  if (hadCredentials && parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    sanitized = sanitized.replace(`${parsed.protocol}//`, `${parsed.protocol}//[REDACTED]@`);
+  }
+  return redactAllSecrets(sanitized, secrets);
 }
 
-function sanitizeEmbeddedUrls(text, secrets) {
-  return String(text ?? "").replace(EMBEDDED_URL_RE, (match) => {
-    // Strip trailing sentence punctuation cleanly so URL parsing succeeds.
-    const trailMatch = /[),.;:!?]+$/.exec(match);
-    const trail = trailMatch ? trailMatch[0] : "";
-    const core = trail ? match.slice(0, -trail.length) : match;
-    const sanitized = sanitizeResultUrl(core, secrets);
+function sanitizeResultUrl(rawUrl, secrets) {
+  return sanitizeParsedUri(rawUrl, secrets, { httpOnly: true });
+}
+
+function splitTrailingPunct(token) {
+  let end = token.length;
+  while (end > 0 && TRAILING_PUNCT_CHARS.has(token[end - 1])) {
+    end--;
+  }
+  return [token.slice(0, end), token.slice(end)];
+}
+
+function sanitizeEmbeddedUris(text, secrets) {
+  const str = String(text ?? "");
+  return str.replace(EMBEDDED_URI_RE, (match) => {
+    // Bound each match cleanly and split trailing sentence punctuation in O(k) backward scan (no ReDoS).
+    const [core, trail] = splitTrailingPunct(match);
+    const sanitized = sanitizeParsedUri(core, secrets, { httpOnly: false });
     return sanitized ? `${sanitized}${trail}` : `[REDACTED_URL]${trail}`;
   });
 }
 
-function stripMarkup(value) {
+function stripKnownHtmlTags(value) {
   const bounded = String(value ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 4);
-  const lastGt = bounded.lastIndexOf(">");
   let out = "";
-  let inTag = false;
-  for (let i = 0; i < bounded.length; i++) {
-    const ch = bounded[i];
-    if (!inTag && ch === "<" && i < lastGt) {
-      const next = bounded[i + 1];
-      if (next && ((next >= "a" && next <= "z") || (next >= "A" && next <= "Z") || next === "/" || next === "!")) {
-        inTag = true;
-        out += " ";
-        continue;
+  let i = 0;
+  while (i < bounded.length) {
+    if (bounded[i] === "<") {
+      const closeIdx = bounded.indexOf(">", i + 1);
+      if (closeIdx !== -1 && closeIdx - i <= 80) {
+        const inner = bounded.slice(i + 1, closeIdx);
+        if (!inner.includes("<")) {
+          const m = /^\/?\s*([a-z][a-z0-9]{0,15})(?:\s|\/|$)/i.exec(inner.trim());
+          if (m && HTML_TAG_NAMES.has(m[1].toLowerCase())) {
+            out += " ";
+            i = closeIdx + 1;
+            continue;
+          }
+        }
       }
-    } else if (inTag && ch === ">") {
-      inTag = false;
-      continue;
     }
-    if (!inTag) {
-      out += ch;
-    }
+    out += bounded[i];
+    i++;
   }
   return out.replace(/\s+/g, " ").trim();
 }
 
 function sanitizeText(rawText, secrets, maxLen = MAX_BENCH_EXCERPT_CHARS) {
-  // Sanitize embedded credential URLs and secrets BEFORE any truncation so keys cannot be split.
-  const withoutCredUrls = sanitizeEmbeddedUrls(rawText, secrets);
-  const redacted = redactAllSecrets(withoutCredUrls, secrets);
-  const clean = stripMarkup(redacted);
+  // Sanitize embedded URIs/connection strings and configured secrets BEFORE truncation.
+  const boundedForScan = String(rawText ?? "").slice(0, MAX_BENCH_EXCERPT_CHARS * 8);
+  const withoutCredUris = sanitizeEmbeddedUris(boundedForScan, secrets);
+  const redacted = redactAllSecrets(withoutCredUris, secrets);
+  const clean = stripKnownHtmlTags(redacted);
   return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
+}
+
+function sanitizeErrorText(rawText, secrets, maxLen = 220) {
+  const raw = typeof rawText === "string" ? rawText : JSON.stringify(rawText ?? "");
+  const withoutCredUris = sanitizeEmbeddedUris(String(raw ?? "").slice(0, 4096), secrets);
+  return redactAllSecrets(withoutCredUris, secrets).replace(/\s+/g, " ").trim().slice(0, maxLen);
 }
 
 function validateBaseUrl(rawUrl, envName) {
@@ -424,11 +452,15 @@ export function validateBenchSuite(suite, ctx = {}) {
     if (typeof c.query !== "string" || !c.query.trim()) {
       throw new Error(`${label} (${id}) requires a non-empty string "query".`);
     }
+    const effectiveNumResults = c.numResults ?? (mode === "decide" ? 6 : 5);
     if (c.numResults !== undefined && (!Number.isInteger(c.numResults) || c.numResults < 1 || c.numResults > 20)) {
       throw new Error(`${label} (${id}) numResults must be an integer between 1 and 20.`);
     }
     if (c.minResults !== undefined && (!Number.isInteger(c.minResults) || c.minResults < 0 || c.minResults > 20)) {
       throw new Error(`${label} (${id}) minResults must be an integer between 0 and 20.`);
+    }
+    if (c.minResults !== undefined && c.minResults > effectiveNumResults) {
+      throw new Error(`${label} (${id}) minResults (${c.minResults}) cannot exceed numResults (${effectiveNumResults}).`);
     }
     if (c.snapshotAsOf !== undefined) {
       validateIsoDate(c.snapshotAsOf, `${label} snapshotAsOf`, { allowFuture: false, todayUtc: ctx.todayUtc });
@@ -448,6 +480,9 @@ export function validateBenchSuite(suite, ctx = {}) {
     }
     if (c.expectedDecisions !== undefined) {
       validateDecisionRules(c.expectedDecisions, `${label} (${id})`);
+      if (mode !== "decide" && Object.keys(c.expectedDecisions).length > 0) {
+        throw new Error(`${label} (${id}) "expectedDecisions" is only supported when mode is "decide".`);
+      }
     }
   }
 }
@@ -502,7 +537,32 @@ export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = n
         ? Boolean(env?.NEON_AI_GATEWAY_URL?.trim() && env?.NEON_AI_GATEWAY_KEY?.trim())
         : Boolean(env?.OPENAI_API_KEY?.trim());
     const judgeEnvHint = effGateway === "neon" ? "NEON_AI_GATEWAY_URL + NEON_AI_GATEWAY_KEY" : "OPENAI_API_KEY";
-    if (!judgeConfigured) missingEnvVars.push(judgeEnvHint);
+    if (!judgeConfigured) {
+      missingEnvVars.push(judgeEnvHint);
+    }
+    // Validate configured judge endpoint URLs up front (even if key is missing, validate custom base URL when set).
+    const hasJudgeUrl =
+      effGateway === "neon"
+        ? Boolean(env?.NEON_AI_GATEWAY_URL?.trim())
+        : Boolean(env?.OPENAI_BASE_URL?.trim());
+    if (judgeConfigured || hasJudgeUrl) {
+      const secrets = collectConfiguredSecrets(env);
+      const probeEnv =
+        effGateway === "neon"
+          ? { ...env, NEON_AI_GATEWAY_KEY: env?.NEON_AI_GATEWAY_KEY?.trim() || "probe" }
+          : { ...env, OPENAI_API_KEY: env?.OPENAI_API_KEY?.trim() || "probe" };
+      try {
+        resolveAiProviderConfig(effGateway, probeEnv);
+      } catch (err) {
+        const envName = effGateway === "neon" ? "NEON_AI_GATEWAY_URL" : "OPENAI_BASE_URL";
+        const rawErr = err instanceof Error ? err.message : String(err);
+        // Never echo raw endpoint values in case credentials were embedded in a malformed URL.
+        const safeErr = rawErr.includes("Invalid") && !rawErr.includes("://")
+          ? sanitizeErrorText(rawErr, secrets)
+          : `Invalid ${envName}. Expected a valid https:// URL without embedded credentials.`;
+        invalidEndpoints.push(safeErr);
+      }
+    }
     judgePlan = {
       mode: judgeMode,
       gateway: effGateway,
@@ -530,7 +590,7 @@ export function buildBenchPlan(suite, { providers, judgeMode = null, gateway = n
   };
 }
 
-async function fetchJsonStrict(url, init, apiKey, providerLabel, fetchImpl, timeoutMs) {
+async function fetchJsonStrict(url, init, secrets, providerLabel, fetchImpl, timeoutMs) {
   let res;
   let raw;
   try {
@@ -542,7 +602,7 @@ async function fetchJsonStrict(url, init, apiKey, providerLabel, fetchImpl, time
     raw = await readBoundedText(res);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`${providerLabel} request failed: ${redactSecret(msg, apiKey).slice(0, 220)}`);
+    throw new Error(`${providerLabel} request failed: ${sanitizeErrorText(msg, secrets)}`);
   }
   let body = null;
   if (raw) {
@@ -554,8 +614,7 @@ async function fetchJsonStrict(url, init, apiKey, providerLabel, fetchImpl, time
   }
   if (!res.ok) {
     const detailRaw = body?.error || body?.message || body?.detail || raw;
-    const detailStr = typeof detailRaw === "string" ? detailRaw : JSON.stringify(detailRaw);
-    const safeDetail = redactSecret(detailStr || "", apiKey).slice(0, 220);
+    const safeDetail = sanitizeErrorText(detailRaw || "", secrets);
     throw new Error(`${providerLabel} API HTTP ${res.status}${safeDetail ? `: ${safeDetail}` : ""}`);
   }
   if (!body || typeof body !== "object") {
@@ -697,13 +756,13 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           include_raw_content: false,
         }),
       },
-      apiKey,
+      secrets,
       spec.label,
       fetchImpl,
       timeoutMs,
     );
-    if (data.error || !Array.isArray(data.results)) {
-      const errDetail = data.error ? redactAllSecrets(String(data.error), secrets).slice(0, 200) : 'missing "results" array';
+    if (!isPlainObject(data) || data.error || !Array.isArray(data.results)) {
+      const errDetail = data?.error ? sanitizeErrorText(data.error, secrets) : 'missing "results" array';
       throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
     }
     return {
@@ -739,7 +798,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           "User-Agent": "heyalgo-cli-bench",
         },
       },
-      apiKey,
+      secrets,
       spec.label,
       fetchImpl,
       timeoutMs,
@@ -752,12 +811,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       (data.web !== undefined && (!isPlainObject(data.web) || !Array.isArray(data.web.results)))
     ) {
       const errDetail = data?.error || data?.message
-        ? redactAllSecrets(
-            typeof (data.error || data.message) === "string"
-              ? String(data.error || data.message)
-              : JSON.stringify(data.error || data.message),
-            secrets,
-          ).slice(0, 200)
+        ? sanitizeErrorText(data.error || data.message, secrets)
         : 'unrecognized Brave Search response envelope (expected type="search" and query object)';
       throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
     }
@@ -796,7 +850,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           num: numResults,
         }),
       },
-      apiKey,
+      secrets,
       spec.label,
       fetchImpl,
       timeoutMs,
@@ -809,7 +863,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       (data.organic === undefined && !isPlainObject(data.searchParameters))
     ) {
       const errDetail = data?.error || data?.message
-        ? redactAllSecrets(String(data.error || data.message), secrets).slice(0, 200)
+        ? sanitizeErrorText(data.error || data.message, secrets)
         : 'unrecognized Serper response envelope (expected "organic" array or "searchParameters")';
       throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
     }
@@ -846,16 +900,13 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           limit: numResults,
         }),
       },
-      apiKey,
+      secrets,
       spec.label,
       fetchImpl,
       timeoutMs,
     );
-    if (data.success === false || data.error) {
-      const errDetail = redactAllSecrets(
-        String(data.error || data.message || "API returned success=false"),
-        secrets,
-      ).slice(0, 200);
+    if (!isPlainObject(data) || data.success === false || data.error) {
+      const errDetail = sanitizeErrorText(data?.error || data?.message || "API returned success=false", secrets);
       throw new Error(`${spec.label} returned API error: ${errDetail}`);
     }
     const rawItems = Array.isArray(data.data)
@@ -898,13 +949,13 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           max_results: numResults,
         }),
       },
-      apiKey,
+      secrets,
       spec.label,
       fetchImpl,
       timeoutMs,
     );
-    if (data.error || !Array.isArray(data.results)) {
-      const errDetail = data.error ? redactAllSecrets(String(data.error), secrets).slice(0, 200) : 'missing "results" array';
+    if (!isPlainObject(data) || data.error || !Array.isArray(data.results)) {
+      const errDetail = data?.error ? sanitizeErrorText(data.error, secrets) : 'missing "results" array';
       throw new Error(`${spec.label} returned invalid response: ${errDetail}`);
     }
     return {
@@ -1037,7 +1088,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
         outcome = await runProviderQuery(providerId, testCase, ctx);
       } catch (err) {
         const rawErr = err instanceof Error ? err.message : String(err);
-        errorMsg = redactAllSecrets(rawErr, secrets);
+        errorMsg = sanitizeErrorText(rawErr, secrets, 300);
       }
       const latencyMs = Math.max(0, now() - started);
 
@@ -1098,11 +1149,13 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
 
       if (judgingRequested && !errored) {
         try {
+          const sampled = results.slice(0, 5);
           const judged = await ctx.judgeCase({
             evalCase: testCase,
             resultCount: results.length,
-            sampleUrls: results.slice(0, 5).map((r) => r.url),
-            sampleSnippets: results.slice(0, 5).map((r) => r.excerpt.slice(0, 240)).filter(Boolean),
+            sampleUrls: sampled.map((r) => r.url),
+            // Keep index alignment 1:1 with sampleUrls (preserve "" placeholders for empty excerpts).
+            sampleSnippets: sampled.map((r) => r.excerpt.slice(0, 240)),
             deterministicPassed: passed,
           });
           if (
@@ -1121,7 +1174,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
         } catch (judgeErr) {
           const rawMsg = judgeErr instanceof Error ? judgeErr.message : String(judgeErr ?? "");
           entry.judge = {
-            error: redactAllSecrets(rawMsg.trim(), secrets) || "Judge invocation failed.",
+            error: sanitizeErrorText(rawMsg.trim(), secrets) || "Judge invocation failed.",
           };
         }
       }

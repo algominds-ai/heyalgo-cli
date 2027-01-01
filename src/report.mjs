@@ -451,9 +451,13 @@ export function renderBenchHtml(report, { generatedAt = new Date().toISOString()
         p.p50LatencyMs !== null && p.p50LatencyMs !== undefined
           ? `${p.p50LatencyMs}ms / ${p.p95LatencyMs ?? p.p50LatencyMs}ms`
           : "n/a";
+      const capLabels = [
+        p.capabilities?.snapshot ? "Snapshot" : null,
+        p.capabilities?.decisions ? "Decisions" : null,
+      ].filter(Boolean);
       const capText =
         (p.capabilityEvaluated ?? 0) > 0
-          ? `${p.capabilityPassed}/${p.capabilityEvaluated} (${p.capabilities?.snapshot ? "Snapshot" : ""}${p.capabilities?.decisions ? " + Decisions" : ""})`
+          ? `${p.capabilityPassed}/${p.capabilityEvaluated}${capLabels.length ? ` (${capLabels.join(" + ")})` : ""}`
           : (p.capabilityUnsupported ?? 0) > 0
             ? "unsupported"
             : "n/a";

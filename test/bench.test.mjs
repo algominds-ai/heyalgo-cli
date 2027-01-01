@@ -662,7 +662,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       assert.equal(p.p50LatencyMs, null, `${p.provider} errored latency must be null`);
     }
 
-    // 14. Dry-run catches invalid endpoints and unsupported-only suites without printing "missing ."
+    // 14. Dry-run catches invalid endpoints (search & judge) and unsupported-only suites without printing "missing ."
     const dirDry = mkdtempSync(join(tmpdir(), "heyalgo-bench-dry-"));
     try {
       const capSuiteFile = join(dirDry, "cap.json");
@@ -672,9 +672,105 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       assert.match(capDry.stdout, /no supported cases for: tavily/);
       assert.match(capDry.stdout, /only https:\/\/ endpoints are allowed/);
       assert.equal(capDry.stdout.includes("missing ."), false);
+
+      // Invalid NEON_AI_GATEWAY_URL during dry-run must produce ready=false and never leak credentials
+      const judgeDry = makeIo({
+        EXA_API_KEY: "test_exa",
+        NEON_AI_GATEWAY_URL: `http://u:${fakeCred}@insecure.gateway.example`,
+        NEON_AI_GATEWAY_KEY: "test_ngk",
+      });
+      assert.equal(
+        await runCli(["bench", "--providers", "exa", "--judge", "neon", "--dry-run", "--json"], judgeDry.io),
+        0,
+      );
+      const jd = JSON.parse(judgeDry.stdout);
+      assert.equal(jd.ready, false);
+      assert.ok(jd.invalidEndpoints.some((e) => e.includes("NEON_AI_GATEWAY_URL")));
+      assert.equal(judgeDry.stdout.includes(fakeCred), false);
     } finally {
       rmSync(dirDry, { recursive: true, force: true });
     }
+
+    // 15. Connection strings, HTML-encoded &amp;access_token=, adjacent Markdown links, generics, ReDoS punctuation, error body cred URLs, and 1:1 snippet alignment
+    let alignedUrls = [];
+    let alignedSnippets = [];
+    const punctRun = `https://example.com/a${"!".repeat(2000)}z`;
+    const hardSanitize = await runSearchBenchmark(
+      {
+        name: "HardSanitize",
+        cases: [
+          {
+            id: "hs1",
+            mode: "search",
+            query: "test",
+            numResults: 3,
+            expectedKeywords: ["Promise<Response>", "Streamable"],
+          },
+        ],
+      },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                { link: "https://first.example/empty", title: "First", snippet: "" },
+                {
+                  link: "https://second.example/doc?page=1&amp;access_token=htmlTok&accesstoken=flatTok&jwt=jwtTok",
+                  title: "Promise<Response> docs",
+                  snippet: `db postgres://admin:pgSecret@db.internal:5432/prod [a](https://a.example/#frag)Streamable [b](https://u:adjPass@b.example/) ${punctRun}`,
+                },
+                { link: "https://third.example/empty", title: "Third", snippet: "" },
+              ],
+            }),
+            { status: 200 },
+          ),
+        judgeCase: async ({ sampleUrls, sampleSnippets }) => {
+          alignedUrls = sampleUrls;
+          alignedSnippets = sampleSnippets;
+          return { overall: 90, relevance: 90, freshness: 90, actionability: 90, rationale: "ok" };
+        },
+      },
+    );
+    assert.equal(hardSanitize.allPassed, true);
+    assert.equal(alignedUrls.length, 3);
+    assert.equal(alignedSnippets.length, 3, "sampleSnippets must stay 1:1 aligned with sampleUrls");
+    assert.equal(alignedSnippets[0], "");
+    assert.ok(alignedSnippets[1].includes("Streamable"));
+    assert.equal(alignedSnippets[2], "");
+    const hardDump = JSON.stringify(hardSanitize) + alignedUrls.join(" ") + alignedSnippets.join(" ");
+    for (const leaked of ["htmlTok", "flatTok", "jwtTok", "pgSecret", "adjPass"]) {
+      assert.equal(hardDump.includes(leaked), false, `must not leak ${leaked}`);
+    }
+
+    // 16. Provider HTTP error body containing connection strings or credential URLs is sanitized
+    const errLeak = await runSearchBenchmark(
+      { name: "ErrLeak", cases: [{ id: "el", mode: "search", query: "test" }] },
+      { providers: ["tavily"] },
+      {
+        env: { TAVILY_API_KEY: "test_tav" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ error: { detail: "Upstream failed on postgres://ops:dbLeak99@10.0.0.1/app and https://me:urlLeak88@proxy.internal?token=tokLeak77" } }),
+            { status: 502 },
+          ),
+      },
+    );
+    const errDump = JSON.stringify(errLeak);
+    for (const leaked of ["dbLeak99", "urlLeak88", "tokLeak77"]) {
+      assert.equal(errDump.includes(leaked), false, `error body must not leak ${leaked}`);
+    }
+
+    // 17. Suite validation rejects impossible minResults > numResults and expectedDecisions outside decide mode
+    assert.throws(
+      () => validateBenchSuite({ cases: [{ id: "imp", mode: "search", query: "a", numResults: 2, minResults: 3 }] }),
+      /minResults \(3\) cannot exceed numResults \(2\)/,
+    );
+    assert.throws(
+      () => validateBenchSuite({ cases: [{ id: "imp2", mode: "search", query: "a", expectedDecisions: { is_b2b: { minNoul: 0.7 } } }] }),
+      /only supported when mode is "decide"/,
+    );
   });
 
   it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {
