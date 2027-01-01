@@ -1,13 +1,21 @@
-name: "HeyAlgo AI Search & OpenAI Eval Action"
-description: "Run reproducible zero-dependency Exa Search, Snapshot, Decisions & OpenAI Responses API LLM-as-Judge evals in CI."
+name: "HeyAlgo AI Search Benchmark & Eval Action"
+description: "Run reproducible zero-dependency AI Search API benchmarks (Exa, Tavily, Brave, Serper, Firecrawl, Perplexity) and OpenAI Responses API evals in CI."
 author: "Algominds"
 branding:
   icon: "search"
   color: "blue"
 
 inputs:
+  mode:
+    description: "Execution mode: eval (Exa eval suite, default) or bench (multi-provider AI Search API benchmark)"
+    required: false
+    default: "eval"
+  providers:
+    description: "Comma-separated search providers for mode=bench (default: auto-detect configured keys)"
+    required: false
+    default: ""
   suite:
-    description: "Path to eval suite JSON (defaults to bundled evals/exa-search-signals.eval.json)"
+    description: "Path to eval or benchmark suite JSON (defaults to bundled suite for the chosen mode)"
     required: false
     default: ""
   judge:
@@ -27,7 +35,7 @@ inputs:
     required: false
     default: ""
   persist:
-    description: "Optional persistence target: neon"
+    description: "Optional persistence target (eval mode only): neon"
     required: false
     default: ""
   markdown:
@@ -63,6 +71,8 @@ runs:
       id: run-eval
       shell: bash
       env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PROVIDERS: ${{ inputs.providers }}
         INPUT_SUITE: ${{ inputs.suite }}
         INPUT_JUDGE: ${{ inputs.judge }}
         INPUT_MODEL: ${{ inputs.model }}
@@ -85,12 +95,24 @@ runs:
           tmp_md=$(mktemp "$tmp_base/heyalgo-scorecard-XXXXXX.md")
           rm -f "$tmp_md"
         fi
-        args=(exa eval)
+        mode="${INPUT_MODE:-eval}"
+        if [ "$mode" = "bench" ]; then
+          args=(bench)
+          if [ -n "$INPUT_PROVIDERS" ]; then args+=("--providers=$INPUT_PROVIDERS"); fi
+          if [ -n "$INPUT_PERSIST" ]; then
+            echo "::warning::Input 'persist' is only supported when mode='eval' and is ignored in mode='bench'."
+          fi
+        elif [ "$mode" = "eval" ]; then
+          args=(exa eval)
+          if [ -n "$INPUT_PERSIST" ]; then args+=("--persist=$INPUT_PERSIST"); fi
+        else
+          echo "::error::Unsupported mode '$mode'. Expected 'eval' or 'bench'." >&2
+          exit 1
+        fi
         if [ -n "$INPUT_JUDGE" ]; then args+=("--judge=$INPUT_JUDGE"); fi
         if [ -n "$INPUT_MODEL" ]; then args+=("--model=$INPUT_MODEL"); fi
         if [ -n "$INPUT_GATEWAY" ]; then args+=("--gateway=$INPUT_GATEWAY"); fi
         if [ -n "$INPUT_API" ]; then args+=("--api=$INPUT_API"); fi
-        if [ -n "$INPUT_PERSIST" ]; then args+=("--persist=$INPUT_PERSIST"); fi
         if [ -n "$tmp_md" ]; then args+=("--markdown=$tmp_md"); fi
         if [ -n "$INPUT_HTML" ]; then args+=("--html=$INPUT_HTML"); fi
         if [ -n "$INPUT_SUITE" ]; then args+=(-- "$INPUT_SUITE"); fi

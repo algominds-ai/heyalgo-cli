@@ -1,0 +1,29 @@
+name: Submit Benchmark Query or Provider Adapter
+description: Propose a new neutral search benchmark query, eval dataset, or search API adapter for `heyalgo bench`.
+title: "[bench] "
+labels: ["benchmark", "good first issue"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Contribution type
+      options:
+        - New benchmark query / eval case
+        - New search API provider adapter
+        - Bug / fairness improvement in scoring
+    validations:
+      required: true
+  - type: input
+    id: query
+    attributes:
+      label: Query or provider name
+      placeholder: "e.g. 'Cloudflare Workers Durable Objects WebSockets docs' or 'Kagi Search API'"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Expected authoritative domains, keywords, or API details
+      description: Keep benchmark cases neutral, verifiable, and reproducible with public URLs.
+    validations:
+      required: true

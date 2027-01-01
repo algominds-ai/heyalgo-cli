@@ -1,14 +1,14 @@
 # HeyAlgo CLI (`heyalgo`)
 
 [![CI](https://github.com/algominds-ai/heyalgo-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/algominds-ai/heyalgo-cli/actions/workflows/ci.yml)
-[![Release v0.5.0](https://img.shields.io/github/v/release/algominds-ai/heyalgo-cli?style=flat-square&color=2563eb)](https://github.com/algominds-ai/heyalgo-cli/releases/tag/v0.5.0)
+[![Release v0.6.0](https://img.shields.io/github/v/release/algominds-ai/heyalgo-cli?style=flat-square&color=2563eb)](https://github.com/algominds-ai/heyalgo-cli/releases/tag/v0.6.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](./LICENSE)
 [![Node >=20](https://img.shields.io/badge/Node-%3E%3D20-339933?style=flat-square)](./package.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0ea5e9?style=flat-square)](./package.json)
 [![HeyAlgo MCP server](https://glama.ai/mcp/connectors/ai.heyalgo/mcp/badges/score.svg)](https://glama.ai/mcp/connectors/ai.heyalgo/mcp)
 [![HeyAlgo on MCP.so](https://mcp.so/api/badge/server/heyalgo.svg)](https://mcp.so/servers/heyalgo)
 
-Open-source **Exa AI Search, Snapshot, Decisions & Evals CLI** plus the official CLI for [HeyAlgo](https://heyalgo.ai) (hosted 150+ tool B2B GTM MCP server for Claude Code, Codex, Cursor, VS Code, Antigravity, and Gemini CLI).
+Zero-dependency open-source **AI Search API Benchmark & Eval CLI** (`Exa` vs. `Tavily`, `Brave`, `Serper`, `Firecrawl`, `Perplexity`), standalone **Exa Search, Snapshot, Decisions & Evals CLI**, and official CLI for [HeyAlgo](https://heyalgo.ai) (hosted 150+ tool B2B GTM MCP server for Claude Code, Codex, Cursor, VS Code, Antigravity, and Gemini CLI).
 
 ![HeyAlgo CLI native Exa Search, Decisions, Snapshot diff, and eval terminal demo](./assets/exa-cli-demo.svg)
 
@@ -31,6 +31,46 @@ Zero-copy-paste MCP setup, in-terminal Stripe checkout, and direct access to all
 ![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
 
 Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](<https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_6145e064be0568e64727125411acf098>)
+
+## Multi-Provider AI Search API Benchmark (`heyalgo bench`, v0.6.0)
+
+Benchmark **Exa**, **Tavily**, **Brave Search**, **Serper**, **Firecrawl Search**, and **Perplexity Search** head-to-head on identical developer and B2B agent queries with zero dependencies and your own BYOK keys. Every run measures core search pass rate, authoritative domain hit rate, excerpt richness, p50/p95 latency, optional blind OpenAI Responses API LLM-as-Judge relevance scores, and native agent capabilities (date-pinned Snapshot `as_of` and typed probabilistic Decisions):
+
+```bash
+# Inspect all 6 supported providers and the 8-case neutral suite (zero API keys required)
+npx --yes github:algominds-ai/heyalgo-cli bench --list
+
+# Auto-detect every configured provider key and run head-to-head with Markdown + HTML scorecards
+export EXA_API_KEY="your-exa-key"
+export SERPER_API_KEY="optional"
+export FIRECRAWL_API_KEY="optional"
+npx --yes github:algominds-ai/heyalgo-cli bench --markdown evals/SEARCH-BENCHMARK.md --html bench-report.html
+
+# Add blind OpenAI Responses API LLM-as-Judge scoring (0-100) across every provider
+export OPENAI_API_KEY="your-openai-key"
+npx --yes github:algominds-ai/heyalgo-cli bench --judge openai --model gpt-4.1-mini --markdown evals/SEARCH-BENCHMARK.md
+```
+
+Latest verified live run ([full per-case breakdown and disclosure in `evals/SEARCH-BENCHMARK.md`](./evals/SEARCH-BENCHMARK.md)):
+
+| Provider | Core Search Pass | Domain Hit | Avg Excerpt | Core Latency (p50 / p95) | Core LLM Judge (`gpt-4.1-mini`) | Native Snapshot (`as_of`) & Decisions |
+|---|---:|---:|---:|---:|---:|---|
+| **Exa** | 6/6 (100%) | 100% | 1,079 chars | `432ms` / `870ms` | **91.0/100** | **Yes (2/2 native)** |
+| **Serper (Google SERP)** | 6/6 (100%) | 100% | 151 chars | `921ms` / `2606ms` | 89.8/100 | No (`unsupported`) |
+| **Firecrawl Search** | 6/6 (100%) | 100% | 1,916 chars | `306ms` / `631ms` | 90.7/100 | No (`unsupported`) |
+
+Run `heyalgo bench` on pull requests via our reusable GitHub Action (`action.yml`) with `mode: bench`:
+
+```yaml
+- uses: algominds-ai/heyalgo-cli@v0.6.0
+  with:
+    mode: bench
+    markdown: evals/SEARCH-BENCHMARK.md
+  env:
+    EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+```
+
+Want to add a neutral query or search provider adapter? Open a [Benchmark Case / Adapter issue](https://github.com/algominds-ai/heyalgo-cli/issues/new?template=benchmark_case.yml).
 
 ## Native Exa AI Search, Snapshot, Decisions & Evals (BYOK, No HeyAlgo Login)
 

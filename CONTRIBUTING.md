@@ -12,14 +12,23 @@ cd heyalgo-cli
 npm test
 ```
 
-## Running the Live Exa Eval Suite
+## Running the Live Benchmark & Exa Eval Suite
 
-Set `EXA_API_KEY` (get one at [dashboard.exa.ai/api-keys](https://dashboard.exa.ai/api-keys)) and run:
+Inspect all 6 supported search providers with zero API keys:
+
+```bash
+node ./bin/heyalgo.mjs bench --list
+```
+
+Set `EXA_API_KEY` (get one at [dashboard.exa.ai/api-keys](https://dashboard.exa.ai/api-keys)) — and optionally `TAVILY_API_KEY`, `BRAVE_API_KEY`, `SERPER_API_KEY`, `FIRECRAWL_API_KEY`, or `PERPLEXITY_API_KEY` — then run:
 
 ```bash
 export EXA_API_KEY="your-exa-api-key"
+node ./bin/heyalgo.mjs bench --markdown evals/SEARCH-BENCHMARK.md
 node ./bin/heyalgo.mjs exa eval
 ```
+
+New neutral benchmark queries (`.github/ISSUE_TEMPLATE/benchmark_case.yml`) and additional zero-dependency search provider adapters are especially welcome!
 
 ## Guidelines
 
