@@ -2,9 +2,17 @@
 
 All notable changes to `heyalgo-cli` are documented here.
 
-## [Unreleased]
+## [0.6.0] - 2027-01-01
 
 ### Added
+- **Zero-Dependency Multi-Provider AI Search API Benchmark (`heyalgo bench`)** (`src/bench.mjs` + `evals/search-benchmark.eval.json`):
+  - Benchmarks **Exa**, **Tavily**, **Brave Search**, **Serper (Google SERP)**, **Firecrawl Search**, and **Perplexity Search** head-to-head on 6 core developer/B2B queries plus 2 separate native agent capability checks (date-pinned Snapshot `as_of` and typed probabilistic Decisions).
+  - Separates unsupported native capability cases from core web search pass rates so every provider is scored fairly and transparently.
+  - Supports zero-key discovery (`heyalgo bench --list`), blind OpenAI/Neon LLM-as-Judge relevance scoring (`--judge openai|neon`), and XSS-escaped Markdown (`--markdown`) and dark-mode HTML (`--html`) scorecards (`renderBenchMarkdown` / `renderBenchHtml` in `src/report.mjs`).
+  - Strict HTTPS endpoint validation, `redirect: "error"`, 2 MB bounded response reader, and automatic secret redaction in error messages.
+- **Verified Live Head-to-Head Benchmark (`evals/SEARCH-BENCHMARK.md`)**: committed live reproducible Exa vs. Serper vs. Firecrawl measurements with `gpt-4.1-mini` Responses API LLM-as-Judge and clear Exa for Open Source disclosure.
+- **GitHub Action Benchmark Mode (`action.yml`)**: added `mode: bench` and `providers` inputs so CI workflows can run multi-provider search benchmarks and post comparison tables to `GITHUB_STEP_SUMMARY`.
+- **Community Benchmark Contributions**: added `.github/ISSUE_TEMPLATE/benchmark_case.yml` for submitting neutral benchmark queries and new search provider adapters.
 - **One-command MCP installer (`npx --yes github:algominds-ai/heyalgo-cli install`)**: adds `https://app.heyalgo.ai/api/mcp?profile=core` to Claude Code, Codex, Cursor and T3 Code without a HeyAlgo login, and prints the directory page to open for Claude Desktop. Keeps other servers, makes a dated backup before the first change, refuses invalid, read-only or outside-linked files, and shows the sign-in state only when the app's own command reports it. Options: `--profile`, `--client`, `--dry-run`, `--json`.
 
 ## [0.5.0] - 2026-12-24

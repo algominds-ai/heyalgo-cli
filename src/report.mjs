@@ -289,3 +289,188 @@ export function writeWorkspaceReportFile(workspaceDir, rawPath, content) {
   writeReportFile(absDest, content);
   return { absPath: absDest, relPath: relDest };
 }
+
+export function renderBenchMarkdown(report, { generatedAt = new Date().toISOString() } = {}) {
+  const providers = Array.isArray(report?.providers) ? report.providers : [];
+  const hasJudge = providers.some((p) => p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) || Boolean(report?.judge);
+  const judgeLabel = report?.judge
+    ? `${report.judge.provider}/${report.judge.model}${report.judge.api ? ` via ${report.judge.api}` : ""}`
+    : null;
+
+  const lines = [
+    `# ${escapeMdCell(report?.suite || "AI Agent Search API Benchmark")}`,
+    "",
+    `Generated: \`${escapeMdInlineCode(generatedAt)}\`${judgeLabel ? ` · LLM Judge: \`${escapeMdInlineCode(judgeLabel)}\`` : ""}`,
+    "",
+    "> **Methodology & Disclosure:** Zero-dependency reproducible run via `heyalgo-cli`. Every provider receives identical core search queries and deterministic domain/keyword assertions. Capability cases (date-pinned Snapshot search and typed probabilistic Decisions) are scored separately from Core Web Search pass rate so providers without those native APIs are marked `unsupported` rather than penalized. Algominds participates in Exa for Open Source (receiving free monthly Exa API credits); every number below is measured live and reproducible with your own BYOK keys.",
+    "",
+    "## Head-to-Head Summary",
+    "",
+    hasJudge
+      ? "| Provider | Core Search Pass | Domain Hit | Avg Excerpt | Latency (p50 / p95) | LLM Judge | Native Capabilities (Snapshot / Decisions) |"
+      : "| Provider | Core Search Pass | Domain Hit | Avg Excerpt | Latency (p50 / p95) | Native Capabilities (Snapshot / Decisions) |",
+    hasJudge
+      ? "|---|---|---|---|---|---|---|"
+      : "|---|---|---|---|---|---|",
+  ];
+
+  for (const p of providers) {
+    const corePct = Math.round((p.corePassRate ?? 0) * 100);
+    const domainStr = p.domainHitRate !== null && p.domainHitRate !== undefined
+      ? `${Math.round(p.domainHitRate * 100)}%`
+      : "n/a";
+    const excerptStr = `${p.avgExcerptChars ?? 0} chars`;
+    const latStr = `\`${p.p50LatencyMs ?? 0}ms\` / \`${p.p95LatencyMs ?? 0}ms\``;
+    const capStr = `${p.capabilities?.snapshot ? "Snapshot: Yes" : "Snapshot: No"} · ${p.capabilities?.decisions ? "Decisions: Yes" : "Decisions: No"}${p.capabilityTotal ? ` (${p.capabilityPassed}/${p.capabilityTotal})` : ""}`;
+    if (hasJudge) {
+      const judgeStr = p.avgJudgeScore !== null && p.avgJudgeScore !== undefined ? `**${p.avgJudgeScore}/100**` : "n/a";
+      lines.push(
+        `| **${escapeMdCell(p.label)}** | **${p.corePassed}/${p.coreTotal} (${corePct}%)** | ${domainStr} | ${excerptStr} | ${latStr} | ${judgeStr} | ${escapeMdCell(capStr)} |`,
+      );
+    } else {
+      lines.push(
+        `| **${escapeMdCell(p.label)}** | **${p.corePassed}/${p.coreTotal} (${corePct}%)** | ${domainStr} | ${excerptStr} | ${latStr} | ${escapeMdCell(capStr)} |`,
+      );
+    }
+  }
+
+  lines.push(
+    "",
+    "## Agent Capabilities Matrix",
+    "",
+    "| Provider | Clean Highlights / Extracts | Date-Pinned Snapshot (`as_of`) | Typed Probabilistic Decisions | Hosted MCP Server |",
+    "|---|---|---|---|---|",
+  );
+  for (const p of providers) {
+    const cap = p.capabilities || {};
+    lines.push(
+      `| **${escapeMdCell(p.label)}** | ${cap.cleanHighlights ? "Yes" : "Snippet only"} | ${cap.snapshot ? "Yes (Native)" : "No"} | ${cap.decisions ? "Yes (Native)" : "No"} | ${cap.hostedMcp ? "Yes" : "No"} |`,
+    );
+  }
+
+  if (providers.length > 0 && Array.isArray(providers[0].cases)) {
+    lines.push("", "## Per-Case Breakdown", "");
+    const headerCols = ["Case", "Mode", ...providers.map((p) => escapeMdCell(p.label))];
+    lines.push(`| ${headerCols.join(" | ")} |`);
+    lines.push(`|${headerCols.map(() => "---").join("|")}|`);
+
+    for (let i = 0; i < providers[0].cases.length; i++) {
+      const refCase = providers[0].cases[i];
+      const cells = [`\`${escapeMdInlineCode(refCase.id)}\``, `\`${escapeMdInlineCode(refCase.mode)}\``];
+      for (const p of providers) {
+        const c = p.cases[i];
+        if (!c || c.status === "unsupported") {
+          cells.push("unsupported");
+        } else {
+          const badge = c.passed ? "PASS" : "FAIL";
+          const judgeBit =
+            c.judge && typeof c.judge.overall === "number" && Number.isFinite(c.judge.overall)
+              ? `, ${c.judge.overall}/100`
+              : "";
+          cells.push(`**${badge}** (${c.latencyMs}ms, ${c.resultCount} res${judgeBit})`);
+        }
+      }
+      lines.push(`| ${cells.join(" | ")} |`);
+    }
+  }
+
+  lines.push(
+    "",
+    "## Reproduce Locally",
+    "",
+    "```bash",
+    "export EXA_API_KEY=\"your-exa-key\"",
+    "# Optional head-to-head providers (auto-detected when set):",
+    "# export TAVILY_API_KEY=\"...\" BRAVE_API_KEY=\"...\" SERPER_API_KEY=\"...\" FIRECRAWL_API_KEY=\"...\" PERPLEXITY_API_KEY=\"...\"",
+    "npx --yes github:algominds-ai/heyalgo-cli bench --markdown evals/SEARCH-BENCHMARK.md",
+    "```",
+    "",
+  );
+  return lines.join("\n");
+}
+
+export function renderBenchHtml(report, { generatedAt = new Date().toISOString() } = {}) {
+  const providers = Array.isArray(report?.providers) ? report.providers : [];
+  const summaryRows = providers
+    .map((p) => {
+      const corePct = Math.round((p.corePassRate ?? 0) * 100);
+      const judgeText = p.avgJudgeScore !== null && p.avgJudgeScore !== undefined ? `${p.avgJudgeScore}/100` : "n/a";
+      const domainText = p.domainHitRate !== null && p.domainHitRate !== undefined ? `${Math.round(p.domainHitRate * 100)}%` : "n/a";
+      return `<tr>
+        <td><strong>${escapeHtml(p.label)}</strong></td>
+        <td><span class="pill ${p.failed === 0 ? "ok" : "fail"}">${escapeHtml(`${p.corePassed}/${p.coreTotal} (${corePct}%)`)}</span></td>
+        <td>${escapeHtml(domainText)}</td>
+        <td>${escapeHtml(`${p.avgExcerptChars ?? 0} chars`)}</td>
+        <td><code>${escapeHtml(`${p.p50LatencyMs ?? 0}ms / ${p.p95LatencyMs ?? 0}ms`)}</code></td>
+        <td>${escapeHtml(judgeText)}</td>
+        <td>${escapeHtml(`${p.capabilities?.snapshot ? "Snapshot" : "-"}${p.capabilities?.decisions ? " + Decisions" : ""}`)}</td>
+      </tr>`;
+    })
+    .join("\n");
+
+  const caseHeaderCols = providers.map((p) => `<th>${escapeHtml(p.label)}</th>`).join("");
+  const caseRows =
+    providers.length > 0 && Array.isArray(providers[0].cases)
+      ? providers[0].cases
+          .map((refCase, i) => {
+            const cells = providers
+              .map((p) => {
+                const c = p.cases[i];
+                if (!c || c.status === "unsupported") {
+                  return `<td><span class="pill muted">unsupported</span></td>`;
+                }
+                const judgeBit =
+                  c.judge && typeof c.judge.overall === "number" && Number.isFinite(c.judge.overall)
+                    ? ` · ${c.judge.overall}/100`
+                    : "";
+                return `<td><span class="pill ${c.passed ? "ok" : "fail"}">${c.passed ? "PASS" : "FAIL"}</span> <span class="sub">${escapeHtml(`${c.latencyMs}ms · ${c.resultCount} res${judgeBit}`)}</span></td>`;
+              })
+              .join("");
+            return `<tr><td><code>${escapeHtml(refCase.id)}</code></td><td><code>${escapeHtml(refCase.mode)}</code></td>${cells}</tr>`;
+          })
+          .join("\n")
+      : "";
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(report?.suite || "AI Agent Search API Benchmark")}</title>
+  <style>
+    :root { color-scheme: dark; --bg:#090c12; --card:#121722; --border:#232c3d; --text:#eef2ff; --muted:#94a3b8; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:32px 20px; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
+    main { max-width: 1080px; margin: 0 auto; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px 24px; margin-bottom:18px; overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; margin-top:8px; font-size:0.88rem; }
+    th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
+    code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:0.74rem; font-weight:700; }
+    .pill.ok { background:rgba(34,197,94,0.16); color:#86efac; border:1px solid rgba(34,197,94,0.4); }
+    .pill.fail { background:rgba(239,68,68,0.16); color:#fca5a5; border:1px solid rgba(239,68,68,0.4); }
+    .pill.muted { background:rgba(148,163,184,0.12); color:#cbd5e1; border:1px solid rgba(148,163,184,0.28); }
+    .sub { color:var(--muted); font-size:0.8rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <h1 style="margin:0 0 6px;font-size:1.4rem">${escapeHtml(report?.suite || "AI Agent Search API Benchmark")}</h1>
+      <div class="sub">Generated ${escapeHtml(generatedAt)} · Zero-dependency multi-provider benchmark by <code>heyalgo-cli</code></div>
+      <table>
+        <thead><tr><th>Provider</th><th>Core Search</th><th>Domain Hit</th><th>Avg Excerpt</th><th>p50 / p95</th><th>Judge</th><th>Capabilities</th></tr></thead>
+        <tbody>${summaryRows}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2 style="margin:0 0 8px;font-size:1.05rem">Per-Case Breakdown</h2>
+      <table>
+        <thead><tr><th>Case</th><th>Mode</th>${caseHeaderCols}</tr></thead>
+        <tbody>${caseRows}</tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>`;
+}

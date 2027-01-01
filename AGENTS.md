@@ -6,6 +6,7 @@ Guidance for coding agents (**OpenAI Codex**, **Claude Code**, **Antigravity**, 
 
 - **Zero runtime npm dependencies:** Keep `"dependencies"` absent from `package.json`. Use Node 20+ built-ins (`fetch`, `node:http`, `node:crypto`, `node:fs`, `node:url`, `node:test`).
 - **BYOK, opt-in integrations:**
+  - `src/bench.mjs` + `evals/search-benchmark.eval.json` — Zero-dependency multi-provider AI Search API benchmark (`EXA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`, `SERPER_API_KEY`, `FIRECRAWL_API_KEY`, `PERPLEXITY_API_KEY`).
   - `src/exa.mjs` — Exa Search, Contents, Snapshot, Decisions, Temporal Diff, and Eval runner (`EXA_API_KEY`).
   - `src/openai.mjs` — OpenAI Chat Completions & Neon AI Gateway signal analysis + LLM-as-Judge eval grading (`OPENAI_API_KEY` / `NEON_AI_GATEWAY_*`).
   - `src/upstash.mjs` — Upstash Redis REST caching & Upstash Vector semantic indexing (`UPSTASH_REDIS_REST_*` / `UPSTASH_VECTOR_REST_*`).

@@ -1,0 +1,90 @@
+{
+  "name": "AI Agent Search API Benchmark (2026/2027)",
+  "description": "Reproducible, zero-dependency head-to-head benchmark comparing AI web search APIs (Exa, Tavily, Brave, Serper, Firecrawl, Perplexity) across developer docs, B2B buying signals, academic retrieval, temporal Snapshot search, and typed Decisions.",
+  "cases": [
+    {
+      "id": "dev-docs-mcp-transport",
+      "category": "developer-docs",
+      "mode": "search",
+      "query": "Model Context Protocol Streamable HTTP transport specification",
+      "numResults": 5,
+      "minResults": 1,
+      "expectedAnyDomain": ["modelcontextprotocol.io", "github.com"],
+      "expectedKeywords": ["streamable"]
+    },
+    {
+      "id": "dev-docs-openai-responses",
+      "category": "developer-docs",
+      "mode": "search",
+      "query": "OpenAI Responses API structured outputs json_schema documentation",
+      "numResults": 5,
+      "minResults": 1,
+      "expectedAnyDomain": ["openai.com", "platform.openai.com"],
+      "expectedKeywords": ["responses"]
+    },
+    {
+      "id": "infra-neon-http-sql",
+      "category": "developer-infra",
+      "mode": "search",
+      "query": "Neon Serverless Postgres HTTP SQL serverless driver fetch",
+      "numResults": 5,
+      "minResults": 1,
+      "expectedAnyDomain": ["neon.tech", "neon.com", "github.com"],
+      "expectedKeywords": ["neon"]
+    },
+    {
+      "id": "b2b-signal-stripe-metering",
+      "category": "b2b-product-research",
+      "mode": "search",
+      "query": "Stripe Billing usage-based metering API documentation",
+      "numResults": 5,
+      "minResults": 1,
+      "expectedAnyDomain": ["stripe.com", "docs.stripe.com"],
+      "expectedKeywords": ["stripe"]
+    },
+    {
+      "id": "research-transformer-paper",
+      "category": "academic-primary-source",
+      "mode": "search",
+      "query": "Attention Is All You Need Vaswani transformer paper arxiv",
+      "numResults": 5,
+      "minResults": 1,
+      "expectedAnyDomain": ["arxiv.org"],
+      "expectedKeywords": ["attention"]
+    },
+    {
+      "id": "oss-supply-chain-scorecard",
+      "category": "security-docs",
+      "mode": "search",
+      "query": "OpenSSF Scorecard GitHub Action supply chain security",
+      "numResults": 5,
+      "minResults": 1,
+      "expectedAnyDomain": ["github.com", "openssf.org", "scorecard.dev"],
+      "expectedKeywords": ["scorecard"]
+    },
+    {
+      "id": "capability-temporal-snapshot",
+      "category": "temporal-snapshot",
+      "mode": "snapshot",
+      "query": "Exa AI search engine",
+      "numResults": 3,
+      "snapshotDaysAgo": 21,
+      "minResults": 1,
+      "expectedAnyDomain": ["exa.ai"]
+    },
+    {
+      "id": "capability-typed-decisions",
+      "category": "structured-qualification",
+      "mode": "decide",
+      "query": "Stripe",
+      "domain": "stripe.com",
+      "numResults": 6,
+      "minResults": 1,
+      "expectedAnyDomain": ["stripe.com"],
+      "expectedDecisions": {
+        "operating_status": { "choice": "operating" },
+        "is_b2b": { "minNoul": 0.7 }
+      }
+    }
+  ]
+}
