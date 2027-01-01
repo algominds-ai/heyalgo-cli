@@ -53,11 +53,11 @@ npx --yes github:algominds-ai/heyalgo-cli bench --judge openai --model gpt-4.1-m
 
 Latest verified live run ([full per-case breakdown and disclosure in `evals/SEARCH-BENCHMARK.md`](./evals/SEARCH-BENCHMARK.md)):
 
-| Provider | Core Search Pass | Domain Hit | Avg Excerpt | Latency (p50 / p95) | LLM Judge (`gpt-4.1-mini`) | Native Snapshot (`as_of`) & Decisions |
+| Provider | Core Search Pass | Domain Hit | Avg Excerpt | Core Latency (p50 / p95) | Core LLM Judge (`gpt-4.1-mini`) | Native Snapshot (`as_of`) & Decisions |
 |---|---:|---:|---:|---:|---:|---|
-| **Exa** | 6/6 (100%) | 100% | 1,175 chars | `539ms` / `1171ms` | 89.3/100 | **Yes (2/2 native)** |
-| **Serper (Google SERP)** | 6/6 (100%) | 100% | 149 chars | `733ms` / `1010ms` | 91.0/100 | No (`unsupported`) |
-| **Firecrawl Search** | 6/6 (100%) | 100% | 3,032 chars | `400ms` / `878ms` | 92.0/100 | No (`unsupported`) |
+| **Exa** | 6/6 (100%) | 100% | 1,079 chars | `432ms` / `870ms` | **91.0/100** | **Yes (2/2 native)** |
+| **Serper (Google SERP)** | 6/6 (100%) | 100% | 151 chars | `921ms` / `2606ms` | 89.8/100 | No (`unsupported`) |
+| **Firecrawl Search** | 6/6 (100%) | 100% | 1,916 chars | `306ms` / `631ms` | 90.7/100 | No (`unsupported`) |
 
 Run `heyalgo bench` on pull requests via our reusable GitHub Action (`action.yml`) with `mode: bench`:
 

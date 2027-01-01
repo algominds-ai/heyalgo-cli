@@ -35,7 +35,7 @@ inputs:
     required: false
     default: ""
   persist:
-    description: "Optional persistence target: neon"
+    description: "Optional persistence target (eval mode only): neon"
     required: false
     default: ""
   markdown:
@@ -99,6 +99,9 @@ runs:
         if [ "$mode" = "bench" ]; then
           args=(bench)
           if [ -n "$INPUT_PROVIDERS" ]; then args+=("--providers=$INPUT_PROVIDERS"); fi
+          if [ -n "$INPUT_PERSIST" ]; then
+            echo "::warning::Input 'persist' is only supported when mode='eval' and is ignored in mode='bench'."
+          fi
         elif [ "$mode" = "eval" ]; then
           args=(exa eval)
           if [ -n "$INPUT_PERSIST" ]; then args+=("--persist=$INPUT_PERSIST"); fi

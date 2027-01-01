@@ -292,44 +292,73 @@ export function writeWorkspaceReportFile(workspaceDir, rawPath, content) {
 
 export function renderBenchMarkdown(report, { generatedAt = new Date().toISOString() } = {}) {
   const providers = Array.isArray(report?.providers) ? report.providers : [];
-  const hasJudge = providers.some((p) => p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) || Boolean(report?.judge);
+  const hasJudge =
+    providers.some(
+      (p) =>
+        (p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) ||
+        (p.judgeExpectedCount ?? 0) > 0 ||
+        (p.judgeFailedCount ?? 0) > 0,
+    ) || Boolean(report?.judge);
   const judgeLabel = report?.judge
     ? `${report.judge.provider}/${report.judge.model}${report.judge.api ? ` via ${report.judge.api}` : ""}`
     : null;
+  const capChars = report?.excerptNormalizationCapChars ?? 2000;
 
   const lines = [
     `# ${escapeMdCell(report?.suite || "AI Agent Search API Benchmark")}`,
     "",
     `Generated: \`${escapeMdInlineCode(generatedAt)}\`${judgeLabel ? ` · LLM Judge: \`${escapeMdInlineCode(judgeLabel)}\`` : ""}`,
     "",
-    "> **Methodology & Disclosure:** Zero-dependency reproducible run via `heyalgo-cli`. Every provider receives identical core search queries and deterministic domain/keyword assertions. Capability cases (date-pinned Snapshot search and typed probabilistic Decisions) are scored separately from Core Web Search pass rate so providers without those native APIs are marked `unsupported` rather than penalized. Algominds participates in Exa for Open Source (receiving free monthly Exa API credits); every number below is measured live and reproducible with your own BYOK keys.",
+    `> **Methodology & Disclosure:** Zero-dependency reproducible run via \`heyalgo-cli\`. All head-to-head metrics (Core Search Pass, Domain Hit, Avg Excerpt, p50/p95 Latency, and Core LLM Judge) are aggregated strictly over identical core web search queries, truncated to each case's \`numResults\` and normalized to a shared ${capChars}-character excerpt cap per result. Capability checks (date-pinned Snapshot \`as_of\` and typed Decisions) are reported separately so providers without those native APIs are marked \`unsupported\` rather than penalized. Algominds participates in Exa for Open Source (receiving free monthly Exa API credits); every number below is measured live and reproducible with your own BYOK keys.`,
     "",
-    "## Head-to-Head Summary",
+    "## Head-to-Head Core Search Summary",
     "",
     hasJudge
-      ? "| Provider | Core Search Pass | Domain Hit | Avg Excerpt | Latency (p50 / p95) | LLM Judge | Native Capabilities (Snapshot / Decisions) |"
-      : "| Provider | Core Search Pass | Domain Hit | Avg Excerpt | Latency (p50 / p95) | Native Capabilities (Snapshot / Decisions) |",
+      ? "| Provider | Core Search Pass | Domain Hit | Avg Excerpt | Core Latency (p50 / p95) | Core LLM Judge | Native Capabilities (Snapshot / Decisions) |"
+      : "| Provider | Core Search Pass | Domain Hit | Avg Excerpt | Core Latency (p50 / p95) | Native Capabilities (Snapshot / Decisions) |",
     hasJudge
       ? "|---|---|---|---|---|---|---|"
       : "|---|---|---|---|---|---|",
   ];
 
   for (const p of providers) {
-    const corePct = Math.round((p.corePassRate ?? 0) * 100);
-    const domainStr = p.domainHitRate !== null && p.domainHitRate !== undefined
-      ? `${Math.round(p.domainHitRate * 100)}%`
-      : "n/a";
-    const excerptStr = `${p.avgExcerptChars ?? 0} chars`;
-    const latStr = `\`${p.p50LatencyMs ?? 0}ms\` / \`${p.p95LatencyMs ?? 0}ms\``;
-    const capStr = `${p.capabilities?.snapshot ? "Snapshot: Yes" : "Snapshot: No"} · ${p.capabilities?.decisions ? "Decisions: Yes" : "Decisions: No"}${p.capabilityTotal ? ` (${p.capabilityPassed}/${p.capabilityTotal})` : ""}`;
+    const coreStr =
+      p.coreTotal > 0 && p.corePassRate !== null
+        ? `**${p.corePassed}/${p.coreTotal} (${Math.round(p.corePassRate * 100)}%)**`
+        : "n/a (0 core cases)";
+    const domainStr =
+      p.domainHitRate !== null && p.domainHitRate !== undefined
+        ? `${Math.round(p.domainHitRate * 100)}%`
+        : "n/a";
+    const excerptStr = p.coreTotal > 0 ? `${p.avgExcerptChars ?? 0} chars` : "n/a";
+    const latStr =
+      p.p50LatencyMs !== null && p.p50LatencyMs !== undefined
+        ? `\`${p.p50LatencyMs}ms\` / \`${p.p95LatencyMs ?? p.p50LatencyMs}ms\``
+        : "n/a";
+    const capDetail =
+      (p.capabilityEvaluated ?? 0) > 0
+        ? ` (${p.capabilityPassed}/${p.capabilityEvaluated} passed)`
+        : (p.capabilityUnsupported ?? 0) > 0
+          ? " (unsupported)"
+          : "";
+    const capStr = `${p.capabilities?.snapshot ? "Snapshot: Yes" : "Snapshot: No"} · ${p.capabilities?.decisions ? "Decisions: Yes" : "Decisions: No"}${capDetail}`;
     if (hasJudge) {
-      const judgeStr = p.avgJudgeScore !== null && p.avgJudgeScore !== undefined ? `**${p.avgJudgeScore}/100**` : "n/a";
+      let judgeStr = "n/a";
+      if ((p.judgeFailedCount ?? 0) > 0 && (p.avgJudgeScore === null || p.avgJudgeScore === undefined)) {
+        judgeStr = `**FAILED** (0/${p.coreJudgeExpected ?? p.judgeExpectedCount ?? 0})`;
+      } else if (p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) {
+        const subset =
+          (p.coreJudgeExpected ?? 0) > 0 && (p.coreJudgeGraded ?? 0) !== p.coreJudgeExpected
+            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}, ${p.judgeFailedCount} err)`
+            : "";
+        judgeStr = `**${p.avgJudgeScore}/100**${subset}`;
+      }
       lines.push(
-        `| **${escapeMdCell(p.label)}** | **${p.corePassed}/${p.coreTotal} (${corePct}%)** | ${domainStr} | ${excerptStr} | ${latStr} | ${judgeStr} | ${escapeMdCell(capStr)} |`,
+        `| **${escapeMdCell(p.label)}** | ${coreStr} | ${domainStr} | ${excerptStr} | ${latStr} | ${judgeStr} | ${escapeMdCell(capStr)} |`,
       );
     } else {
       lines.push(
-        `| **${escapeMdCell(p.label)}** | **${p.corePassed}/${p.coreTotal} (${corePct}%)** | ${domainStr} | ${excerptStr} | ${latStr} | ${escapeMdCell(capStr)} |`,
+        `| **${escapeMdCell(p.label)}** | ${coreStr} | ${domainStr} | ${excerptStr} | ${latStr} | ${escapeMdCell(capStr)} |`,
       );
     }
   }
@@ -363,11 +392,13 @@ export function renderBenchMarkdown(report, { generatedAt = new Date().toISOStri
           cells.push("unsupported");
         } else {
           const badge = c.passed ? "PASS" : "FAIL";
-          const judgeBit =
-            c.judge && typeof c.judge.overall === "number" && Number.isFinite(c.judge.overall)
+          const latBit = c.latencyMs !== null && c.latencyMs !== undefined ? `${c.latencyMs}ms` : "err";
+          const judgeBit = c.judge?.error
+            ? ", judge err"
+            : c.judge && typeof c.judge.overall === "number" && Number.isFinite(c.judge.overall)
               ? `, ${c.judge.overall}/100`
               : "";
-          cells.push(`**${badge}** (${c.latencyMs}ms, ${c.resultCount} res${judgeBit})`);
+          cells.push(`**${badge}** (${latBit}, ${c.resultCount} res${judgeBit})`);
         }
       }
       lines.push(`| ${cells.join(" | ")} |`);
@@ -393,17 +424,37 @@ export function renderBenchHtml(report, { generatedAt = new Date().toISOString()
   const providers = Array.isArray(report?.providers) ? report.providers : [];
   const summaryRows = providers
     .map((p) => {
-      const corePct = Math.round((p.corePassRate ?? 0) * 100);
-      const judgeText = p.avgJudgeScore !== null && p.avgJudgeScore !== undefined ? `${p.avgJudgeScore}/100` : "n/a";
-      const domainText = p.domainHitRate !== null && p.domainHitRate !== undefined ? `${Math.round(p.domainHitRate * 100)}%` : "n/a";
+      const hasCore = (p.coreTotal ?? 0) > 0 && p.corePassRate !== null;
+      const coreClass = !hasCore ? "muted" : p.corePassed === p.coreTotal ? "ok" : "fail";
+      const coreText = hasCore ? `${p.corePassed}/${p.coreTotal} (${Math.round(p.corePassRate * 100)}%)` : "n/a";
+      let judgeText = "n/a";
+      if ((p.judgeFailedCount ?? 0) > 0 && (p.avgJudgeScore === null || p.avgJudgeScore === undefined)) {
+        judgeText = `FAILED (0/${p.coreJudgeExpected ?? p.judgeExpectedCount ?? 0})`;
+      } else if (p.avgJudgeScore !== null && p.avgJudgeScore !== undefined) {
+        const subset =
+          (p.coreJudgeExpected ?? 0) > 0 && (p.coreJudgeGraded ?? 0) !== p.coreJudgeExpected
+            ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}, ${p.judgeFailedCount} err)`
+            : "";
+        judgeText = `${p.avgJudgeScore}/100${subset}`;
+      }
+      const domainText =
+        p.domainHitRate !== null && p.domainHitRate !== undefined ? `${Math.round(p.domainHitRate * 100)}%` : "n/a";
+      const latText =
+        p.p50LatencyMs !== null && p.p50LatencyMs !== undefined
+          ? `${p.p50LatencyMs}ms / ${p.p95LatencyMs ?? p.p50LatencyMs}ms`
+          : "n/a";
+      const capText =
+        (p.capabilityEvaluated ?? 0) > 0
+          ? `${p.capabilityPassed}/${p.capabilityEvaluated} (${p.capabilities?.snapshot ? "Snapshot" : ""}${p.capabilities?.decisions ? " + Decisions" : ""})`
+          : "unsupported";
       return `<tr>
         <td><strong>${escapeHtml(p.label)}</strong></td>
-        <td><span class="pill ${p.failed === 0 ? "ok" : "fail"}">${escapeHtml(`${p.corePassed}/${p.coreTotal} (${corePct}%)`)}</span></td>
+        <td><span class="pill ${coreClass}">${escapeHtml(coreText)}</span></td>
         <td>${escapeHtml(domainText)}</td>
-        <td>${escapeHtml(`${p.avgExcerptChars ?? 0} chars`)}</td>
-        <td><code>${escapeHtml(`${p.p50LatencyMs ?? 0}ms / ${p.p95LatencyMs ?? 0}ms`)}</code></td>
+        <td>${escapeHtml(hasCore ? `${p.avgExcerptChars ?? 0} chars` : "n/a")}</td>
+        <td><code>${escapeHtml(latText)}</code></td>
         <td>${escapeHtml(judgeText)}</td>
-        <td>${escapeHtml(`${p.capabilities?.snapshot ? "Snapshot" : "-"}${p.capabilities?.decisions ? " + Decisions" : ""}`)}</td>
+        <td>${escapeHtml(capText)}</td>
       </tr>`;
     })
     .join("\n");
@@ -419,11 +470,13 @@ export function renderBenchHtml(report, { generatedAt = new Date().toISOString()
                 if (!c || c.status === "unsupported") {
                   return `<td><span class="pill muted">unsupported</span></td>`;
                 }
-                const judgeBit =
-                  c.judge && typeof c.judge.overall === "number" && Number.isFinite(c.judge.overall)
+                const latPart = c.latencyMs !== null && c.latencyMs !== undefined ? `${c.latencyMs}ms` : "err";
+                const judgeBit = c.judge?.error
+                  ? " · judge err"
+                  : c.judge && typeof c.judge.overall === "number" && Number.isFinite(c.judge.overall)
                     ? ` · ${c.judge.overall}/100`
                     : "";
-                return `<td><span class="pill ${c.passed ? "ok" : "fail"}">${c.passed ? "PASS" : "FAIL"}</span> <span class="sub">${escapeHtml(`${c.latencyMs}ms · ${c.resultCount} res${judgeBit}`)}</span></td>`;
+                return `<td><span class="pill ${c.passed ? "ok" : "fail"}">${c.passed ? "PASS" : "FAIL"}</span> <span class="sub">${escapeHtml(`${latPart} · ${c.resultCount} res${judgeBit}`)}</span></td>`;
               })
               .join("");
             return `<tr><td><code>${escapeHtml(refCase.id)}</code></td><td><code>${escapeHtml(refCase.mode)}</code></td>${cells}</tr>`;
@@ -457,9 +510,9 @@ export function renderBenchHtml(report, { generatedAt = new Date().toISOString()
   <main>
     <div class="card">
       <h1 style="margin:0 0 6px;font-size:1.4rem">${escapeHtml(report?.suite || "AI Agent Search API Benchmark")}</h1>
-      <div class="sub">Generated ${escapeHtml(generatedAt)} · Zero-dependency multi-provider benchmark by <code>heyalgo-cli</code></div>
+      <div class="sub">Generated ${escapeHtml(generatedAt)} · Zero-dependency multi-provider benchmark by <code>heyalgo-cli</code> (core search metrics computed strictly over identical queries)</div>
       <table>
-        <thead><tr><th>Provider</th><th>Core Search</th><th>Domain Hit</th><th>Avg Excerpt</th><th>p50 / p95</th><th>Judge</th><th>Capabilities</th></tr></thead>
+        <thead><tr><th>Provider</th><th>Core Search</th><th>Domain Hit</th><th>Avg Excerpt</th><th>Core p50 / p95</th><th>Core Judge</th><th>Capabilities</th></tr></thead>
         <tbody>${summaryRows}</tbody>
       </table>
     </div>

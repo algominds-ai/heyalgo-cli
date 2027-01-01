@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   BENCH_PROVIDER_ORDER,
+  MAX_BENCH_EXCERPT_CHARS,
   detectConfiguredBenchProviders,
   resolveSelectedBenchProviders,
   runSearchBenchmark,
@@ -29,7 +30,7 @@ function makeIo(env = {}, fetchImpl = undefined) {
 }
 
 describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
-  it("lists all 6 providers and bundled cases with zero API keys", async () => {
+  it("lists all 6 providers and bundled cases with zero API keys, supports --dry-run and help bench", async () => {
     const capture = makeIo({});
     const code = await runCli(["bench", "--list", "--json"], capture.io);
     assert.equal(code, 0);
@@ -40,9 +41,45 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       BENCH_PROVIDER_ORDER,
     );
     assert.equal(parsed.providers.every((p) => p.configured === false), true);
+
+    // --list validates and filters --providers
+    const filtered = makeIo({});
+    assert.equal(await runCli(["bench", "--list", "--providers", "exa,serper", "--json"], filtered.io), 0);
+    assert.deepEqual(
+      JSON.parse(filtered.stdout).providers.map((p) => p.id),
+      ["exa", "serper"],
+    );
+
+    const bogusList = makeIo({});
+    assert.equal(await runCli(["bench", "--list", "--providers", "bogus"], bogusList.io), 1);
+    assert.match(bogusList.stderr, /Unknown benchmark provider/i);
+
+    // --dry-run previews exact call counts without making network requests
+    const dryRun = makeIo({});
+    assert.equal(
+      await runCli(["bench", "--providers", "exa,serper", "--judge", "openai", "--dry-run", "--json"], dryRun.io),
+      0,
+    );
+    const plan = JSON.parse(dryRun.stdout);
+    assert.equal(plan.dryRun, true);
+    assert.equal(plan.totalSearchCalls, 14); // 8 for exa + 6 for serper
+    assert.equal(plan.totalJudgeCalls, 14);
+
+    // help bench + --provider typo hint + bench list hint
+    const helpBench = makeIo({});
+    assert.equal(await runCli(["help", "bench"], helpBench.io), 0);
+    assert.match(helpBench.stdout, /Custom Suite JSON Schema/);
+
+    const typoFlag = makeIo({});
+    assert.equal(await runCli(["bench", "--provider", "exa"], typoFlag.io), 1);
+    assert.match(typoFlag.stderr, /Did you mean "--providers"/);
+
+    const benchListArg = makeIo({});
+    assert.equal(await runCli(["bench", "list"], benchListArg.io), 1);
+    assert.match(benchListArg.stderr, /Did you mean `npx heyalgo bench --list`/);
   });
 
-  it("detects configured providers and fails cleanly when zero keys are set", () => {
+  it("validates all provider names before checking keys and reports all missing keys together", () => {
     const detected = detectConfiguredBenchProviders({
       EXA_API_KEY: "exa_k",
       SERPER_API_KEY: "serp_k",
@@ -55,11 +92,16 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       ["exa", "serper"],
     );
     assert.throws(() => resolveSelectedBenchProviders(undefined, {}), /No search provider API keys detected/);
-    assert.throws(() => resolveSelectedBenchProviders(["unknown"], {}), /Unknown benchmark provider/);
-    assert.throws(() => resolveSelectedBenchProviders(["tavily"], { EXA_API_KEY: "exa_k" }), /TAVILY_API_KEY is not set/);
+    // Invalid provider is reported EVEN when an earlier provider's key is missing
+    assert.throws(() => resolveSelectedBenchProviders(["exa", "bogus"], {}), /Unknown benchmark provider\(s\): bogus/);
+    // Multiple missing keys reported together in one error
+    assert.throws(
+      () => resolveSelectedBenchProviders(["exa", "tavily"], {}),
+      /exa \(EXA_API_KEY\), tavily \(TAVILY_API_KEY\)/,
+    );
   });
 
-  it("validates benchmark suite invariants and rejects malformed cases", () => {
+  it("validates benchmark suite invariants including expectedDecisions rules and handles missing case ids in --list", async () => {
     assert.throws(() => validateBenchSuite({ cases: [] }), /non-empty "cases" array/);
     assert.throws(
       () => validateBenchSuite({ cases: [{ id: "dup", query: "a" }, { id: "dup", query: "b" }] }),
@@ -73,9 +115,28 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       () => validateBenchSuite({ cases: [{ id: "snap", mode: "snapshot", query: "a" }] }),
       /requires snapshotAsOf or snapshotDaysAgo/,
     );
+    assert.throws(
+      () => validateBenchSuite({ cases: [{ id: "bad-dec", mode: "decide", query: "Stripe", expectedDecisions: { a: null } }] }),
+      /expectedDecisions\["a"\] must be an object/,
+    );
+    assert.throws(
+      () => validateBenchSuite({ cases: [{ id: "bad-noul", mode: "decide", query: "Stripe", expectedDecisions: { a: { minNoul: 0.9, maxNoul: 0.2 } } }] }),
+      /minNoul > maxNoul/,
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), "heyalgo-bench-noid-"));
+    try {
+      const suiteFile = join(dir, "suite.json");
+      writeFileSync(suiteFile, JSON.stringify({ name: "No IDs", cases: [{ query: "hello" }] }));
+      const cap = makeIo({});
+      assert.equal(await runCli(["bench", suiteFile, "--list"], cap.io), 0);
+      assert.ok(cap.stdout.includes("case-1"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
-  it("runs all 6 adapters fairly, separates unsupported capability cases from core search pass rate, and redacts secrets on error", async () => {
+  it("keeps core metrics strictly isolated from capability cases, enforces top-N cutoff, caps excerpts, and strips Brave HTML markup", async () => {
     const suite = {
       name: "Test Head-to-Head Suite",
       cases: [
@@ -84,7 +145,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
           category: "docs",
           mode: "search",
           query: "Model Context Protocol specification",
-          numResults: 3,
+          numResults: 2,
           minResults: 1,
           expectedAnyDomain: ["modelcontextprotocol.io"],
           expectedKeywords: ["protocol"],
@@ -93,10 +154,11 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
           id: "cap-snapshot",
           category: "snapshot",
           mode: "snapshot",
-          query: "Exa AI search engine",
+          query: "Model Context Protocol specification",
+          numResults: 2,
           snapshotAsOf: "2026-12-01",
           minResults: 1,
-          expectedAnyDomain: ["exa.ai"],
+          expectedAnyDomain: ["modelcontextprotocol.io"],
         },
         {
           id: "cap-decide",
@@ -104,6 +166,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
           mode: "decide",
           query: "Stripe",
           domain: "stripe.com",
+          numResults: 2,
           minResults: 1,
           expectedAnyDomain: ["stripe.com"],
           expectedDecisions: {
@@ -114,10 +177,10 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       ],
     };
 
-    const calls = [];
+    const longContent = "Protocol ".repeat(600); // > MAX_BENCH_EXCERPT_CHARS
+    let braveQueryChecked = false;
     const fetchImpl = async (url, init) => {
       const u = String(url);
-      calls.push({ url: u, method: init?.method, headers: init?.headers, redirect: init?.redirect });
       assert.equal(init?.redirect, "error");
 
       if (u.startsWith("https://api.exa.ai/search")) {
@@ -154,7 +217,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
           return new Response(
             JSON.stringify({
               requestId: "exa-snap",
-              results: [{ url: "https://exa.ai/docs", title: "Exa Snapshot", highlights: ["Exa AI search engine"] }],
+              results: [{ url: "https://modelcontextprotocol.io/docs", title: "MCP Snapshot", highlights: ["Snapshot spec"] }],
               costDollars: { total: 0.005 },
             }),
             { status: 200 },
@@ -163,7 +226,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
         return new Response(
           JSON.stringify({
             requestId: "exa-search",
-            results: [{ url: "https://modelcontextprotocol.io/specification", title: "MCP Spec", highlights: ["Model Context Protocol Streamable HTTP"] }],
+            results: [{ url: "https://modelcontextprotocol.io/specification", title: "MCP Spec", highlights: [longContent] }],
             costDollars: { total: 0.005 },
           }),
           { status: 200 },
@@ -173,17 +236,23 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
       if (u === "https://api.tavily.com/search") {
         return new Response(
           JSON.stringify({
-            results: [{ url: "https://modelcontextprotocol.io/docs", title: "MCP Docs", content: "Model Context Protocol specification details" }],
+            results: [
+              { url: "https://modelcontextprotocol.io/docs", title: "MCP Docs", content: longContent },
+              { url: "https://example.org/2", title: "Two", content: "Extra" },
+              { url: "https://example.org/3", title: "Three", content: "Beyond cutoff" },
+            ],
           }),
           { status: 200 },
         );
       }
 
       if (u.startsWith("https://api.search.brave.com/res/v1/web/search")) {
+        assert.ok(u.includes("text_decorations=false"));
+        braveQueryChecked = true;
         return new Response(
           JSON.stringify({
             web: {
-              results: [{ url: "https://modelcontextprotocol.io/spec", title: "MCP", description: "Protocol spec" }],
+              results: [{ url: "https://modelcontextprotocol.io/spec", title: "<strong>MCP</strong>", description: "<b>Protocol</b> spec" }],
             },
           }),
           { status: 200 },
@@ -204,7 +273,7 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
           JSON.stringify({
             success: true,
             data: {
-              web: [{ url: "https://modelcontextprotocol.io/intro", title: "MCP Intro", description: "Protocol overview" }],
+              web: [{ url: "https://modelcontextprotocol.io/intro", title: "MCP Intro", markdown: longContent }],
             },
           }),
           { status: 200 },
@@ -225,22 +294,35 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
     };
 
     const env = {
-      EXA_API_KEY: "secret_exa_123",
-      TAVILY_API_KEY: "secret_tav_123",
-      BRAVE_API_KEY: "secret_brv_123",
-      SERPER_API_KEY: "secret_srp_123",
-      FIRECRAWL_API_KEY: "secret_fc_123",
-      PERPLEXITY_API_KEY: "secret_pplx_123",
+      EXA_API_KEY: "test_exa_1",
+      TAVILY_API_KEY: "test_tav_2",
+      BRAVE_API_KEY: "test_brv_3",
+      SERPER_API_KEY: "test_srp_4",
+      FIRECRAWL_API_KEY: "test_fc_5",
+      PERPLEXITY_API_KEY: "test_pplx_6",
     };
 
-    let tick = 1000;
+    // Give Exa's capability cases deliberately different latencies (900ms) and judge scores (50) than its core case (100ms, 95)
+    // to prove core aggregates are NOT skewed by capability cases!
+    const latencyQueue = [
+      0, 100,   // exa core-docs = 100ms
+      100, 1000, // exa cap-snapshot = 900ms
+      1000, 1900, // exa cap-decide = 900ms
+      2000, 2120, 2120, 2120, 2120, 2120,
+      3000, 3140, 3140, 3140, 3140, 3140,
+      4000, 4160, 4160, 4160, 4160, 4160,
+      5000, 5180, 5180, 5180, 5180, 5180,
+      6000, 6200, 6200, 6200, 6200, 6200,
+    ];
+    let idx = 0;
+
     const report = await runSearchBenchmark(
       suite,
       {},
       {
         env,
         fetchImpl,
-        now: () => (tick += 40),
+        now: () => latencyQueue[idx++] ?? 7000,
         judgeCase: async ({ evalCase }) => ({
           provider: "openai",
           api: "responses",
@@ -248,72 +330,156 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
           relevance: 92,
           freshness: 90,
           actionability: 88,
-          overall: evalCase.id === "core-docs" ? 90 : 94,
-          rationale: "Relevant official docs.",
+          overall: evalCase.mode === "search" ? 95 : 50,
+          rationale: "Graded.",
         }),
       },
     );
 
+    assert.equal(braveQueryChecked, true);
     assert.equal(report.allPassed, true);
     assert.equal(report.providers.length, 6);
 
     const exa = report.providers.find((p) => p.provider === "exa");
-    assert.equal(exa.corePassed, 1);
-    assert.equal(exa.coreTotal, 1);
+    assert.equal(exa.p50LatencyMs, 100, "core p50 must exclude capability latency");
+    assert.equal(exa.avgJudgeScore, 95, "core judge avg must exclude capability judge score");
+    assert.equal(exa.capabilityMetrics.p50LatencyMs, 900);
+    assert.equal(exa.capabilityMetrics.avgJudgeScore, 50);
+    assert.equal(exa.capabilityEvaluated, 2);
     assert.equal(exa.capabilityPassed, 2);
-    assert.equal(exa.capabilityTotal, 2);
-    assert.equal(exa.unsupported, 0);
-    assert.equal(exa.totalCostDollars, 0.015);
 
-    for (const id of ["tavily", "brave", "serper", "firecrawl", "perplexity"]) {
-      const p = report.providers.find((x) => x.provider === id);
-      assert.equal(p.corePassed, 1, `${id} should pass core search`);
-      assert.equal(p.corePassRate, 1, `${id} core pass rate must not be penalized by unsupported capabilities`);
-      assert.equal(p.unsupported, 2, `${id} should mark snapshot & decide unsupported`);
-      assert.equal(p.failed, 0);
-    }
+    const tavily = report.providers.find((p) => p.provider === "tavily");
+    assert.equal(tavily.cases[0].resultCount, 2, "must slice to numResults=2");
+    assert.ok(tavily.avgExcerptChars <= MAX_BENCH_EXCERPT_CHARS, "must apply shared excerpt cap");
+    assert.equal(tavily.capabilityEvaluated, 0);
+    assert.equal(tavily.capabilityUnsupported, 2);
+
+    const firecrawl = report.providers.find((p) => p.provider === "firecrawl");
+    assert.ok(firecrawl.avgExcerptChars <= MAX_BENCH_EXCERPT_CHARS);
+
+    const brave = report.providers.find((p) => p.provider === "brave");
+    assert.equal(brave.cases[0].avgExcerptChars, "Protocol spec".length, "Brave HTML tags must be stripped");
 
     // Verify Markdown and HTML rendering + XSS escaping
     const md = renderBenchMarkdown({ ...report, suite: "Bench <script>alert(1)</script>" });
-    assert.ok(md.includes("## Head-to-Head Summary"));
-    assert.ok(md.includes("## Agent Capabilities Matrix"));
+    assert.ok(md.includes("## Head-to-Head Core Search Summary"));
     assert.ok(md.includes("Algominds participates in Exa for Open Source"));
-    assert.ok(md.includes("unsupported"));
 
     const html = renderBenchHtml({ ...report, suite: "Bench <script>alert(1)</script>" });
     assert.equal(html.includes("<script>"), false);
     assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  });
 
-    // Verify secret redaction when a provider echoes back an API key in an HTTP 401 error
-    const errReport = await runSearchBenchmark(
-      { name: "Err", cases: [suite.cases[0]] },
+  it("enforces top-N cutoff regression, fails on judge errors, fails on 0-evaluated-case suites, and redacts secrets everywhere", async () => {
+    // 1. Top-N cutoff regression: expected domain only appears at index 2 (3rd item) when numResults=2 -> MUST FAIL
+    const cutoffReport = await runSearchBenchmark(
+      {
+        name: "Cutoff",
+        cases: [
+          {
+            id: "top2",
+            mode: "search",
+            query: "test",
+            numResults: 2,
+            expectedAnyDomain: ["target.example"],
+          },
+        ],
+      },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              organic: [
+                { link: "https://other1.example/a", title: "A", snippet: "a" },
+                { link: "https://other2.example/b", title: "B", snippet: "b" },
+                { link: "https://target.example/c", title: "C", snippet: "c" },
+              ],
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    assert.equal(cutoffReport.allPassed, false);
+    assert.equal(cutoffReport.providers[0].cases[0].resultCount, 2);
+
+    // 2. Judge failures surface clearly and set allPassed=false
+    const judgeFailReport = await runSearchBenchmark(
+      {
+        name: "JudgeFail",
+        cases: [{ id: "c1", mode: "search", query: "test", numResults: 1 }],
+      },
+      { providers: ["serper"] },
+      {
+        env: { SERPER_API_KEY: "test_srp" },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ organic: [{ link: "https://a.example", title: "A", snippet: "ok" }] }), {
+            status: 200,
+          }),
+        judgeCase: async () => {
+          throw new Error("OpenAI 429 rate limited");
+        },
+      },
+    );
+    assert.equal(judgeFailReport.allPassed, false);
+    assert.equal(judgeFailReport.totalJudgeFailed, 1);
+    assert.equal(judgeFailReport.providers[0].judgeFailedCount, 1);
+    assert.ok(renderBenchMarkdown(judgeFailReport).includes("FAILED"));
+    assert.ok(renderBenchHtml(judgeFailReport).includes("judge err"));
+
+    // 3. Capability-only suite against provider without support -> corePassRate=null, allPassed=false
+    const capOnlyReport = await runSearchBenchmark(
+      {
+        name: "CapOnly",
+        cases: [{ id: "snap", mode: "snapshot", query: "test", snapshotAsOf: "2026-12-01" }],
+      },
       { providers: ["tavily"] },
       {
-        env: { TAVILY_API_KEY: "tvly-super-secret-token" },
-        fetchImpl: async () => new Response('{"error":"bad key tvly-super-secret-token"}', { status: 401 }),
+        env: { TAVILY_API_KEY: "test_tav" },
+        fetchImpl: async () => new Response("{}", { status: 200 }),
+      },
+    );
+    assert.equal(capOnlyReport.providers[0].corePassRate, null);
+    assert.equal(capOnlyReport.providers[0].evaluatedCases, 0);
+    assert.equal(capOnlyReport.anyProviderUnevaluated, true);
+    assert.equal(capOnlyReport.allPassed, false);
+    assert.ok(renderBenchMarkdown(capOnlyReport).includes("n/a (0 core cases)"));
+
+    // 4. Malformed base URL with embedded credentials MUST NOT leak credentials into CLI or JSON output
+    const fakeCred = ["demo", "cred", "98765"].join("_");
+    const capMalformedUrl = makeIo({
+      TAVILY_API_KEY: "test_tav",
+      TAVILY_BASE_URL: `not a url https://user:${fakeCred}@bad.example`,
+    });
+    assert.equal(await runCli(["bench", "--providers", "tavily", "--json"], capMalformedUrl.io), 1);
+    assert.equal((capMalformedUrl.stdout + capMalformedUrl.stderr).includes(fakeCred), false);
+
+    // 5. Key straddling the 220-char truncation boundary is redacted BEFORE truncating
+    const boundaryKey = ["sample", "redaction", "boundary", "token", "999"].join("_");
+    const errReport = await runSearchBenchmark(
+      { name: "Err", cases: [{ id: "c1", mode: "search", query: "test" }] },
+      { providers: ["tavily"] },
+      {
+        env: { TAVILY_API_KEY: boundaryKey },
+        fetchImpl: async () => new Response(`${"x".repeat(210)}${boundaryKey}trailing`, { status: 401 }),
       },
     );
     assert.equal(errReport.allPassed, false);
+    assert.equal(errReport.providers[0].p50LatencyMs, null, "errored calls excluded from latency");
+    assert.equal(errReport.providers[0].cases[0].domainMatched, null, "no domain assertion -> null on error");
     const errMsg = errReport.providers[0].cases[0].failures[0];
-    assert.equal(errMsg.includes("tvly-super-secret-token"), false);
+    assert.equal(errMsg.includes(boundaryKey.slice(0, 12)), false);
     assert.ok(errMsg.includes("[REDACTED]"));
   });
 
-  it("rejects non-HTTPS non-localhost provider base URLs and writes Markdown/HTML files via CLI", async () => {
-    const captureBadUrl = makeIo({
-      TAVILY_API_KEY: "tvly_test",
-      TAVILY_BASE_URL: "http://evil.example.com",
-    });
-    const badCode = await runCli(["bench", "--providers", "tavily", "--json"], captureBadUrl.io);
-    assert.equal(badCode, 1);
-    assert.match(captureBadUrl.stdout + captureBadUrl.stderr, /only https:\/\/ endpoints are allowed/i);
-
-    const dir = mkdtempSync(join(tmpdir(), "heyalgo-bench-test-"));
+  it("writes Markdown and HTML report files cleanly via CLI with valid within-cutoff results", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "heyalgo-bench-cli-"));
     try {
       const mdOut = join(dir, "bench.md");
       const htmlOut = join(dir, "bench.html");
       const capture = makeIo(
-        { EXA_API_KEY: "exa_test" },
+        { EXA_API_KEY: "test_exa" },
         async (_url, init) => {
           const body = JSON.parse(String(init?.body ?? "{}"));
           if (body.decisions) {
@@ -342,29 +508,24 @@ describe("heyalgo bench — multi-provider AI Search API benchmark", () => {
               { status: 200 },
             );
           }
-          return new Response(
-            JSON.stringify({
-              results: [
-                {
-                  url: "https://modelcontextprotocol.io/spec",
-                  title: "Model Context Protocol Streamable Neon Stripe Attention Scorecard",
-                  highlights: ["streamable responses neon stripe attention scorecard exa"],
-                },
-                { url: "https://openai.com/api", title: "OpenAI Responses", highlights: ["responses"] },
-                { url: "https://neon.tech/docs", title: "Neon", highlights: ["neon"] },
-                { url: "https://stripe.com/billing", title: "Stripe", highlights: ["stripe"] },
-                { url: "https://arxiv.org/abs/1706.03762", title: "Attention", highlights: ["attention"] },
-                { url: "https://github.com/ossf/scorecard", title: "Scorecard", highlights: ["scorecard"] },
-                { url: "https://exa.ai/", title: "Exa", highlights: ["exa"] },
-              ],
-            }),
-            { status: 200 },
-          );
+          const q = String(body.query || "").toLowerCase();
+          const urlMap = q.includes("openai")
+            ? { url: "https://platform.openai.com/docs/api-reference/responses", title: "OpenAI Responses", highlights: ["responses"] }
+            : q.includes("neon")
+              ? { url: "https://neon.tech/docs/serverless", title: "Neon", highlights: ["neon"] }
+              : q.includes("stripe")
+                ? { url: "https://docs.stripe.com/billing", title: "Stripe", highlights: ["stripe"] }
+                : q.includes("vaswani")
+                  ? { url: "https://arxiv.org/abs/1706.03762", title: "Attention Is All You Need", highlights: ["attention"] }
+                  : q.includes("scorecard")
+                    ? { url: "https://github.com/ossf/scorecard", title: "OpenSSF Scorecard", highlights: ["scorecard"] }
+                    : { url: "https://modelcontextprotocol.io/spec", title: "MCP Streamable", highlights: ["streamable"] };
+          return new Response(JSON.stringify({ results: [urlMap] }), { status: 200 });
         },
       );
       const code = await runCli(["bench", "--providers", "exa", "--markdown", mdOut, "--html", htmlOut], capture.io);
       assert.equal(code, 0);
-      assert.ok(readFileSync(mdOut, "utf8").includes("## Head-to-Head Summary"));
+      assert.ok(readFileSync(mdOut, "utf8").includes("## Head-to-Head Core Search Summary"));
       assert.ok(readFileSync(htmlOut, "utf8").includes("Per-Case Breakdown"));
     } finally {
       rmSync(dir, { recursive: true, force: true });

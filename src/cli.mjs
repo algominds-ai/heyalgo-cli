@@ -35,8 +35,12 @@ import {
 } from "./neon.mjs";
 import {
   BENCH_PROVIDER_ORDER,
+  BENCH_PROVIDERS,
+  buildBenchPlan,
   detectConfiguredBenchProviders,
   runSearchBenchmark,
+  validateBenchProviderNames,
+  validateBenchSuite,
 } from "./bench.mjs";
 import { codexDoctor, codexInit } from "./codex.mjs";
 import { INSTALL_HELP, installMcp, renderInstall } from "./install.mjs";
@@ -227,6 +231,7 @@ const BENCH_FLAGS = new Set([
   "html",
   "list",
   "list-providers",
+  "dry-run",
   "json",
   "help",
   "h",
@@ -389,8 +394,12 @@ function assignFlag(flags, key, value) {
 function assertAllowedFlags(flags, allowed, commandLabel) {
   for (const key of Object.keys(flags)) {
     if (!allowed.has(key)) {
+      const hint =
+        key === "provider" && allowed.has("providers")
+          ? ' Did you mean "--providers"?'
+          : "";
       throw new Error(
-        `Unknown or unsupported flag "--${key}" for \`${commandLabel}\`. Run \`${commandLabel} --help\`.`,
+        `Unknown or unsupported flag "--${key}" for \`${commandLabel}\`.${hint} Run \`${commandLabel} --help\`.`,
       );
     }
   }
@@ -506,7 +515,7 @@ Usage:
   npx heyalgo call <tool> [json]     Invoke any HeyAlgo MCP tool directly
   npx heyalgo logout                 Remove stored local credentials
 
-Run \`npx heyalgo exa --help\`, \`signal --help\`, \`codex --help\`, \`stars --help\`, \`cache --help\`, \`db --help\`, \`serve --help\`, or \`install --help\` for details.
+Run \`npx heyalgo bench --help\`, \`exa --help\`, \`signal --help\`, \`codex --help\`, \`stars --help\`, \`cache --help\`, \`db --help\`, \`serve --help\`, or \`install --help\` for details.
 
 Options:
   --json                 Machine-readable JSON output (ideal for AI agents)
@@ -1946,27 +1955,75 @@ async function cmdDb(positional, flags, io) {
 }
 
 function printBenchHelp(out = process.stdout) {
+  const providerList = BENCH_PROVIDER_ORDER.map(
+    (id) => `  ${id.padEnd(11)} ${BENCH_PROVIDERS[id].envVar}`,
+  ).join("\n");
   out.write(`heyalgo bench — Zero-dependency Multi-Provider AI Search API Benchmark
 
 Compare Exa, Tavily, Brave Search, Serper, Firecrawl Search, and Perplexity Search
-head-to-head on latency, domain hit rate, excerpt richness, LLM-as-Judge relevance,
-and native agent capabilities (date-pinned Snapshot & typed Decisions).
+head-to-head on latency, domain hit rate, excerpt richness (normalized to 2,000 chars),
+blind LLM-as-Judge relevance, and native agent capabilities (Snapshot & Decisions).
 
 Usage:
   npx heyalgo bench [suite.json] [options]
-  npx heyalgo bench --list [--json]
+  npx heyalgo bench --list [--providers a,b] [--json]
+  npx heyalgo bench --dry-run [--providers a,b] [--judge openai] [--json]
+
+Examples:
+  # Inspect providers and the bundled 8-case suite with zero API keys
+  npx heyalgo bench --list
+
+  # Preview exact request counts and cost scope before calling paid APIs
+  npx heyalgo bench --providers exa,serper --dry-run
+
+  # Run head-to-head and write Markdown + dark-mode HTML scorecards
+  npx heyalgo bench --providers exa,tavily --markdown bench.md --html bench.html
+
+  # Add blind LLM-as-Judge relevance grading (requires OPENAI_API_KEY or NEON_AI_GATEWAY_*)
+  npx heyalgo bench --providers exa,serper --judge openai --model ${DEFAULT_OPENAI_MODEL}
+
+  # Run a custom benchmark suite JSON file
+  npx heyalgo bench ./my-suite.json --json
+
+Supported Providers & Environment Variables:
+${providerList}
 
 Options:
   --providers <a,b,c>          Comma-separated providers (default: auto-detect all configured keys)
-                               Supported: ${BENCH_PROVIDER_ORDER.join(", ")}
-  --list, --list-providers     Show supported providers, env var status, and bundled suite (zero keys needed)
-  --judge <openai|neon>        Blind LLM-as-Judge relevance grading (0-100) per provider & case
-  --model <name>               Model ID for LLM judge (default: ${DEFAULT_OPENAI_MODEL})
-  --gateway <openai|neon>      Inference gateway for LLM judge (default: openai)
-  --api <responses|chat>       OpenAI API mode (default: responses for openai, chat for neon)
+  --list, --list-providers     Show supported providers, env status, and suite cases (zero keys needed)
+  --dry-run                    Print exact search & judge request counts without calling any paid API
+  --judge <openai|neon>        Enable blind 0-100 LLM-as-Judge grading (openai -> OPENAI_API_KEY;
+                               neon -> NEON_AI_GATEWAY_URL + NEON_AI_GATEWAY_KEY)
+  --model <name>               Model ID for LLM judge (default: ${DEFAULT_OPENAI_MODEL}; requires --judge)
+  --gateway <openai|neon>      Override inference gateway used by --judge (defaults to --judge value)
+  --api <responses|chat>       OpenAI wire API (default: responses for openai, chat for neon)
   --markdown <path>            Write a Markdown comparison scorecard
   --html <path>                Write a standalone dark-mode HTML comparison report
   --json                       Machine-readable JSON output
+
+Fair Scoring & Exit Codes:
+  - Core metrics (pass rate, domain hit, avg excerpt, p50/p95 latency, judge average) are computed
+    strictly over identical core \`search\` cases, truncated to each case's \`numResults\`.
+  - Native capability cases (\`snapshot\`, \`decide\`) are reported separately; providers without those
+    native APIs are marked \`unsupported\` and are never penalized in core search metrics.
+  - Exit 0: every selected provider executed >= 1 case and all assertions + judge calls succeeded.
+  - Exit 1: validation/key error, assertion failure, judge failure, or 0 evaluated cases.
+
+Custom Suite JSON Schema (omit [suite.json] to use bundled evals/search-benchmark.eval.json):
+  {
+    "name": "My Search Benchmark",
+    "cases": [
+      {
+        "id": "docs-check",
+        "mode": "search",
+        "query": "Model Context Protocol Streamable HTTP transport",
+        "numResults": 5,
+        "minResults": 1,
+        "expectedAnyDomain": ["modelcontextprotocol.io", "github.com"],
+        "expectedKeywords": ["streamable"]
+      }
+    ]
+  }
 `);
 }
 
@@ -1994,16 +2051,29 @@ async function cmdBench(positional, flags, io) {
     suite = JSON.parse(raw);
   } catch (err) {
     if (err && typeof err === "object" && err.code === "ENOENT") {
-      throw new Error(`Benchmark suite file not found: "${suitePath ?? fileURLToPath(DEFAULT_BENCH_SUITE_URL)}".`);
+      const listHint =
+        suitePath && /^(?:list|providers)$/i.test(suitePath.trim())
+          ? " Did you mean `npx heyalgo bench --list`?"
+          : " Omit the path to run the bundled suite.";
+      throw new Error(
+        `Benchmark suite file not found: "${suitePath ?? fileURLToPath(DEFAULT_BENCH_SUITE_URL)}".${listHint}`,
+      );
     }
     throw new Error(`Could not load benchmark suite: ${err instanceof Error ? err.message : String(err)}`);
   }
 
+  validateBenchSuite(suite);
+  const requestedProviders =
+    flags.providers !== undefined ? parseCsvList(flags.providers, "--providers") : undefined;
+
   if (flags.list || flags["list-providers"]) {
-    const providers = detectConfiguredBenchProviders(io.env);
+    const filterIds = requestedProviders ? new Set(validateBenchProviderNames(requestedProviders)) : null;
+    const providers = detectConfiguredBenchProviders(io.env).filter(
+      (p) => !filterIds || filterIds.has(p.id),
+    );
     const payload = {
       suite: suite.name || "AI Agent Search API Benchmark",
-      totalCases: Array.isArray(suite.cases) ? suite.cases.length : 0,
+      totalCases: suite.cases.length,
       providers: providers.map((p) => ({
         id: p.id,
         label: p.label,
@@ -2011,8 +2081,8 @@ async function cmdBench(positional, flags, io) {
         configured: p.configured,
         capabilities: p.capabilities,
       })),
-      cases: (Array.isArray(suite.cases) ? suite.cases : []).map((c) => ({
-        id: c.id,
+      cases: suite.cases.map((c, idx) => ({
+        id: typeof c.id === "string" && c.id.trim() ? c.id.trim() : `case-${idx + 1}`,
         category: c.category || c.mode || "search",
         mode: c.mode || "search",
         query: c.query,
@@ -2034,14 +2104,13 @@ async function cmdBench(positional, flags, io) {
         `  [${p.configured ? "ok" : "missing"}] ${p.id.padEnd(11)} ${p.label.padEnd(22)} (${p.envVar}) · ${caps}\n`,
       );
     }
-    io.stdout.write("\nBundled Benchmark Cases:\n");
+    io.stdout.write("\nBenchmark Cases:\n");
     for (const c of payload.cases) {
       io.stdout.write(`  - ${c.id.padEnd(28)} [${c.mode}] ${c.query}\n`);
     }
     return 0;
   }
 
-  const providers = flags.providers !== undefined ? parseCsvList(flags.providers, "--providers") : undefined;
   const judgeMode = flags.judge !== undefined ? String(flags.judge).trim().toLowerCase() : null;
   if (flags.judge !== undefined && judgeMode !== "openai" && judgeMode !== "neon") {
     throw new Error(`Unsupported --judge "${flags.judge}". Use "openai" or "neon".`);
@@ -2049,6 +2118,30 @@ async function cmdBench(positional, flags, io) {
   if (!judgeMode && (flags.model !== undefined || flags.gateway !== undefined || flags.api !== undefined)) {
     throw new Error("Flags --model, --gateway, and --api require --judge <openai|neon> on `heyalgo bench`.");
   }
+
+  if (flags["dry-run"]) {
+    const plan = buildBenchPlan(
+      suite,
+      { providers: requestedProviders, judgeMode, model: flags.model || DEFAULT_OPENAI_MODEL },
+      io.env,
+    );
+    if (flags.json) {
+      io.stdout.write(`${JSON.stringify({ dryRun: true, ...plan }, null, 2)}\n`);
+      return 0;
+    }
+    io.stdout.write(`\nDry Run Plan: ${plan.suite} (${plan.totalCases} cases, zero API calls sent)\n\n`);
+    for (const p of plan.providers) {
+      const keyState = p.configured ? "key configured" : `missing ${p.envVar}`;
+      io.stdout.write(
+        `  ${p.label.padEnd(22)} ${p.totalSearchCalls} search call(s) (${p.coreQueries} core, ${p.capabilityQueries} capability, ${p.unsupportedCases} unsupported)${judgeMode ? ` + ${p.estimatedJudgeCalls} judge call(s)` : ""} [${keyState}]\n`,
+      );
+    }
+    io.stdout.write(
+      `\nTotal estimated API calls: ${plan.totalSearchCalls} search${judgeMode ? ` + ${plan.totalJudgeCalls} judge (${judgeMode}/${flags.model || DEFAULT_OPENAI_MODEL})` : ""}\n`,
+    );
+    return 0;
+  }
+
   const resolvedGateway = flags.gateway || (judgeMode === "neon" ? "neon" : "openai");
   let resolvedApi = null;
   if (judgeMode) {
@@ -2083,7 +2176,7 @@ async function cmdBench(positional, flags, io) {
       : {}),
   };
 
-  const report = await runSearchBenchmark(suite, { providers }, ctx);
+  const report = await runSearchBenchmark(suite, { providers: requestedProviders }, ctx);
   if (judgeMode) {
     report.judge = {
       provider: resolvedGateway,
@@ -2114,15 +2207,40 @@ async function cmdBench(positional, flags, io) {
     `Cases: ${report.totalCases} total (${report.coreCaseCount} core search, ${report.capabilityCaseCount} agent capability)\n\n`,
   );
   for (const p of report.providers) {
-    const pct = Math.round((p.corePassRate ?? 0) * 100);
-    const judgePart = p.avgJudgeScore !== null ? ` · judge ${p.avgJudgeScore}/100` : "";
-    const capPart = p.capabilityTotal ? ` · capabilities ${p.capabilityPassed}/${p.capabilityTotal}` : "";
+    const corePart =
+      p.coreTotal > 0 && p.corePassRate !== null
+        ? `Core ${p.corePassed}/${p.coreTotal} (${Math.round(p.corePassRate * 100)}%)`
+        : "Core n/a (0 cases)";
+    const latPart =
+      p.p50LatencyMs !== null ? `p50 ${p.p50LatencyMs}ms · p95 ${p.p95LatencyMs}ms` : "latency n/a";
+    let judgePart = "";
+    if (judgeMode) {
+      if (p.judgeFailedCount > 0 && p.avgJudgeScore === null) {
+        judgePart = ` · judge FAILED (0/${p.coreJudgeExpected})`;
+      } else if (p.avgJudgeScore !== null) {
+        const suffix =
+          p.judgeFailedCount > 0 ? ` (${p.coreJudgeGraded}/${p.coreJudgeExpected}, ${p.judgeFailedCount} err)` : "";
+        judgePart = ` · core judge ${p.avgJudgeScore}/100${suffix}`;
+      }
+    }
+    const capPart =
+      p.capabilityEvaluated > 0
+        ? ` · capabilities ${p.capabilityPassed}/${p.capabilityEvaluated}`
+        : p.capabilityUnsupported > 0
+          ? " · capabilities unsupported"
+          : "";
     io.stdout.write(
-      `  ${p.label.padEnd(22)} Core ${p.corePassed}/${p.coreTotal} (${pct}%) · p50 ${p.p50LatencyMs}ms · p95 ${p.p95LatencyMs}ms · avg excerpt ${p.avgExcerptChars}ch${judgePart}${capPart}\n`,
+      `  ${p.label.padEnd(22)} ${corePart} · ${latPart} · avg excerpt ${p.avgExcerptChars}ch${judgePart}${capPart}\n`,
     );
+    if (p.evaluatedCases === 0) {
+      io.stdout.write("    [FAIL] 0 evaluated cases (all cases unsupported by this provider)\n");
+    }
     for (const c of p.cases) {
       if (c.status === "fail") {
         io.stdout.write(`    [FAIL] ${c.id}: ${c.failures.join("; ")}\n`);
+      }
+      if (c.judge?.error) {
+        io.stdout.write(`    [JUDGE ERROR] ${c.id}: ${c.judge.error}\n`);
       }
     }
   }
@@ -2270,7 +2388,15 @@ export async function runCli(
     printHelp(io.stdout);
     return 0;
   }
-  if (command === "help" || (!SUBCOMMAND_HELP_OWNERS.has(command) && (flags.help || flags.h))) {
+  if (command === "help") {
+    if (rest[0] === "bench") {
+      printBenchHelp(io.stdout);
+      return 0;
+    }
+    printHelp(io.stdout);
+    return 0;
+  }
+  if (!SUBCOMMAND_HELP_OWNERS.has(command) && (flags.help || flags.h)) {
     printHelp(io.stdout);
     return 0;
   }
@@ -2308,7 +2434,7 @@ export async function runCli(
     const isUserInputError =
       !isRuntimeJsError &&
       !isEnvConfigError &&
-      /^(?:Usage:|Invalid --|Invalid boolean|Invalid date|Missing required|Missing value|Unknown (?:command|benchmark|exa|signal|codex|cache|db|or unsupported)|Unsupported --|Unexpected argument|Flags?\b|Eval suite|Benchmark suite|No search provider|Provider "[^"]+" requested|Not signed in|Second argument|Refusing to write|Report output path)/i.test(
+      /^(?:Usage:|Invalid --|Invalid boolean|Invalid date|Missing required|Missing value|Missing API key|Unknown (?:command|benchmark|exa|signal|codex|cache|db|or unsupported)|Unsupported --|Unexpected argument|Flags?\b|Eval suite|Benchmark suite|No search provider|Provider "[^"]+" requested|Not signed in|Second argument|Refusing to write|Report output path)/i.test(
         message,
       );
     if (!isUserInputError) {

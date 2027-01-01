@@ -66,11 +66,11 @@
       "id": "capability-temporal-snapshot",
       "category": "temporal-snapshot",
       "mode": "snapshot",
-      "query": "Exa AI search engine",
+      "query": "Model Context Protocol specification",
       "numResults": 3,
       "snapshotDaysAgo": 21,
       "minResults": 1,
-      "expectedAnyDomain": ["exa.ai"]
+      "expectedAnyDomain": ["modelcontextprotocol.io", "github.com"]
     },
     {
       "id": "capability-typed-decisions",

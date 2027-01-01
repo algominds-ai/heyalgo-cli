@@ -2,7 +2,10 @@ import { exaDecide, exaSearch, extractExcerpt, resolveExaBaseUrl, validateIsoDat
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+export const MAX_BENCH_EXCERPT_CHARS = 2_000;
 const VALID_CASE_MODES = new Set(["search", "snapshot", "decide"]);
+const VALID_DECISION_RULE_KEYS = new Set(["choice", "minNoul", "maxNoul", "minScore", "maxScore"]);
+const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export const BENCH_PROVIDER_ORDER = ["exa", "tavily", "brave", "serper", "firecrawl", "perplexity"];
 
@@ -108,12 +111,19 @@ function redactSecret(text, secret) {
   return String(text).split(secret).join("[REDACTED]");
 }
 
+function stripMarkup(value) {
+  return String(value ?? "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function validateBaseUrl(rawUrl, envName) {
   let parsed;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid ${envName} "${rawUrl}". Expected an https:// URL.`);
+    throw new Error(`Invalid ${envName}. Expected a valid https:// URL (credentials in URL are not allowed).`);
   }
   if (parsed.username || parsed.password) {
     throw new Error(`Invalid ${envName}: credentials in URL are not allowed.`);
@@ -200,36 +210,98 @@ export function detectConfiguredBenchProviders(env = process.env) {
   });
 }
 
-export function resolveSelectedBenchProviders(requestedList, env = process.env) {
-  if (requestedList && requestedList.length > 0) {
-    const seen = new Set();
-    const out = [];
-    for (const raw of requestedList) {
-      const id = String(raw).trim().toLowerCase();
-      if (!Object.hasOwn(BENCH_PROVIDERS, id)) {
-        throw new Error(
-          `Unknown benchmark provider "${raw}". Supported providers: ${BENCH_PROVIDER_ORDER.join(", ")}.`,
-        );
-      }
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const spec = BENCH_PROVIDERS[id];
-      if (!env?.[spec.envVar]?.trim()) {
-        throw new Error(
-          `Provider "${id}" requested, but ${spec.envVar} is not set. Export ${spec.envVar}=... or omit "${id}" from --providers.`,
-        );
-      }
-      out.push(id);
+export function validateBenchProviderNames(requestedList) {
+  if (!requestedList || requestedList.length === 0) return [];
+  const unknown = [];
+  const seen = new Set();
+  const valid = [];
+  for (const raw of requestedList) {
+    const id = String(raw).trim().toLowerCase();
+    if (!Object.hasOwn(BENCH_PROVIDERS, id)) {
+      unknown.push(String(raw));
+      continue;
     }
-    return out;
+    if (!seen.has(id)) {
+      seen.add(id);
+      valid.push(id);
+    }
   }
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown benchmark provider(s): ${unknown.join(", ")}. Supported providers: ${BENCH_PROVIDER_ORDER.join(", ")}.`,
+    );
+  }
+  return valid;
+}
+
+export function resolveSelectedBenchProviders(requestedList, env = process.env, { requireKeys = true } = {}) {
+  if (requestedList && requestedList.length > 0) {
+    // Validate ALL provider names first before reporting any missing credentials.
+    const valid = validateBenchProviderNames(requestedList);
+    if (!requireKeys) return valid;
+    const missing = valid
+      .map((id) => ({ id, envVar: BENCH_PROVIDERS[id].envVar }))
+      .filter((entry) => !env?.[entry.envVar]?.trim());
+    if (missing.length > 0) {
+      const details = missing.map((m) => `${m.id} (${m.envVar})`).join(", ");
+      throw new Error(
+        `Missing API key(s) for requested provider(s): ${details}. Export the required environment variable(s) or omit them from --providers.`,
+      );
+    }
+    return valid;
+  }
+
   const auto = BENCH_PROVIDER_ORDER.filter((id) => Boolean(env?.[BENCH_PROVIDERS[id].envVar]?.trim()));
   if (auto.length === 0) {
+    if (!requireKeys) return [...BENCH_PROVIDER_ORDER];
+    const allVars = BENCH_PROVIDER_ORDER.map((id) => BENCH_PROVIDERS[id].envVar).join(", ");
     throw new Error(
-      `No search provider API keys detected. Set EXA_API_KEY (or any of ${BENCH_PROVIDER_ORDER.map((id) => BENCH_PROVIDERS[id].envVar).join(", ")}), or run \`npx heyalgo bench --list\` to inspect providers and benchmark cases.`,
+      `No search provider API keys detected. Set any of: ${allVars} — or run \`npx heyalgo bench --list\` to inspect providers and cases with zero keys.`,
     );
   }
   return auto;
+}
+
+function validateDecisionRules(expectedDecisions, label) {
+  if (!isPlainObject(expectedDecisions)) {
+    throw new Error(`${label} "expectedDecisions" must be a JSON object.`);
+  }
+  for (const [qKey, rule] of Object.entries(expectedDecisions)) {
+    if (RESERVED_KEYS.has(qKey)) {
+      throw new Error(`${label} expectedDecisions key "${qKey}" is reserved.`);
+    }
+    if (!isPlainObject(rule)) {
+      throw new Error(`${label} expectedDecisions["${qKey}"] must be an object.`);
+    }
+    for (const k of Object.keys(rule)) {
+      if (!VALID_DECISION_RULE_KEYS.has(k)) {
+        throw new Error(`${label} expectedDecisions["${qKey}"] has unsupported key "${k}".`);
+      }
+    }
+    if (rule.choice !== undefined && (typeof rule.choice !== "string" || !rule.choice.trim())) {
+      throw new Error(`${label} expectedDecisions["${qKey}"].choice must be a non-empty string.`);
+    }
+    for (const boundKey of ["minNoul", "maxNoul"]) {
+      if (rule[boundKey] !== undefined) {
+        if (typeof rule[boundKey] !== "number" || !Number.isFinite(rule[boundKey]) || rule[boundKey] < 0 || rule[boundKey] > 1) {
+          throw new Error(`${label} expectedDecisions["${qKey}"].${boundKey} must be a finite number between 0 and 1.`);
+        }
+      }
+    }
+    if (rule.minNoul !== undefined && rule.maxNoul !== undefined && rule.minNoul > rule.maxNoul) {
+      throw new Error(`${label} expectedDecisions["${qKey}"] has minNoul > maxNoul.`);
+    }
+    for (const boundKey of ["minScore", "maxScore"]) {
+      if (rule[boundKey] !== undefined) {
+        if (typeof rule[boundKey] !== "number" || !Number.isFinite(rule[boundKey]) || rule[boundKey] < 0) {
+          throw new Error(`${label} expectedDecisions["${qKey}"].${boundKey} must be a finite number >= 0.`);
+        }
+      }
+    }
+    if (rule.minScore !== undefined && rule.maxScore !== undefined && rule.minScore > rule.maxScore) {
+      throw new Error(`${label} expectedDecisions["${qKey}"] has minScore > maxScore.`);
+    }
+  }
 }
 
 export function validateBenchSuite(suite, ctx = {}) {
@@ -283,7 +355,52 @@ export function validateBenchSuite(suite, ctx = {}) {
         }
       }
     }
+    if (c.expectedDecisions !== undefined) {
+      validateDecisionRules(c.expectedDecisions, `${label} (${id})`);
+    }
   }
+}
+
+export function buildBenchPlan(suite, { providers, judgeMode = null, model = null } = {}, env = process.env) {
+  validateBenchSuite(suite);
+  const selectedIds = resolveSelectedBenchProviders(providers, env, { requireKeys: false });
+  const providerPlans = selectedIds.map((id) => {
+    const spec = BENCH_PROVIDERS[id];
+    let coreQueries = 0;
+    let capabilityQueries = 0;
+    let unsupportedCases = 0;
+    for (const c of suite.cases) {
+      const mode = c.mode || "search";
+      if (mode === "search") {
+        coreQueries++;
+      } else if ((mode === "snapshot" && spec.capabilities.snapshot) || (mode === "decide" && spec.capabilities.decisions)) {
+        capabilityQueries++;
+      } else {
+        unsupportedCases++;
+      }
+    }
+    const searchCalls = coreQueries + capabilityQueries;
+    return {
+      id,
+      label: spec.label,
+      envVar: spec.envVar,
+      configured: Boolean(env?.[spec.envVar]?.trim()),
+      coreQueries,
+      capabilityQueries,
+      unsupportedCases,
+      totalSearchCalls: searchCalls,
+      estimatedJudgeCalls: judgeMode ? searchCalls : 0,
+    };
+  });
+
+  return {
+    suite: suite.name || "AI Agent Search API Benchmark",
+    totalCases: suite.cases.length,
+    judge: judgeMode ? { mode: judgeMode, model } : null,
+    providers: providerPlans,
+    totalSearchCalls: providerPlans.reduce((s, p) => s + p.totalSearchCalls, 0),
+    totalJudgeCalls: providerPlans.reduce((s, p) => s + p.estimatedJudgeCalls, 0),
+  };
 }
 
 async function fetchJsonStrict(url, init, apiKey, providerLabel, fetchImpl, timeoutMs) {
@@ -296,7 +413,7 @@ async function fetchJsonStrict(url, init, apiKey, providerLabel, fetchImpl, time
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`${providerLabel} request failed: ${redactSecret(msg, apiKey)}`);
+    throw new Error(`${providerLabel} request failed: ${redactSecret(msg, apiKey).slice(0, 220)}`);
   }
   const raw = await readBoundedText(res);
   let body = null;
@@ -308,10 +425,10 @@ async function fetchJsonStrict(url, init, apiKey, providerLabel, fetchImpl, time
     }
   }
   if (!res.ok) {
-    const detail = body?.error || body?.message || body?.detail || raw.slice(0, 220);
-    throw new Error(
-      `${providerLabel} API HTTP ${res.status}${detail ? `: ${redactSecret(typeof detail === "string" ? detail : JSON.stringify(detail), apiKey)}` : ""}`,
-    );
+    const detailRaw = body?.error || body?.message || body?.detail || raw;
+    const detailStr = typeof detailRaw === "string" ? detailRaw : JSON.stringify(detailRaw);
+    const safeDetail = redactSecret(detailStr || "", apiKey).slice(0, 220);
+    throw new Error(`${providerLabel} API HTTP ${res.status}${safeDetail ? `: ${safeDetail}` : ""}`);
   }
   if (!body || typeof body !== "object") {
     throw new Error(`${providerLabel} returned non-JSON response.`);
@@ -319,15 +436,25 @@ async function fetchJsonStrict(url, init, apiKey, providerLabel, fetchImpl, time
   return body;
 }
 
-function normalizeItems(items) {
-  return items
-    .filter((item) => item && typeof item.url === "string" && item.url.trim())
-    .map((item) => ({
+function normalizeItems(items, limit) {
+  const normalized = [];
+  for (const item of items) {
+    if (!item || typeof item.url !== "string" || !item.url.trim()) continue;
+    const title = stripMarkup(item.title || "");
+    const rawExcerpt = stripMarkup(item.excerpt || "");
+    const excerpt =
+      rawExcerpt.length > MAX_BENCH_EXCERPT_CHARS
+        ? rawExcerpt.slice(0, MAX_BENCH_EXCERPT_CHARS)
+        : rawExcerpt;
+    normalized.push({
       url: item.url.trim(),
-      title: typeof item.title === "string" ? item.title.trim() : "",
-      excerpt: typeof item.excerpt === "string" ? item.excerpt.replace(/\s+/g, " ").trim() : "",
+      title,
+      excerpt,
       publishedDate: typeof item.publishedDate === "string" && item.publishedDate.trim() ? item.publishedDate.trim() : null,
-    }));
+    });
+    if (normalized.length >= limit) break;
+  }
+  return normalized;
 }
 
 export async function runProviderQuery(providerId, testCase, ctx = {}) {
@@ -341,7 +468,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
   }
   const baseUrl = resolveProviderBaseUrl(providerId, env);
   const mode = testCase.mode || "search";
-  const numResults = testCase.numResults ?? 5;
+  const numResults = testCase.numResults ?? (mode === "decide" ? 6 : 5);
 
   if (mode === "snapshot" && !spec.capabilities.snapshot) {
     return { supported: false, results: [], answers: null, costDollars: null };
@@ -356,7 +483,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       const res = await exaDecide(
         testCase.query,
         {
-          numResults: testCase.numResults ?? 6,
+          numResults,
           type: testCase.type ?? "auto",
           domain: testCase.domain,
           decisions: testCase.decisions,
@@ -367,9 +494,10 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
         (res.results ?? []).map((r) => ({
           url: r.url || r.id,
           title: r.title || "",
-          excerpt: extractExcerpt(r, 2000),
+          excerpt: extractExcerpt(r, MAX_BENCH_EXCERPT_CHARS),
           publishedDate: r.publishedDate ?? null,
         })),
+        numResults,
       );
       return {
         supported: true,
@@ -397,9 +525,10 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
       (res.results ?? []).map((r) => ({
         url: r.url || r.id,
         title: r.title || "",
-        excerpt: extractExcerpt(r, 2000),
+        excerpt: extractExcerpt(r, MAX_BENCH_EXCERPT_CHARS),
         publishedDate: r.publishedDate ?? null,
       })),
+      numResults,
     );
     return {
       supported: true,
@@ -442,6 +571,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           excerpt: r?.content || r?.raw_content || "",
           publishedDate: r?.published_date ?? null,
         })),
+        numResults,
       ),
       answers: null,
       costDollars: null,
@@ -452,6 +582,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
     const qs = new URLSearchParams({
       q: testCase.query,
       count: String(numResults),
+      text_decorations: "false",
     });
     const data = await fetchJsonStrict(
       `${baseUrl}/res/v1/web/search?${qs.toString()}`,
@@ -480,6 +611,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
             .join(" "),
           publishedDate: r?.page_age ?? r?.age ?? null,
         })),
+        numResults,
       ),
       answers: null,
       costDollars: null,
@@ -516,6 +648,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           excerpt: r?.snippet || "",
           publishedDate: r?.date ?? null,
         })),
+        numResults,
       ),
       answers: null,
       costDollars: null,
@@ -556,6 +689,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           excerpt: r?.markdown || r?.description || r?.metadata?.description || "",
           publishedDate: r?.metadata?.publishedTime ?? null,
         })),
+        numResults,
       ),
       answers: null,
       costDollars: null,
@@ -592,6 +726,7 @@ export async function runProviderQuery(providerId, testCase, ctx = {}) {
           excerpt: r?.snippet || "",
           publishedDate: r?.date ?? r?.last_updated ?? null,
         })),
+        numResults,
       ),
       answers: null,
       costDollars: null,
@@ -685,6 +820,12 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
   const env = ctx.env ?? process.env;
   const now = ctx.now ?? (() => Date.now());
   const selectedIds = resolveSelectedBenchProviders(opts.providers, env);
+  const judgingRequested = typeof ctx.judgeCase === "function";
+
+  // Pre-validate base URLs up front so misconfigured endpoints fail immediately before any paid queries.
+  for (const providerId of selectedIds) {
+    resolveProviderBaseUrl(providerId, env);
+  }
 
   const providerSummaries = [];
 
@@ -694,7 +835,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
 
     for (let i = 0; i < suite.cases.length; i++) {
       const testCase = suite.cases[i];
-      const id = testCase.id || `case-${i + 1}`;
+      const id = typeof testCase.id === "string" && testCase.id.trim() ? testCase.id.trim() : `case-${i + 1}`;
       const mode = testCase.mode || "search";
       const started = now();
 
@@ -713,6 +854,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
           category: testCase.category || mode,
           mode,
           status: "unsupported",
+          errored: false,
           passed: null,
           latencyMs: null,
           resultCount: 0,
@@ -726,9 +868,18 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
         continue;
       }
 
+      const errored = Boolean(errorMsg);
+      const hasDomainAssertion =
+        (Array.isArray(testCase.expectedDomains) && testCase.expectedDomains.length > 0) ||
+        (Array.isArray(testCase.expectedAnyDomain) && testCase.expectedAnyDomain.length > 0);
+      const hasKeywordAssertion = Array.isArray(testCase.expectedKeywords) && testCase.expectedKeywords.length > 0;
       const results = outcome?.results ?? [];
-      const evalMetrics = errorMsg
-        ? { failures: [errorMsg], domainMatched: false, keywordMatched: false }
+      const evalMetrics = errored
+        ? {
+            failures: [errorMsg],
+            domainMatched: hasDomainAssertion ? false : null,
+            keywordMatched: hasKeywordAssertion ? false : null,
+          }
         : evaluateCaseAssertions(testCase, results, outcome?.answers);
       const failures = evalMetrics.failures;
       const passed = failures.length === 0;
@@ -740,8 +891,9 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
         category: testCase.category || mode,
         mode,
         status: passed ? "pass" : "fail",
+        errored,
         passed,
-        latencyMs,
+        latencyMs: errored ? null : latencyMs,
         resultCount: results.length,
         avgExcerptChars,
         domainMatched: evalMetrics.domainMatched,
@@ -751,7 +903,7 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
         failures,
       };
 
-      if (typeof ctx.judgeCase === "function" && !errorMsg) {
+      if (judgingRequested && !errored) {
         try {
           entry.judge = await ctx.judgeCase({
             evalCase: testCase,
@@ -772,28 +924,58 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
 
     const evaluated = caseResults.filter((c) => c.status !== "unsupported");
     const coreCases = caseResults.filter((c) => c.mode === "search" && c.status !== "unsupported");
-    const capabilityCases = caseResults.filter((c) => c.mode !== "search");
+    const capabilityEvaluated = caseResults.filter((c) => c.mode !== "search" && c.status !== "unsupported");
+    const capabilityUnsupported = caseResults.filter((c) => c.mode !== "search" && c.status === "unsupported");
+
     const corePassed = coreCases.filter((c) => c.passed).length;
     const totalPassed = evaluated.filter((c) => c.passed).length;
     const totalFailed = evaluated.filter((c) => !c.passed).length;
-    const latencies = evaluated.map((c) => c.latencyMs).filter((n) => typeof n === "number").sort((a, b) => a - b);
-    const avgLatencyMs = latencies.length
-      ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
-      : 0;
-    const domainChecks = evaluated.filter((c) => c.domainMatched !== null);
-    const domainHitRate = domainChecks.length
-      ? Number((domainChecks.filter((c) => c.domainMatched).length / domainChecks.length).toFixed(4))
+    const erroredCount = evaluated.filter((c) => c.errored).length;
+
+    // Head-to-head metrics strictly use coreCases (identical queries across all providers)
+    // and exclude errored HTTP calls from latency percentiles so instant 401/429s never appear "fastest".
+    const coreLatencies = coreCases
+      .filter((c) => !c.errored && typeof c.latencyMs === "number")
+      .map((c) => c.latencyMs)
+      .sort((a, b) => a - b);
+    const avgLatencyMs = coreLatencies.length
+      ? Math.round(coreLatencies.reduce((a, b) => a + b, 0) / coreLatencies.length)
       : null;
-    const excerptSamples = evaluated.filter((c) => c.resultCount > 0).map((c) => c.avgExcerptChars);
-    const avgExcerptChars = excerptSamples.length
-      ? Math.round(excerptSamples.reduce((a, b) => a + b, 0) / excerptSamples.length)
+
+    const coreDomainChecks = coreCases.filter((c) => c.domainMatched !== null);
+    const domainHitRate = coreDomainChecks.length
+      ? Number((coreDomainChecks.filter((c) => c.domainMatched).length / coreDomainChecks.length).toFixed(4))
+      : null;
+
+    const coreExcerptSamples = coreCases.filter((c) => !c.errored && c.resultCount > 0).map((c) => c.avgExcerptChars);
+    const avgExcerptChars = coreExcerptSamples.length
+      ? Math.round(coreExcerptSamples.reduce((a, b) => a + b, 0) / coreExcerptSamples.length)
       : 0;
-    const judgeScores = evaluated
+
+    const coreJudgeExpected = judgingRequested ? coreCases.filter((c) => !c.errored).length : 0;
+    const coreJudgeScores = coreCases
       .map((c) => c.judge?.overall)
       .filter((n) => typeof n === "number" && Number.isFinite(n));
-    const avgJudgeScore = judgeScores.length
-      ? Number((judgeScores.reduce((a, b) => a + b, 0) / judgeScores.length).toFixed(1))
+    const avgJudgeScore = coreJudgeScores.length
+      ? Number((coreJudgeScores.reduce((a, b) => a + b, 0) / coreJudgeScores.length).toFixed(1))
       : null;
+
+    const allJudgeExpected = judgingRequested ? evaluated.filter((c) => !c.errored).length : 0;
+    const allJudgeGraded = evaluated.filter(
+      (c) => typeof c.judge?.overall === "number" && Number.isFinite(c.judge.overall),
+    ).length;
+    const judgeFailedCount = judgingRequested
+      ? evaluated.filter((c) => !c.errored && Boolean(c.judge?.error)).length
+      : 0;
+
+    const capLatencies = capabilityEvaluated
+      .filter((c) => !c.errored && typeof c.latencyMs === "number")
+      .map((c) => c.latencyMs)
+      .sort((a, b) => a - b);
+    const capJudgeScores = capabilityEvaluated
+      .map((c) => c.judge?.overall)
+      .filter((n) => typeof n === "number" && Number.isFinite(n));
+
     const knownCosts = evaluated.map((c) => c.costDollars).filter((n) => typeof n === "number");
     const totalCostDollars =
       knownCosts.length > 0 && knownCosts.length === evaluated.length
@@ -807,32 +989,59 @@ export async function runSearchBenchmark(suite, opts = {}, ctx = {}) {
       evaluatedCases: evaluated.length,
       passed: totalPassed,
       failed: totalFailed,
+      erroredCount,
       unsupported: caseResults.filter((c) => c.status === "unsupported").length,
       coreTotal: coreCases.length,
       corePassed,
-      corePassRate: coreCases.length ? Number((corePassed / coreCases.length).toFixed(4)) : 1,
-      capabilityPassed: capabilityCases.filter((c) => c.passed).length,
-      capabilityTotal: capabilityCases.length,
+      corePassRate: coreCases.length > 0 ? Number((corePassed / coreCases.length).toFixed(4)) : null,
+      capabilityEvaluated: capabilityEvaluated.length,
+      capabilityPassed: capabilityEvaluated.filter((c) => c.passed).length,
+      capabilityFailed: capabilityEvaluated.filter((c) => !c.passed).length,
+      capabilityUnsupported: capabilityUnsupported.length,
+      capabilityTotal: capabilityEvaluated.length,
+      capabilityMetrics: {
+        evaluated: capabilityEvaluated.length,
+        passed: capabilityEvaluated.filter((c) => c.passed).length,
+        failed: capabilityEvaluated.filter((c) => !c.passed).length,
+        unsupported: capabilityUnsupported.length,
+        p50LatencyMs: capLatencies.length ? percentile(capLatencies, 50) : null,
+        avgJudgeScore: capJudgeScores.length
+          ? Number((capJudgeScores.reduce((a, b) => a + b, 0) / capJudgeScores.length).toFixed(1))
+          : null,
+      },
       domainHitRate,
       avgExcerptChars,
-      p50LatencyMs: percentile(latencies, 50),
-      p95LatencyMs: percentile(latencies, 95),
+      p50LatencyMs: coreLatencies.length ? percentile(coreLatencies, 50) : null,
+      p95LatencyMs: coreLatencies.length ? percentile(coreLatencies, 95) : null,
       avgLatencyMs,
       avgJudgeScore,
+      coreJudgeGraded: coreJudgeScores.length,
+      coreJudgeExpected,
+      judgeGradedCount: allJudgeGraded,
+      judgeExpectedCount: allJudgeExpected,
+      judgeFailedCount,
       totalCostDollars,
       cases: caseResults,
     });
   }
 
   const totalFailedAcrossProviders = providerSummaries.reduce((sum, p) => sum + p.failed, 0);
+  const totalJudgeFailedAcrossProviders = providerSummaries.reduce((sum, p) => sum + p.judgeFailedCount, 0);
+  const anyProviderUnevaluated = providerSummaries.some((p) => p.evaluatedCases === 0);
 
   return {
     suite: suite.name || "AI Agent Search API Benchmark",
     description: suite.description || "",
+    excerptNormalizationCapChars: MAX_BENCH_EXCERPT_CHARS,
     totalCases: suite.cases.length,
     coreCaseCount: suite.cases.filter((c) => (c.mode || "search") === "search").length,
     capabilityCaseCount: suite.cases.filter((c) => (c.mode || "search") !== "search").length,
     providers: providerSummaries,
-    allPassed: totalFailedAcrossProviders === 0,
+    totalJudgeFailed: totalJudgeFailedAcrossProviders,
+    anyProviderUnevaluated,
+    allPassed:
+      totalFailedAcrossProviders === 0 &&
+      totalJudgeFailedAcrossProviders === 0 &&
+      !anyProviderUnevaluated,
   };
 }
